@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -21,14 +22,19 @@ from src.config import (
     EXPECTED_CLASS_COUNTS,
     EXPECTED_SPLIT_COUNTS,
     EXPECTED_TOTAL_IMAGES,
+    FORBIDDEN_LESION_PLACEHOLDERS,
     IMAGE_SIZE,
     KAGGLE_DATASET_SLUG,
     LABELS_COLUMNS,
-    PROJECT_ROOT,
     RAW_DATA_DIR,
     SPLIT_NAMES,
 )
-from src.utils import ensure_dir, get_logger, seed_everything
+from src.utils import (
+    ensure_dir,
+    format_display_path,
+    get_logger,
+    seed_everything,
+)
 
 logger = get_logger("src.data.download_data")
 
@@ -53,15 +59,12 @@ class DatasetVerificationReport:
     elapsed_seconds: float
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize verification metrics to a plain dictionary."""
         return asdict(self)
 
 
 def _has_dataset_markers(directory: Path) -> bool:
-    return (
-        (directory / "labels.csv").is_file()
-        and (directory / "images").is_dir()
-        and (directory / "masks").is_dir()
-    )
+    return (directory / "labels.csv").is_file() and (directory / "images").is_dir() and (directory / "masks").is_dir()
 
 
 def _locate_extracted_root(search_root: Path) -> Path:
@@ -73,9 +76,7 @@ def _locate_extracted_root(search_root: Path) -> Path:
         if _has_dataset_markers(candidate):
             return candidate
 
-    raise FileNotFoundError(
-        f"Downloaded archive under {search_root} does not contain labels.csv, images/, and masks/."
-    )
+    raise FileNotFoundError(f"Downloaded archive under {search_root} does not contain labels.csv, images/, and masks/.")
 
 
 def _stage_dataset_files(source_root: Path, target_dir: Path, force: bool = False) -> None:
@@ -83,9 +84,12 @@ def _stage_dataset_files(source_root: Path, target_dir: Path, force: bool = Fals
         return
 
     ensure_dir(target_dir)
-    items_to_copy = ("labels.csv", "images", "masks", "README.md", "sample_grid.png")
+    labels_dst = target_dir / "labels.csv"
+    # Stage labels.csv last so any mid-copy interruption leaves dataset markers incomplete for recovery.
+    if labels_dst.exists():
+        labels_dst.unlink()
 
-    for name in items_to_copy:
+    for name in ("images", "masks", "README.md", "sample_grid.png"):
         src_item = source_root / name
         if not src_item.exists():
             continue
@@ -97,10 +101,15 @@ def _stage_dataset_files(source_root: Path, target_dir: Path, force: bool = Fals
                 dst_item.unlink()
 
         if src_item.is_dir():
-            # Merge into partial directories so interrupted copies recover without --force.
             shutil.copytree(src_item, dst_item, dirs_exist_ok=True)
         else:
             shutil.copy2(src_item, dst_item)
+
+    labels_src = source_root / "labels.csv"
+    if labels_src.is_file():
+        tmp_labels = target_dir / ".labels.csv.tmp"
+        shutil.copy2(labels_src, tmp_labels)
+        tmp_labels.replace(labels_dst)
 
 
 def _download_with_kagglehub(dataset_slug: str) -> Path:
@@ -160,10 +169,16 @@ def download_dataset(
         extracted = _download_with_kagglehub(dataset_slug)
     except Exception as hub_err:
         logger.warning(
-            "kagglehub download failed (%s); falling back to Kaggle CLI.", hub_err
+            "kagglehub download failed (%s); falling back to Kaggle CLI.",
+            hub_err,
         )
         with tempfile.TemporaryDirectory(prefix="isic2019_dl_") as tmp_dir:
-            extracted = _download_with_kaggle_cli(dataset_slug, Path(tmp_dir))
+            try:
+                extracted = _download_with_kaggle_cli(dataset_slug, Path(tmp_dir))
+            except Exception as cli_err:
+                raise RuntimeError(
+                    f"kagglehub failed ({hub_err}) and Kaggle CLI fallback failed ({cli_err})."
+                ) from cli_err
             _stage_dataset_files(extracted, raw_dir, force=force)
         return raw_dir
 
@@ -171,28 +186,97 @@ def download_dataset(
     return raw_dir
 
 
+def _validate_labels_schema_and_counts(
+    df: pd.DataFrame,
+    expected_total: int,
+    target_splits: Mapping[str, int],
+    target_classes: Mapping[str, int],
+) -> tuple[dict[str, int], dict[str, int]]:
+    actual_columns = tuple(df.columns)
+    if actual_columns != LABELS_COLUMNS:
+        raise DatasetVerificationError(f"labels.csv columns mismatch: expected {LABELS_COLUMNS}, got {actual_columns}")
+
+    if len(df) != expected_total:
+        raise DatasetVerificationError(f"Row count mismatch: expected {expected_total}, got {len(df)}")
+
+    for col in ("image", "label", "split", "image_path", "mask_path"):
+        null_count = int(df[col].isna().sum())
+        if null_count > 0:
+            raise DatasetVerificationError(f"Column '{col}' contains {null_count} missing values.")
+
+    images = df["image"].astype(str).str.strip()
+    if (images == "").any():
+        raise DatasetVerificationError("Column 'image' contains empty or whitespace-only IDs.")
+    if images.str.contains(r"[/\\:]|\.\.", regex=True).any():
+        bad_id = images[images.str.contains(r"[/\\:]|\.\.", regex=True)].iloc[0]
+        raise DatasetVerificationError(f"Unsafe image ID containing path tokens: {bad_id}")
+    if not images.is_unique:
+        dup_count = int(images.duplicated().sum())
+        raise DatasetVerificationError(f"Found {dup_count} duplicate image IDs in labels.csv.")
+
+    invalid_splits = set(df["split"].unique()) - set(SPLIT_NAMES)
+    if invalid_splits:
+        raise DatasetVerificationError(f"Unexpected split names: {sorted(invalid_splits)}")
+
+    split_counts = {split_name: int((df["split"] == split_name).sum()) for split_name in SPLIT_NAMES}
+    if split_counts != dict(target_splits):
+        raise DatasetVerificationError(f"Split counts mismatch: expected {dict(target_splits)}, got {split_counts}")
+
+    invalid_labels = set(df["label"].unique()) - set(CLASS_NAMES)
+    if invalid_labels:
+        raise DatasetVerificationError(f"Unexpected class labels: {sorted(invalid_labels)}")
+
+    class_counts = {cls_name: int((df["label"] == cls_name).sum()) for cls_name in CLASS_NAMES}
+    if class_counts != dict(target_classes):
+        raise DatasetVerificationError(f"Class counts mismatch: expected {dict(target_classes)}, got {class_counts}")
+
+    return split_counts, class_counts
+
+
+def _validate_canonical_paths(df: pd.DataFrame, raw_dir: Path) -> list[tuple[Path, Path]]:
+    expected_img_paths = "images/" + df["split"] + "/" + df["label"] + "/" + df["image"] + ".jpg"
+    expected_mask_paths = "masks/" + df["split"] + "/" + df["label"] + "/" + df["image"] + ".png"
+
+    if not (df["image_path"] == expected_img_paths).all():
+        bad_row = df.loc[df["image_path"] != expected_img_paths, "image_path"].iloc[0]
+        raise DatasetVerificationError(f"Non-canonical or non-relative image_path detected: {bad_row}")
+    if not (df["mask_path"] == expected_mask_paths).all():
+        bad_row = df.loc[df["mask_path"] != expected_mask_paths, "mask_path"].iloc[0]
+        raise DatasetVerificationError(f"Non-canonical or non-relative mask_path detected: {bad_row}")
+
+    # Resolve root directories once; canonical format plus image-ID checks rule out traversal without 50k+ syscalls.
+    raw_root = raw_dir.resolve()
+    for subdir_name in ("images", "masks"):
+        subdir = (raw_root / subdir_name).resolve()
+        try:
+            subdir.relative_to(raw_root)
+        except ValueError as exc:
+            raise DatasetVerificationError(f"Dataset subdirectory escapes raw_dir: {subdir_name}") from exc
+
+    return [
+        (raw_root / str(img_rel), raw_root / str(mask_rel))
+        for img_rel, mask_rel in zip(df["image_path"], df["mask_path"], strict=True)
+    ]
+
+
 def _verify_disjoint_lesion_ids(df: pd.DataFrame) -> int:
     split_lesions: dict[str, set[str]] = {}
     for split_name in SPLIT_NAMES:
         series = df.loc[df["split"] == split_name, "lesion_id"].dropna().astype(str).str.strip()
-        split_lesions[split_name] = {val for val in series if val}
+        non_empty = [val for val in series if val]
+        bad_placeholders = sorted({val for val in non_empty if val.lower() in FORBIDDEN_LESION_PLACEHOLDERS})
+        if bad_placeholders:
+            raise DatasetVerificationError(
+                f"Forbidden placeholder lesion_id detected in '{split_name}': {bad_placeholders[:5]}"
+            )
+        split_lesions[split_name] = set(non_empty)
 
-    train_ids = split_lesions["train"]
-    val_ids = split_lesions["val"]
-    test_ids = split_lesions["test"]
+    for split_a, split_b in (("train", "val"), ("train", "test"), ("val", "test")):
+        if not split_lesions[split_a].isdisjoint(split_lesions[split_b]):
+            overlap = sorted(split_lesions[split_a] & split_lesions[split_b])[:5]
+            raise DatasetVerificationError(f"{split_a.capitalize()}/{split_b} lesion_id leakage detected: {overlap}")
 
-    # Non-null lesion IDs must not overlap across splits.
-    if not train_ids.isdisjoint(val_ids):
-        overlap = sorted(train_ids & val_ids)[:5]
-        raise DatasetVerificationError(f"Train/val lesion_id leakage detected: {overlap}")
-    if not train_ids.isdisjoint(test_ids):
-        overlap = sorted(train_ids & test_ids)[:5]
-        raise DatasetVerificationError(f"Train/test lesion_id leakage detected: {overlap}")
-    if not val_ids.isdisjoint(test_ids):
-        overlap = sorted(val_ids & test_ids)[:5]
-        raise DatasetVerificationError(f"Val/test lesion_id leakage detected: {overlap}")
-
-    return len(train_ids | val_ids | test_ids)
+    return len(split_lesions["train"] | split_lesions["val"] | split_lesions["test"])
 
 
 def _inspect_pair_headers(
@@ -209,8 +293,7 @@ def _inspect_pair_headers(
         with Image.open(img_path) as img:
             if img.size != expected_size or img.mode != "RGB":
                 raise DatasetVerificationError(
-                    f"Invalid image {img_path.name}: expected {expected_size} RGB, "
-                    f"got {img.size} {img.mode}"
+                    f"Invalid image {img_path.name}: expected {expected_size} RGB, got {img.size} {img.mode}"
                 )
     except (OSError, UnidentifiedImageError) as exc:
         raise DatasetVerificationError(f"Corrupted image {img_path.name}: {exc}") from exc
@@ -219,25 +302,64 @@ def _inspect_pair_headers(
         with Image.open(mask_path) as mask:
             if mask.size != expected_size or mask.mode != "L":
                 raise DatasetVerificationError(
-                    f"Invalid mask {mask_path.name}: expected {expected_size} L, "
-                    f"got {mask.size} {mask.mode}"
+                    f"Invalid mask {mask_path.name}: expected {expected_size} L, got {mask.size} {mask.mode}"
                 )
-            return mask.mode
+            return str(mask.mode)
     except (OSError, UnidentifiedImageError) as exc:
         raise DatasetVerificationError(f"Corrupted mask {mask_path.name}: {exc}") from exc
+
+
+def _verify_image_mask_pairs(
+    pairs: list[tuple[Path, Path]],
+    images_root: Path,
+    masks_root: Path,
+    expected_total: int,
+    check_dimensions: bool,
+    max_workers: int,
+) -> tuple[str, ...]:
+    mask_modes_seen: set[str] = set()
+    if check_dimensions:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+        try:
+            futures = [pool.submit(_inspect_pair_headers, pair, IMAGE_SIZE) for pair in pairs]
+            for future in concurrent.futures.as_completed(futures):
+                mask_modes_seen.add(future.result())
+        except Exception:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
+    else:
+        for img_path, mask_path in pairs:
+            if not img_path.is_file():
+                raise DatasetVerificationError(f"Missing image file: {img_path}")
+            if not mask_path.is_file():
+                raise DatasetVerificationError(f"Missing mask file: {mask_path}")
+
+    disk_image_count = sum(1 for path in images_root.rglob("*") if path.is_file() and path.name != ".gitkeep")
+    disk_mask_count = sum(1 for path in masks_root.rglob("*") if path.is_file() and path.name != ".gitkeep")
+    if disk_image_count != expected_total:
+        raise DatasetVerificationError(
+            f"Disk image count mismatch: expected {expected_total}, found {disk_image_count}"
+        )
+    if disk_mask_count != expected_total:
+        raise DatasetVerificationError(f"Disk mask count mismatch: expected {expected_total}, found {disk_mask_count}")
+
+    return tuple(sorted(mask_modes_seen))
 
 
 def verify_raw_dataset(
     raw_dir: Path = RAW_DATA_DIR,
     expected_total: int = EXPECTED_TOTAL_IMAGES,
-    expected_splits: dict[str, int] | None = None,
-    expected_classes: dict[str, int] | None = None,
+    expected_splits: Mapping[str, int] | None = None,
+    expected_classes: Mapping[str, int] | None = None,
     check_dimensions: bool = True,
     max_workers: int = 8,
 ) -> DatasetVerificationReport:
     """Validate schema, split/class counts, zero lesion_id overlap, and 1-to-1 image/mask pairs."""
     if max_workers < 1:
         raise ValueError(f"max_workers must be >= 1, got {max_workers}")
+
     start_time = time.perf_counter()
     target_splits = EXPECTED_SPLIT_COUNTS if expected_splits is None else expected_splits
     target_classes = EXPECTED_CLASS_COUNTS if expected_classes is None else expected_classes
@@ -253,123 +375,30 @@ def verify_raw_dataset(
     if not masks_root.is_dir():
         raise DatasetVerificationError(f"Missing masks directory at {masks_root}")
 
-    df = pd.read_csv(labels_path, keep_default_na=True)
-
-    actual_columns = tuple(df.columns)
-    if actual_columns != LABELS_COLUMNS:
-        raise DatasetVerificationError(
-            f"labels.csv columns mismatch: expected {LABELS_COLUMNS}, got {actual_columns}"
-        )
-
-    if len(df) != expected_total:
-        raise DatasetVerificationError(
-            f"Row count mismatch: expected {expected_total}, got {len(df)}"
-        )
-
-    required_non_null = ("image", "label", "split", "image_path", "mask_path")
-    for col in required_non_null:
-        null_count = int(df[col].isna().sum())
-        if null_count > 0:
-            raise DatasetVerificationError(f"Column '{col}' contains {null_count} missing values.")
-
-    if not df["image"].is_unique:
-        dup_count = int(df["image"].duplicated().sum())
-        raise DatasetVerificationError(f"Found {dup_count} duplicate image IDs in labels.csv.")
-
-    invalid_splits = set(df["split"].unique()) - set(SPLIT_NAMES)
-    if invalid_splits:
-        raise DatasetVerificationError(f"Unexpected split names: {sorted(invalid_splits)}")
-
-    split_counts = {
-        split_name: int((df["split"] == split_name).sum()) for split_name in SPLIT_NAMES
-    }
-    if split_counts != target_splits:
-        raise DatasetVerificationError(
-            f"Split counts mismatch: expected {target_splits}, got {split_counts}"
-        )
-
-    invalid_labels = set(df["label"].unique()) - set(CLASS_NAMES)
-    if invalid_labels:
-        raise DatasetVerificationError(f"Unexpected class labels: {sorted(invalid_labels)}")
-
-    class_counts = {
-        cls_name: int((df["label"] == cls_name).sum()) for cls_name in CLASS_NAMES
-    }
-    if target_classes and class_counts != target_classes:
-        raise DatasetVerificationError(
-            f"Class counts mismatch: expected {target_classes}, got {class_counts}"
-        )
-
-    expected_img_paths = (
-        "images/" + df["split"] + "/" + df["label"] + "/" + df["image"] + ".jpg"
+    # Keep literal placeholder strings like "nan"/"null" intact so lesion_id validation catches them.
+    df = pd.read_csv(labels_path, keep_default_na=False, na_values=[""])
+    split_counts, class_counts = _validate_labels_schema_and_counts(
+        df,
+        expected_total=expected_total,
+        target_splits=target_splits,
+        target_classes=target_classes,
     )
-    expected_mask_paths = (
-        "masks/" + df["split"] + "/" + df["label"] + "/" + df["image"] + ".png"
-    )
-    if not (df["image_path"] == expected_img_paths).all():
-        bad_row = df.loc[df["image_path"] != expected_img_paths, "image_path"].iloc[0]
-        raise DatasetVerificationError(
-            f"Non-canonical or non-relative image_path detected: {bad_row}"
-        )
-    if not (df["mask_path"] == expected_mask_paths).all():
-        bad_row = df.loc[df["mask_path"] != expected_mask_paths, "mask_path"].iloc[0]
-        raise DatasetVerificationError(
-            f"Non-canonical or non-relative mask_path detected: {bad_row}"
-        )
-
+    pairs = _validate_canonical_paths(df, raw_dir)
     unique_lesions = _verify_disjoint_lesion_ids(df)
-
-    pairs = [
-        (raw_dir / img_rel, raw_dir / mask_rel)
-        for img_rel, mask_rel in zip(df["image_path"], df["mask_path"], strict=True)
-    ]
-
-    mask_modes_seen: set[str] = set()
-    if check_dimensions:
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
-        try:
-            futures = [
-                pool.submit(_inspect_pair_headers, pair, IMAGE_SIZE) for pair in pairs
-            ]
-            for future in concurrent.futures.as_completed(futures):
-                mask_modes_seen.add(future.result())
-        except Exception:
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise
-        else:
-            pool.shutdown(wait=True)
-    else:
-        for img_path, mask_path in pairs:
-            if not img_path.is_file():
-                raise DatasetVerificationError(f"Missing image file: {img_path}")
-            if not mask_path.is_file():
-                raise DatasetVerificationError(f"Missing mask file: {mask_path}")
-
-    disk_image_count = sum(
-        1 for path in images_root.rglob("*") if path.is_file() and path.name != ".gitkeep"
+    mask_modes = _verify_image_mask_pairs(
+        pairs=pairs,
+        images_root=images_root,
+        masks_root=masks_root,
+        expected_total=expected_total,
+        check_dimensions=check_dimensions,
+        max_workers=max_workers,
     )
-    disk_mask_count = sum(
-        1 for path in masks_root.rglob("*") if path.is_file() and path.name != ".gitkeep"
-    )
-    if disk_image_count != expected_total:
-        raise DatasetVerificationError(
-            f"Disk image count mismatch: expected {expected_total}, found {disk_image_count}"
-        )
-    if disk_mask_count != expected_total:
-        raise DatasetVerificationError(
-            f"Disk mask count mismatch: expected {expected_total}, found {disk_mask_count}"
-        )
 
     missing_counts = {col: int(df[col].isna().sum()) for col in LABELS_COLUMNS}
     elapsed = round(time.perf_counter() - start_time, 3)
 
-    try:
-        display_dir = raw_dir.resolve().relative_to(PROJECT_ROOT).as_posix()
-    except ValueError:
-        display_dir = raw_dir.name
-
     return DatasetVerificationReport(
-        raw_dir=display_dir,
+        raw_dir=format_display_path(raw_dir),
         total_rows=len(df),
         split_counts=split_counts,
         class_counts=class_counts,
@@ -377,15 +406,14 @@ def verify_raw_dataset(
         unique_non_null_lesions=unique_lesions,
         checked_dimensions=check_dimensions,
         image_size=IMAGE_SIZE,
-        mask_modes=tuple(sorted(mask_modes_seen)),
+        mask_modes=mask_modes,
         elapsed_seconds=elapsed,
     )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Download and verify the ISIC 2019 preprocessed leakage-free dataset."
-    )
+    """Parse and validate CLI flags for dataset download and integrity checks."""
+    parser = argparse.ArgumentParser(description="Download and verify the ISIC 2019 preprocessed leakage-free dataset.")
     parser.add_argument(
         "--raw-dir",
         type=Path,
@@ -426,6 +454,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run optional dataset download followed by full raw dataset verification."""
     seed_everything(DEFAULT_SEED)
     args = parse_args(argv)
 
@@ -442,11 +471,7 @@ def main(argv: list[str] | None = None) -> int:
         check_dimensions=not args.skip_dimensions,
         max_workers=args.workers,
     )
-    dim_label = (
-        f"{report.image_size[0]}x{report.image_size[1]}"
-        if report.checked_dimensions
-        else "dimensions skipped"
-    )
+    dim_label = f"{report.image_size[0]}x{report.image_size[1]}" if report.checked_dimensions else "dimensions skipped"
     logger.info(
         "Verified %d image-mask pairs (%s) across splits %s in %.2fs.",
         report.total_rows,
