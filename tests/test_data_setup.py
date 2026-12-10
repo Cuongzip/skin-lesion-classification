@@ -232,7 +232,7 @@ def test_download_dataset_recovers_after_mid_masks_interruption(
         return real_copytree(src, dst, *args, **kwargs)
 
     monkeypatch.setattr(download_data, "_download_with_kagglehub", lambda _slug: source_raw)
-    monkeypatch.setattr(download_data.shutil, "copytree", _interrupt_on_masks)
+    monkeypatch.setattr(shutil, "copytree", _interrupt_on_masks)
 
     with pytest.raises(OSError, match="mid-masks"):
         download_dataset(raw_dir=target_raw, method="kagglehub", force=False)
@@ -242,7 +242,7 @@ def test_download_dataset_recovers_after_mid_masks_interruption(
     assert (target_raw / "masks").is_dir()
     assert not (target_raw / "labels.csv").exists()
 
-    monkeypatch.setattr(download_data.shutil, "copytree", real_copytree)
+    monkeypatch.setattr(shutil, "copytree", real_copytree)
     download_dataset(raw_dir=target_raw, method="kagglehub", force=False)
 
     report = verify_raw_dataset(
