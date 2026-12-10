@@ -40,3 +40,6 @@ ipykernel>=6.29.0
 
 # Demo web app
 streamlit>=1.35.0
+
+# Automated testing
+pytest>=8.0.0

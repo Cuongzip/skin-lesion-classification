@@ -19,13 +19,16 @@ Các thành phần chính của hệ thống:
 skin-lesion-classification/
 ├── README.md                 # Project overview and setup instructions
 ├── requirements.txt          # Python 3.10+ dependencies
+├── pytest.ini                # Pytest discovery and slow test marker config
 ├── .gitignore                # Excludes raw data, embeddings, weights, and local secrets
 ├── data/
+│   ├── README.md             # Data dictionary, download instructions, and CC BY-NC 4.0 credits
 │   ├── raw/                  # Raw dataset (images/<split>/<class>/, masks/<split>/<class>/, labels.csv)
 │   ├── processed/            # Preprocessed metadata and ROI crops
 │   └── embeddings/           # Cached feature vectors from frozen backbones
 ├── notebooks/                # Exploration, training, and error analysis notebooks
 ├── src/                      # Core modules for data checks, preprocessing, training, and evaluation
+├── tests/                    # Automated unit and dataset integrity tests
 ├── models/                   # Saved checkpoints and calibration/threshold configs
 ├── app/                      # Streamlit demo application
 └── reports/                  # Figures, evaluation tables, and model card
@@ -52,7 +55,29 @@ pip install -r requirements.txt
 
 ### Chuẩn bị dữ liệu
 
-Tải bộ dữ liệu [ISIC 2019 Preprocessed, Leakage-Free Split](https://www.kaggle.com/datasets/sudarsan007r/isic-2019-preprocessed-leakage-free-split) (`~0,35 GB`, gồm `20.308` ảnh `train`, `2.448` ảnh `val` và `2.575` ảnh `test`) và giải nén vào thư mục `data/raw/` sao cho có đủ `images/`, `masks/` và `labels.csv`.
+Chạy lệnh sau từ thư mục gốc dự án (sau khi kích hoạt `.venv`) để tải bộ dữ liệu [ISIC 2019 Preprocessed, Leakage-Free Split](https://www.kaggle.com/datasets/sudarsan007r/isic-2019-preprocessed-leakage-free-split) (`~0,35 GB`) vào `data/raw/` và tự động kiểm định `25.331` cặp ảnh/mặt nạ (`train = 20.308`, `val = 2.448`, `test = 2.575`), đúng `9` cột `labels.csv` và không trùng `lesion_id` giữa các tập:
+
+```powershell
+# Tải tự động (ưu tiên kagglehub, tự chuyển sang Kaggle CLI nếu cần) và kiểm định toàn vẹn
+python -m src.data.download_data
+
+# Chỉ kiểm định khi đã giải nén sẵn dữ liệu vào data/raw/
+python -m src.data.download_data --verify-only
+```
+
+Nếu dùng Kaggle CLI, đặt khóa API cá nhân tại `%USERPROFILE%\.kaggle\kaggle.json` và không đưa tệp khóa vào Git. Xem chi tiết từ điển `9` cột, phân bố `8` lớp và lệnh chạy trên Google Colab hoặc Kaggle Notebook tại [data/README.md](data/README.md).
+
+### Kiểm thử
+
+Chạy kiểm thử tự động cho cấu hình, hàm cố định `seed = 42` và bộ kiểm định dữ liệu:
+
+```powershell
+# Chạy nhanh bộ unit test
+pytest -m "not slow"
+
+# Chạy toàn bộ test, bao gồm kiểm định header trên đủ 25.331 cặp ảnh và mặt nạ
+pytest
+```
 
 ## Giấy phép dữ liệu
 
