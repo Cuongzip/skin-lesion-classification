@@ -17,21 +17,22 @@ Các thành phần chính của hệ thống:
 
 ```text
 skin-lesion-classification/
-├── README.md                 # Project overview and setup instructions
-├── requirements.txt          # Python 3.10+ dependencies
-├── pytest.ini                # Pytest discovery and slow test marker config
-├── .gitignore                # Excludes raw data, embeddings, weights, and local secrets
+├── README.md                 # Tổng quan dự án và hướng dẫn cài đặt
+├── requirements.txt          # Khai báo thư viện Python 3.10+ và cận phiên bản tương thích
+├── pyproject.toml            # Cấu hình ruff (lint/format) và mypy (kiểm tra kiểu tĩnh)
+├── pytest.ini                # Cấu hình phạm vi tìm test và marker slow
+├── .gitignore                # Loại trừ dữ liệu thô, embeddings, trọng số và khóa bí mật
 ├── data/
-│   ├── README.md             # Data dictionary, download instructions, and CC BY-NC 4.0 credits
-│   ├── raw/                  # Raw dataset (images/<split>/<class>/, masks/<split>/<class>/, labels.csv)
-│   ├── processed/            # Preprocessed metadata and ROI crops
-│   └── embeddings/           # Cached feature vectors from frozen backbones
-├── notebooks/                # Exploration, training, and error analysis notebooks
-├── src/                      # Core modules for data checks, preprocessing, training, and evaluation
-├── tests/                    # Automated unit and dataset integrity tests
-├── models/                   # Saved checkpoints and calibration/threshold configs
-├── app/                      # Streamlit demo application
-└── reports/                  # Figures, evaluation tables, and model card
+│   ├── README.md             # Từ điển dữ liệu 9 cột, lệnh tải và trích dẫn CC BY-NC 4.0
+│   ├── raw/                  # Dữ liệu gốc (images/<split>/<class>/, masks/<split>/<class>/, labels.csv)
+│   ├── processed/            # Siêu dữ liệu đã tiền xử lý và ảnh cắt ROI
+│   └── embeddings/           # Bộ nhớ đệm vector đặc trưng đóng băng
+├── notebooks/                # Chuỗi notebook khám phá, huấn luyện và phân tích lỗi
+├── src/                      # Mã nguồn lõi cho kiểm định dữ liệu, tiền xử lý, huấn luyện và đánh giá
+├── tests/                    # Bộ kiểm thử đơn vị và kiểm định toàn vẹn dữ liệu
+├── models/                   # Trọng số mô hình và cấu hình hiệu chỉnh/ngưỡng chuyển khám
+├── app/                      # Ứng dụng demo hỗ trợ sàng lọc Streamlit
+└── reports/                  # Biểu đồ, bảng đánh giá, tài liệu kỹ thuật và Model Card
 ```
 
 ## Cài đặt

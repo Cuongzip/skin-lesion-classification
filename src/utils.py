@@ -1,5 +1,7 @@
 """Reproducibility seeding, relative path resolution, and JSON serialization helpers."""
 
+from __future__ import annotations
+
 import json
 import logging
 import os
@@ -37,24 +39,42 @@ def seed_everything(seed: int = DEFAULT_SEED, deterministic: bool = True) -> int
 
 
 def ensure_dir(path: Path) -> Path:
+    """Create a directory and any missing parent directories, then return it."""
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
+def resolve_relative_path(relative_path: str | Path, root: Path = PROJECT_ROOT) -> Path:
+    """Resolve a strictly relative path inside root and block directory traversal."""
+    if isinstance(relative_path, str) and not relative_path.strip():
+        raise ValueError("Expected a non-empty relative path.")
+
+    candidate = Path(relative_path)
+    if candidate.is_absolute() or candidate.drive or candidate.root:
+        raise ValueError(f"Expected a path relative to {root}, got: {candidate}")
+
+    resolved_root = root.resolve()
+    resolved = (resolved_root / candidate).resolve()
+    try:
+        resolved.relative_to(resolved_root)
+    except ValueError as exc:
+        raise ValueError(f"Path escapes root directory {resolved_root}: {relative_path}") from exc
+    return resolved
+
+
 def resolve_project_path(relative_path: str | Path) -> Path:
     """Resolve a strictly relative path against PROJECT_ROOT and block traversal."""
-    candidate = Path(relative_path)
-    if candidate.is_absolute():
-        raise ValueError(
-            f"Expected a path relative to project root, got: {candidate}")
+    return resolve_relative_path(relative_path, root=PROJECT_ROOT)
 
-    resolved = (PROJECT_ROOT / candidate).resolve()
+
+def format_display_path(path: Path | None, root: Path = PROJECT_ROOT) -> str:
+    """Format a path as root-relative POSIX text to avoid leaking host paths in reports."""
+    if path is None:
+        return ""
     try:
-        resolved.relative_to(PROJECT_ROOT)
-    except ValueError as exc:
-        raise ValueError(
-            f"Path escapes project root: {relative_path}") from exc
-    return resolved
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.name
 
 
 def get_logger(name: str, level: int = logging.INFO) -> logging.Logger:
@@ -69,18 +89,36 @@ def get_logger(name: str, level: int = logging.INFO) -> logging.Logger:
         )
         handler.setFormatter(formatter)
         logger.addHandler(handler)
-    for handler in logger.handlers:
-        handler.setLevel(level)
+    for existing_handler in logger.handlers:
+        existing_handler.setLevel(level)
     logger.propagate = False
     return logger
+
+
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, Path):
+        return obj.as_posix()
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
 def save_json(data: Mapping[str, Any], path: Path) -> Path:
     """Write a mapping to UTF-8 JSON with deterministic key ordering."""
     ensure_dir(path.parent)
     with path.open("w", encoding="utf-8") as handle:
-        json.dump(dict(data), handle, indent=2,
-                  sort_keys=True, ensure_ascii=False)
+        json.dump(
+            dict(data),
+            handle,
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=False,
+            default=_json_default,
+        )
         handle.write("\n")
     return path
 

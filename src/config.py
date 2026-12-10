@@ -30,14 +30,12 @@ KAGGLE_DATASET_SLUG: Final[str] = "sudarsan007r/isic-2019-preprocessed-leakage-f
 CLASS_NAMES: Final[list[str]] = ["MEL", "NV", "BCC", "AK", "BKL", "DF", "VASC", "SCC"]
 NUM_CLASSES: Final[int] = len(CLASS_NAMES)
 CLASS_TO_IDX: Final[dict[str, int]] = {name: idx for idx, name in enumerate(CLASS_NAMES)}
-IDX_TO_CLASS: Final[dict[int, str]] = {idx: name for idx, name in enumerate(CLASS_NAMES)}
+IDX_TO_CLASS: Final[dict[int, str]] = dict(enumerate(CLASS_NAMES))
 
 # AK is grouped with malignant classes because 5%-10% progress to invasive SCC.
 REFERRAL_CLASSES: Final[tuple[str, ...]] = ("MEL", "BCC", "SCC", "AK")
 BENIGN_CLASSES: Final[tuple[str, ...]] = ("NV", "BKL", "VASC", "DF")
-REFERRAL_CLASS_INDICES: Final[tuple[int, ...]] = tuple(
-    CLASS_TO_IDX[name] for name in REFERRAL_CLASSES
-)
+REFERRAL_CLASS_INDICES: Final[tuple[int, ...]] = tuple(CLASS_TO_IDX[name] for name in REFERRAL_CLASSES)
 
 LABELS_COLUMNS: Final[tuple[str, ...]] = (
     "image",
@@ -85,6 +83,11 @@ FORBIDDEN_FEATURE_COLUMNS: Final[tuple[str, ...]] = (
     "mask_path",
     "split",
     "label",
+)
+
+# Reject stringified placeholders from upstream .fillna() or .astype(str) calls.
+FORBIDDEN_LESION_PLACEHOLDERS: Final[frozenset[str]] = frozenset(
+    {"unknown", "unk", "nan", "none", "null", "na", "n/a", "missing"}
 )
 
 SINGLETON_CLUSTER_PREFIX: Final[str] = "singleton_"

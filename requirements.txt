@@ -41,5 +41,7 @@ ipykernel>=6.29.0
 # Demo web app
 streamlit>=1.35.0
 
-# Automated testing
+# Automated testing and static quality checks
 pytest>=8.0.0
+ruff>=0.8.0
+mypy>=1.13.0
