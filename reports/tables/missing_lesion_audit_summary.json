@@ -1,0 +1,73 @@
+{
+  "audited_rows_written": 419,
+  "backbone": "mobilenetv3_large_100",
+  "cv_splits_verified": 5,
+  "elapsed_seconds": 729.391,
+  "embedding_dim": 1280,
+  "embedding_source": "timm_on_the_fly",
+  "flagged_counts_by_scope": {
+    "eval_known_vs_train_missing": 2,
+    "eval_missing_vs_all_train": 7,
+    "test_known_vs_val_missing": 0,
+    "test_missing_vs_all_val": 0
+  },
+  "flagged_counts_by_split": {
+    "test": 7,
+    "total": 9,
+    "val": 2
+  },
+  "output_csv": "reports/tables/missing_lesion_audit.csv",
+  "output_summary_json": "reports/tables/missing_lesion_audit_summary.json",
+  "split_report": {
+    "missing_lesion_counts": {
+      "test": 211,
+      "total": 2084,
+      "train": 1667,
+      "val": 206
+    },
+    "split_counts": {
+      "test": 2575,
+      "train": 20308,
+      "val": 2448
+    },
+    "total_rows": 25331,
+    "unique_clusters": {
+      "test": 1394,
+      "total": 13931,
+      "train": 11144,
+      "val": 1393
+    },
+    "unique_known_lesions": {
+      "test": 1183,
+      "total": 11847,
+      "train": 9477,
+      "val": 1187
+    }
+  },
+  "suspected_test_images": [
+    "ISIC_0000162",
+    "ISIC_0000229",
+    "ISIC_0010853",
+    "ISIC_0012290_downsampled",
+    "ISIC_0012970_downsampled",
+    "ISIC_0013032_downsampled",
+    "ISIC_0016003_downsampled"
+  ],
+  "thresholds": {
+    "cosine_min_sim": 0.9421,
+    "joint_cosine_min_sim": 0.9348,
+    "joint_phash_max_dist": 10,
+    "phash_cosine_min_sim": 0.8357,
+    "phash_max_dist": 6
+  },
+  "train_reference": {
+    "inter_1nn_cosine_p95": 0.917492,
+    "inter_1nn_cosine_p99": 0.934793,
+    "inter_1nn_cosine_p995": 0.942077,
+    "inter_1nn_phash_p01": 4.0,
+    "intra_best_cosine_p50": 0.835658,
+    "intra_best_phash_p50": 22.0,
+    "n_intra_queries": 13226,
+    "n_sampled_inter_queries": 1000
+  }
+}
