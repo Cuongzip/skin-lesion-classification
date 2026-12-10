@@ -1,0 +1,74 @@
+# Raw data, processed images, masks, and cached embeddings
+data/raw/*
+data/processed/*
+data/embeddings/*
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.tif
+*.tiff
+*.npy
+*.npz
+*.parquet
+*.feather
+*.h5
+*.hdf5
+
+# Track report figures and app static assets
+!reports/figures/*.png
+!reports/figures/*.jpg
+!reports/figures/*.svg
+!reports/figures/*.pdf
+!app/assets/**
+
+# Trained weights (commit download scripts or metadata only)
+models/*
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.joblib
+*.pkl
+*.safetensors
+
+# Demo recordings
+*.mp4
+*.mov
+*.avi
+*.mkv
+
+# Python environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# Local secrets and API credentials
+.env
+.env.*
+kaggle.json
+secrets.toml
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+~$*
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+
+# Keep directory placeholders
+!**/.gitkeep
