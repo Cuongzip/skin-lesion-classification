@@ -1,0 +1,55 @@
+# Linting, formatting, and static type-checking configuration for src/ and tests/.
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "B",
+    "C4",
+    "UP",
+    "SIM",
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_return_any = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+
+[[tool.mypy.overrides]]
+module = "tests.*"
+disallow_untyped_defs = false
+
+[[tool.mypy.overrides]]
+module = [
+    "albumentations.*",
+    "cv2.*",
+    "imagehash.*",
+    "kagglehub.*",
+    "lightgbm.*",
+    "matplotlib.*",
+    "pandas.*",
+    "PIL.*",
+    "pytest.*",
+    "scipy.*",
+    "seaborn.*",
+    "segmentation_models_pytorch.*",
+    "sklearn.*",
+    "streamlit.*",
+    "timm.*",
+    "torch.*",
+    "torchvision.*",
+    "umap.*",
+]
+ignore_missing_imports = true
