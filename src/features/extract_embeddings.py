@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -14,15 +15,17 @@ import numpy as np
 import pandas as pd
 import timm
 import torch
+from numpy.typing import NDArray
 from tqdm import tqdm
 
 from src.config import (
+    CLASS_NAMES,
     CLASS_TO_IDX,
     DEFAULT_SEED,
     EMBEDDINGS_DIR,
     EXPECTED_SPLIT_COUNTS,
     LABELS_CSV_PATH,
-    PROJECT_ROOT,
+    NUM_CLASSES,
     RAW_DATA_DIR,
     SPLIT_NAMES,
 )
@@ -32,17 +35,19 @@ from src.data.dataset import (
     canonicalize_backbone_name,
 )
 from src.data.leakage_check import load_verified_labels
-from src.utils import ensure_dir, get_logger, seed_everything
+from src.utils import ensure_dir, format_display_path, get_logger, seed_everything
 
 logger = get_logger("src.features.extract_embeddings")
 
-# Default three-backbone suite required for H2 handoff (W0.3, UMAP, and Frozen + LR).
+# Default three-backbone suite required for the H2 contract (W0.3, UMAP, and Frozen + LR).
 DEFAULT_BACKBONES: Final[tuple[str, ...]] = (
     "mobilenetv3_large_100",
     "efficientnet_b0",
     "convnext_tiny",
 )
 H2_REQUIRED_KEYS: Final[frozenset[str]] = frozenset({"embeddings", "image_ids", "labels"})
+# Default to single-process loading on Windows to avoid multiprocessing spawn overhead and errors.
+DEFAULT_CLI_WORKERS: Final[int] = 0 if os.name == "nt" else 4
 
 
 @dataclass(frozen=True)
@@ -88,13 +93,6 @@ def get_embedding_cache_path(
     return Path(embeddings_dir) / f"{canonical}_{split}.npz"
 
 
-def _format_display_path(path: Path) -> str:
-    try:
-        return path.resolve().relative_to(PROJECT_ROOT).as_posix()
-    except ValueError:
-        return path.name
-
-
 def build_frozen_feature_extractor(
     backbone_name: str,
     *,
@@ -111,21 +109,48 @@ def build_frozen_feature_extractor(
     return model
 
 
+def _extract_expected_h2_targets(split_df: pd.DataFrame) -> tuple[NDArray[np.str_], NDArray[np.int64]]:
+    """Validate split_df columns and extract normalized image_ids and H1 int64 labels."""
+    required_cols = {"image", "label"}
+    missing_cols = sorted(required_cols - set(split_df.columns))
+    if missing_cols:
+        raise ValueError(f"split_df missing required columns: {missing_cols}")
+    if split_df.empty:
+        raise ValueError("split_df must not be empty.")
+    if split_df["image"].isna().any():
+        raise ValueError("split_df column 'image' contains missing values.")
+
+    normalized_ids = split_df["image"].astype(str).str.strip()
+    if (normalized_ids == "").any():
+        raise ValueError("split_df column 'image' contains empty or whitespace-only image IDs.")
+    if not normalized_ids.is_unique:
+        duplicate_ids = sorted(normalized_ids[normalized_ids.duplicated()].unique())[:5]
+        raise ValueError(f"split_df column 'image' contains duplicate image IDs: {duplicate_ids}")
+
+    invalid_labels = set(split_df["label"].dropna().astype(str).unique()) - set(CLASS_NAMES)
+    if split_df["label"].isna().any() or invalid_labels:
+        raise ValueError(f"split_df contains unexpected or missing class labels: {sorted(invalid_labels)}")
+
+    expected_ids = normalized_ids.to_numpy(dtype=str)
+    expected_labels = split_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
+    return expected_ids, expected_labels
+
+
 def validate_h2_arrays(
-    embeddings: np.ndarray,
-    image_ids: np.ndarray,
-    labels: np.ndarray,
+    embeddings: NDArray[Any],
+    image_ids: NDArray[Any],
+    labels: NDArray[Any],
     *,
-    expected_image_ids: np.ndarray | None = None,
-    expected_labels: np.ndarray | None = None,
+    expected_image_ids: NDArray[Any] | None = None,
+    expected_labels: NDArray[Any] | None = None,
     context: str = "H2 cache",
 ) -> None:
-    """Verify strict H2 dtypes, finiteness, non-zero norms, and row alignment."""
+    """Verify strict H2 dtypes, non-empty shapes, finiteness, label bounds, and row alignment."""
     if embeddings.dtype != np.float32:
         raise ValueError(f"{context}: expected embeddings dtype float32, got {embeddings.dtype}")
-    if embeddings.ndim != 2 or embeddings.shape[1] < 2:
+    if embeddings.ndim != 2 or embeddings.shape[0] < 1 or embeddings.shape[1] < 2:
         raise ValueError(
-            f"{context}: expected 2D embeddings with D >= 2, got shape {embeddings.shape}"
+            f"{context}: expected non-empty 2D embeddings with N >= 1 and D >= 2, got shape {embeddings.shape}"
         )
     if not np.isfinite(embeddings).all():
         raise ValueError(f"{context}: embeddings contain NaN or Inf values.")
@@ -136,19 +161,25 @@ def validate_h2_arrays(
     if image_ids.dtype.kind not in {"U", "S"}:
         raise ValueError(f"{context}: image_ids must have string dtype, got {image_ids.dtype}")
     if image_ids.shape != (embeddings.shape[0],):
-        raise ValueError(
-            f"{context}: image_ids shape {image_ids.shape} mismatches rows {embeddings.shape[0]}"
-        )
+        raise ValueError(f"{context}: image_ids shape {image_ids.shape} mismatches rows {embeddings.shape[0]}")
+
+    id_strings = image_ids.astype(str, copy=False)
+    stripped_ids = [item.strip() for item in id_strings.tolist()]
+    if any(not item for item in stripped_ids):
+        raise ValueError(f"{context}: image_ids contain empty or whitespace-only values.")
+    if len(set(stripped_ids)) != len(stripped_ids):
+        raise ValueError(f"{context}: image_ids contain duplicate entries.")
 
     if labels.dtype != np.int64 or labels.shape != (embeddings.shape[0],):
         raise ValueError(
-            f"{context}: expected labels int64 shape ({embeddings.shape[0]},), "
-            f"got {labels.dtype} {labels.shape}"
+            f"{context}: expected labels int64 shape ({embeddings.shape[0]},), got {labels.dtype} {labels.shape}"
+        )
+    if (labels < 0).any() or (labels >= NUM_CLASSES).any():
+        raise ValueError(
+            f"{context}: labels must be in [0, {NUM_CLASSES - 1}], got range [{int(labels.min())}, {int(labels.max())}]"
         )
 
-    if expected_image_ids is not None and not np.array_equal(
-        image_ids.astype(str, copy=False), expected_image_ids.astype(str, copy=False)
-    ):
+    if expected_image_ids is not None and not np.array_equal(id_strings, expected_image_ids.astype(str, copy=False)):
         raise ValueError(f"{context}: image_ids do not align with labels.csv row order.")
     if expected_labels is not None and not np.array_equal(labels, expected_labels):
         raise ValueError(f"{context}: labels do not match H1 CLASS_TO_IDX ordering.")
@@ -157,27 +188,38 @@ def validate_h2_arrays(
 def save_h2_npz(
     output_path: Path,
     *,
-    embeddings: np.ndarray,
-    image_ids: np.ndarray,
-    labels: np.ndarray,
+    embeddings: NDArray[Any],
+    image_ids: NDArray[Any],
+    labels: NDArray[Any],
     compressed: bool = True,
 ) -> Path:
-    """Atomically write H2 arrays to .npz readable with allow_pickle=False."""
-    emb_f32 = np.ascontiguousarray(embeddings, dtype=np.float32)
-    ids_str = np.asarray(image_ids, dtype=str)
-    labels_i64 = np.ascontiguousarray(labels, dtype=np.int64)
-    validate_h2_arrays(emb_f32, ids_str, labels_i64, context=output_path.name)
+    """Validate without lossy casting and atomically write H2 arrays to .npz."""
+    emb_arr = np.asarray(embeddings)
+    ids_arr = np.asarray(image_ids)
+    labels_arr = np.asarray(labels)
+    validate_h2_arrays(emb_arr, ids_arr, labels_arr, context=output_path.name)
+
+    emb_f32 = np.ascontiguousarray(emb_arr, dtype=np.float32)
+    ids_str = np.ascontiguousarray(ids_arr.astype(str, copy=False))
+    labels_i64 = np.ascontiguousarray(labels_arr, dtype=np.int64)
 
     ensure_dir(output_path.parent)
-    tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    tmp_path: Path | None = None
     saver = np.savez_compressed if compressed else np.savez
     try:
-        with tmp_path.open("wb") as handle:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=output_path.parent,
+            prefix=f".{output_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
             saver(handle, embeddings=emb_f32, image_ids=ids_str, labels=labels_i64)
         os.replace(tmp_path, output_path)
     except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         raise
     return output_path
 
@@ -193,16 +235,12 @@ def verify_h2_npz_file(
     with np.load(npz_path, allow_pickle=False) as archive:
         actual_keys = set(archive.files)
         if actual_keys != H2_REQUIRED_KEYS:
-            raise ValueError(
-                f"{npz_path.name}: expected keys {sorted(H2_REQUIRED_KEYS)}, "
-                f"got {sorted(actual_keys)}"
-            )
+            raise ValueError(f"{npz_path.name}: expected keys {sorted(H2_REQUIRED_KEYS)}, got {sorted(actual_keys)}")
         embeddings = archive["embeddings"]
         image_ids = archive["image_ids"]
         labels = archive["labels"]
 
-    expected_ids = split_df["image"].astype(str).str.strip().to_numpy(dtype=str)
-    expected_labels = split_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
+    expected_ids, expected_labels = _extract_expected_h2_targets(split_df)
     validate_h2_arrays(
         embeddings,
         image_ids,
@@ -226,7 +264,7 @@ def extract_split_embeddings(
     device: torch.device,
     use_amp: bool = True,
     show_progress: bool = False,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[NDArray[np.float32], NDArray[np.str_], NDArray[np.int64]]:
     """Run deterministic inference over one split and return (embeddings, image_ids, labels)."""
     # Frozen embedding extraction must always use deterministic eval transforms without shuffling.
     dataset = ISICDataset(
@@ -245,9 +283,9 @@ def extract_split_embeddings(
     )
 
     amp_enabled = use_amp and (device.type == "cuda")
-    feature_chunks: list[np.ndarray] = []
+    feature_chunks: list[NDArray[np.float32]] = []
     collected_ids: list[str] = []
-    collected_labels: list[np.ndarray] = []
+    collected_labels: list[NDArray[np.int64]] = []
 
     iterator: Any = loader
     if show_progress:
@@ -265,16 +303,15 @@ def extract_split_embeddings(
                 features = model(images)
             if features.ndim > 2:
                 features = features.flatten(start_dim=1)
-            feature_chunks.append(features.float().cpu().numpy())
+            feature_chunks.append(features.float().cpu().numpy().astype(np.float32, copy=False))
             collected_ids.extend(str(img_id) for img_id in batch["image_id"])
             collected_labels.append(batch["label"].cpu().numpy().astype(np.int64, copy=False))
 
-    embeddings = np.concatenate(feature_chunks, axis=0).astype(np.float32, copy=False)
-    image_ids = np.asarray(collected_ids, dtype=str)
-    labels = np.concatenate(collected_labels, axis=0).astype(np.int64, copy=False)
+    embeddings: NDArray[np.float32] = np.concatenate(feature_chunks, axis=0).astype(np.float32, copy=False)
+    image_ids: NDArray[np.str_] = np.asarray(collected_ids, dtype=str)
+    labels: NDArray[np.int64] = np.concatenate(collected_labels, axis=0).astype(np.int64, copy=False)
 
-    expected_ids = split_df["image"].astype(str).str.strip().to_numpy(dtype=str)
-    expected_labels = split_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
+    expected_ids, expected_labels = _extract_expected_h2_targets(split_df)
     validate_h2_arrays(
         embeddings,
         image_ids,
@@ -284,6 +321,16 @@ def extract_split_embeddings(
         context=f"{backbone_name}_{split}",
     )
     return embeddings, image_ids, labels
+
+
+def _find_duplicates(items: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for item in items:
+        if item in seen and item not in duplicates:
+            duplicates.append(item)
+        seen.add(item)
+    return duplicates
 
 
 def extract_and_cache_embeddings(
@@ -308,9 +355,19 @@ def extract_and_cache_embeddings(
     seed_everything(seed)
     if not backbones:
         raise ValueError("backbones must contain at least one model name.")
+    canonical_backbones = [canonicalize_backbone_name(raw_backbone) for raw_backbone in backbones]
+    dup_backbones = _find_duplicates(canonical_backbones)
+    if dup_backbones:
+        raise ValueError(f"Duplicate backbones are not allowed (after canonicalization): {dup_backbones}")
+
+    if not splits:
+        raise ValueError("splits must contain at least one split name.")
     invalid_splits = [s for s in splits if s not in SPLIT_NAMES]
     if invalid_splits:
         raise ValueError(f"Unsupported split names: {invalid_splits}")
+    dup_splits = _find_duplicates(splits)
+    if dup_splits:
+        raise ValueError(f"Duplicate splits are not allowed: {dup_splits}")
 
     resolved_device = resolve_device(device)
     amp_active = use_amp and (resolved_device.type == "cuda")
@@ -319,13 +376,11 @@ def extract_and_cache_embeddings(
         expected_splits=expected_splits,
     )
     split_frames = {
-        split_name: verified_df.loc[verified_df["split"] == split_name].reset_index(drop=True)
-        for split_name in splits
+        split_name: verified_df.loc[verified_df["split"] == split_name].reset_index(drop=True) for split_name in splits
     }
 
     artifacts: list[EmbeddingCacheArtifact] = []
-    for raw_backbone in backbones:
-        canonical = canonicalize_backbone_name(raw_backbone)
+    for canonical in canonical_backbones:
         pending_splits: list[str] = []
 
         for split_name in splits:
@@ -342,7 +397,7 @@ def extract_and_cache_embeddings(
                     EmbeddingCacheArtifact(
                         backbone=canonical,
                         split=split_name,
-                        output_path=_format_display_path(out_path),
+                        output_path=format_display_path(out_path),
                         num_samples=n_rows,
                         embedding_dim=dim,
                         device=str(resolved_device),
@@ -405,7 +460,7 @@ def extract_and_cache_embeddings(
                     EmbeddingCacheArtifact(
                         backbone=canonical,
                         split=split_name,
-                        output_path=_format_display_path(out_path),
+                        output_path=format_display_path(out_path),
                         num_samples=n_rows,
                         embedding_dim=dim,
                         device=str(resolved_device),
@@ -423,9 +478,7 @@ def extract_and_cache_embeddings(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Extract frozen timm backbone embeddings into H2 .npz caches."
-    )
+    parser = argparse.ArgumentParser(description="Extract frozen timm backbone embeddings into H2 .npz caches.")
     parser.add_argument(
         "--backbones",
         nargs="+",
@@ -443,7 +496,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--labels-csv", type=Path, default=LABELS_CSV_PATH)
     parser.add_argument("--embeddings-dir", type=Path, default=EMBEDDINGS_DIR)
     parser.add_argument("--batch-size", type=int, default=64)
-    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_CLI_WORKERS,
+        help="DataLoader worker processes (default: 0 on Windows, 4 on POSIX).",
+    )
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     parser.add_argument("--no-amp", action="store_true", help="Disable CUDA fp16 autocast.")
     parser.add_argument("--force", action="store_true", help="Overwrite existing .npz files.")
