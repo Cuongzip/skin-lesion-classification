@@ -16,6 +16,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
+from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score, recall_score, roc_auc_score
@@ -23,6 +24,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import Normalizer, StandardScaler
 
 from src.config import (
+    CLASS_NAMES,
     CLASS_TO_IDX,
     DEFAULT_SEED,
     EMBEDDINGS_DIR,
@@ -134,6 +136,36 @@ def _prepare_train_val_splits(
     return train_df, val_df, y_train, y_val
 
 
+def _validate_split_df_targets(split_df: pd.DataFrame) -> tuple[NDArray[np.str_], NDArray[np.int64]]:
+    """Validate required split_df columns and extract clean image IDs and H1 int64 labels."""
+    required_cols = {"image", "label"}
+    missing_cols = sorted(required_cols - set(split_df.columns))
+    if missing_cols:
+        raise ValueError(f"split_df missing required columns: {missing_cols}")
+
+    image_series = split_df["image"]
+    if image_series.isna().any():
+        raise ValueError("split_df column 'image' contains missing values.")
+    normalized_ids = image_series.astype(str).str.strip()
+    if (normalized_ids == "").any():
+        raise ValueError("split_df column 'image' contains empty or whitespace-only values.")
+    if not normalized_ids.is_unique:
+        duplicate_ids = sorted(normalized_ids[normalized_ids.duplicated()].unique())[:5]
+        raise ValueError(f"split_df column 'image' contains duplicate image IDs: {duplicate_ids}")
+
+    label_series = split_df["label"]
+    if label_series.isna().any():
+        raise ValueError("split_df column 'label' contains missing values.")
+    invalid_mask = ~label_series.isin(CLASS_NAMES)
+    if invalid_mask.any():
+        invalid_values = sorted({repr(val) for val in label_series[invalid_mask].tolist()})[:5]
+        raise ValueError(f"split_df column 'label' contains invalid class labels: {invalid_values}")
+
+    expected_ids: NDArray[np.str_] = normalized_ids.to_numpy(dtype=str)
+    expected_labels: NDArray[np.int64] = label_series.astype(object).map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
+    return expected_ids, expected_labels
+
+
 def load_split_h2_embeddings(
     split_df: pd.DataFrame,
     *,
@@ -149,9 +181,13 @@ def load_split_h2_embeddings(
     if split_df.empty:
         raise ValueError(f"split_df for split '{split}' must not be empty.")
     if "split" in split_df.columns:
+        if split_df["split"].isna().any():
+            raise ValueError(f"split_df column 'split' contains missing values for '{split}'.")
         present_splits = set(split_df["split"].astype(str).unique())
         if present_splits != {split}:
             raise ValueError(f"split_df contains rows outside '{split}': {sorted(present_splits)}")
+
+    expected_ids, expected_labels = _validate_split_df_targets(split_df)
 
     from src.data.dataset import canonicalize_backbone_name
     from src.features.extract_embeddings import H2_REQUIRED_KEYS, get_embedding_cache_path, validate_h2_arrays
@@ -160,9 +196,6 @@ def load_split_h2_embeddings(
     npz_path = get_embedding_cache_path(canonical, split, embeddings_dir)
     if not npz_path.is_file():
         raise FileNotFoundError(f"Missing H2 embedding cache at {npz_path}")
-
-    expected_ids = split_df["image"].astype(str).str.strip().to_numpy(dtype=str)
-    expected_labels = split_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
 
     with np.load(npz_path, allow_pickle=False) as archive:
         actual_keys = set(archive.files)
@@ -362,22 +395,23 @@ def run_metadata_lightgbm_baseline(
         x_fold_va = fold_prep.transform(train_df.iloc[fold_va_idx].reset_index(drop=True))
         fold_matrices.append((x_fold_tr, y_train[fold_tr_idx], x_fold_va, y_train[fold_va_idx]))
 
+    base_params: dict[str, Any] = {
+        "class_weight": "balanced",
+        "subsample": 0.8,
+        "subsample_freq": 1,
+        "colsample_bytree": 0.8,
+        "random_state": seed,
+        "deterministic": True,
+        "force_col_wise": True,
+        "n_jobs": 1,
+        "verbosity": -1,
+    }
     best_score = -1.0
     best_cfg = dict(grid[0])
     for cfg in grid:
         fold_scores: list[float] = []
         for x_fold_tr, y_fold_tr, x_fold_va, y_fold_va in fold_matrices:
-            clf = lgb.LGBMClassifier(
-                class_weight="balanced",
-                subsample=0.8,
-                colsample_bytree=0.8,
-                random_state=seed,
-                deterministic=True,
-                force_col_wise=True,
-                n_jobs=1,
-                verbosity=-1,
-                **cfg,
-            )
+            clf = lgb.LGBMClassifier(**{**base_params, **cfg})
             clf.fit(x_fold_tr, y_fold_tr)
             fold_preds = np.asarray(clf.predict(x_fold_va), dtype=np.int64)
             fold_scores.append(float(balanced_accuracy_score(y_fold_va, fold_preds)))
@@ -390,17 +424,7 @@ def run_metadata_lightgbm_baseline(
     x_train = preprocessor.fit_transform(train_df)
     x_val = preprocessor.transform(val_df)
 
-    final_clf = lgb.LGBMClassifier(
-        class_weight="balanced",
-        subsample=0.8,
-        colsample_bytree=0.8,
-        random_state=seed,
-        deterministic=True,
-        force_col_wise=True,
-        n_jobs=1,
-        verbosity=-1,
-        **best_cfg,
-    )
+    final_clf = lgb.LGBMClassifier(**{**base_params, **best_cfg})
     final_clf.fit(x_train, y_train)
     val_proba = _align_class_probabilities(final_clf.predict_proba(x_val), final_clf.classes_)
     elapsed = time.perf_counter() - t0
@@ -500,20 +524,6 @@ def run_frozen_embedding_lr_baseline(
             best_score = mean_score
             best_c = c_val
 
-    final_norm = _build_embedding_normalizer(embedding_norm)
-    x_train_emb = np.asarray(final_norm.fit_transform(emb_train), dtype=np.float32)
-    x_val_emb = np.asarray(final_norm.transform(emb_val), dtype=np.float32)
-    preprocessor: MetadataPreprocessor | None = None
-    if include_metadata:
-        preprocessor = MetadataPreprocessor(include_interactions=include_interactions)
-        x_train_meta = preprocessor.fit_transform(train_df)
-        x_val_meta = preprocessor.transform(val_df)
-        x_train = np.ascontiguousarray(np.hstack([x_train_emb, x_train_meta]), dtype=np.float32)
-        x_val = np.ascontiguousarray(np.hstack([x_val_emb, x_val_meta]), dtype=np.float32)
-    else:
-        x_train = np.ascontiguousarray(x_train_emb, dtype=np.float32)
-        x_val = np.ascontiguousarray(x_val_emb, dtype=np.float32)
-
     final_clf = LogisticRegression(
         C=best_c,
         class_weight="balanced",
@@ -522,8 +532,33 @@ def run_frozen_embedding_lr_baseline(
         tol=1e-3,
         random_state=seed,
     )
-    final_clf.fit(x_train, y_train)
-    val_proba = _align_class_probabilities(final_clf.predict_proba(x_val), final_clf.classes_)
+    preprocessor: MetadataPreprocessor | None = None
+    if include_metadata:
+        preprocessor = MetadataPreprocessor(include_interactions=include_interactions)
+        x_train_meta = preprocessor.fit_transform(train_df)
+        x_val_meta = preprocessor.transform(val_df)
+        emb_dim = int(emb_train.shape[1])
+        meta_dim = int(x_train_meta.shape[1])
+        x_train = np.ascontiguousarray(np.hstack([emb_train, x_train_meta]), dtype=np.float32)
+        x_val = np.ascontiguousarray(np.hstack([emb_val, x_val_meta]), dtype=np.float32)
+        # Normalize only embedding columns so appended metadata stays in its fitted scale.
+        feature_transformer = ColumnTransformer(
+            transformers=[
+                ("embedding_norm", _build_embedding_normalizer(embedding_norm), slice(0, emb_dim)),
+                ("metadata", "passthrough", slice(emb_dim, emb_dim + meta_dim)),
+            ],
+            remainder="drop",
+            sparse_threshold=0.0,
+            verbose_feature_names_out=False,
+        )
+        estimator = Pipeline([("features", feature_transformer), ("classifier", final_clf)])
+    else:
+        x_train = np.ascontiguousarray(emb_train, dtype=np.float32)
+        x_val = np.ascontiguousarray(emb_val, dtype=np.float32)
+        estimator = Pipeline([("normalizer", _build_embedding_normalizer(embedding_norm)), ("classifier", final_clf)])
+
+    estimator.fit(x_train, y_train)
+    val_proba = _align_class_probabilities(estimator.predict_proba(x_val), estimator.classes_)
     elapsed = time.perf_counter() - t0
 
     model_name = "frozen_embedding_metadata_lr" if include_metadata else "frozen_embedding_lr"
@@ -544,7 +579,7 @@ def run_frozen_embedding_lr_baseline(
         y_val=y_val,
         val_proba=val_proba,
         train_time_sec=elapsed,
-        estimator=Pipeline([("normalizer", final_norm), ("classifier", final_clf)]),
+        estimator=estimator,
         preprocessor=preprocessor,
     )
 
