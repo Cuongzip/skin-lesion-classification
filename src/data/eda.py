@@ -1,0 +1,991 @@
+"""Reusable decision-oriented EDA analytics, statistical tests, and H2 UMAP helpers."""
+
+from __future__ import annotations
+
+import importlib
+import inspect
+import os
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, cast
+
+import numpy as np
+import pandas as pd
+from numpy.typing import NDArray
+from PIL import Image
+from scipy import stats
+
+from src.config import (
+    BENIGN_CLASSES,
+    CLASS_NAMES,
+    CLASS_TO_IDX,
+    DEFAULT_SEED,
+    EMBEDDINGS_DIR,
+    LABELS_COLUMNS,
+    PROJECT_ROOT,
+    RAW_DATA_DIR,
+    REFERRAL_CLASSES,
+    SPLIT_NAMES,
+)
+from src.data.leakage_check import assign_cluster_ids, normalize_optional_lesion_ids
+from src.utils import resolve_relative_path
+
+ENV_RAW_DIR: Final[str] = "SKIN_LESION_RAW_DIR"
+ENV_EMBEDDINGS_DIR: Final[str] = "SKIN_LESION_EMBEDDINGS_DIR"
+
+SOURCE_ORDER: Final[tuple[str, ...]] = ("HAM", "BCN", "MSK", "Unknown_Source")
+DEFAULT_UMAP_BACKBONE_PRIORITY: Final[tuple[str, ...]] = (
+    "efficientnet_b0",
+    "convnext_tiny",
+    "mobilenetv3_large_100",
+    "mobilenetv3_large",
+)
+H2_REQUIRED_KEYS: Final[frozenset[str]] = frozenset({"embeddings", "image_ids", "labels"})
+
+MASK_EXTREME_LOW: Final[float] = 0.02
+MASK_FALLBACK_LOW: Final[float] = 0.03
+MASK_EXTREME_HIGH: Final[float] = 0.90
+MASK_FALLBACK_HIGH: Final[float] = 0.92
+
+
+@dataclass(frozen=True)
+class UmapEmbeddingBundle:
+    """Train-only dual UMAP coordinates and original-space neighborhood diagnostics."""
+
+    backbone: str
+    cache_filename: str
+    sample_df: pd.DataFrame
+    coords: NDArray[np.float32]
+    embedding_dim: int
+    n_neighbors: int
+    min_dist: float
+    metric: str
+    knn_purity_label_orig: float
+    knn_purity_source_orig: float
+    chance_purity_label: float
+    chance_purity_source: float
+    class_knn_pct: pd.DataFrame
+    source_knn_pct: pd.DataFrame
+
+
+def resolve_eda_paths(
+    raw_dir: Path | None = None,
+    embeddings_dir: Path | None = None,
+) -> tuple[Path, Path]:
+    """Resolve raw data and H2 embedding directories with optional environment overrides."""
+    resolved_raw = _resolve_optional_dir(raw_dir, ENV_RAW_DIR, RAW_DATA_DIR)
+    resolved_emb = _resolve_optional_dir(embeddings_dir, ENV_EMBEDDINGS_DIR, EMBEDDINGS_DIR)
+    return resolved_raw, resolved_emb
+
+
+def _resolve_optional_dir(explicit: Path | None, env_var: str, default: Path) -> Path:
+    if explicit is not None:
+        return Path(explicit)
+    override = os.environ.get(env_var, "").strip()
+    if override:
+        return Path(override)
+    return default
+
+
+def describe_data_location(path: Path, env_var: str, root: Path = PROJECT_ROOT) -> str:
+    """Return a repo-relative label or non-sensitive env alias without exposing host paths."""
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return f"<{env_var}>/{path.name}"
+
+
+def _require_columns(df: pd.DataFrame, columns: Sequence[str], context: str) -> None:
+    missing = sorted(set(columns) - set(df.columns))
+    if missing:
+        raise ValueError(f"{context}: missing required columns {missing}")
+    if df.empty:
+        raise ValueError(f"{context}: DataFrame must not be empty.")
+
+
+def build_missingness_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Audit missing value counts, percentages, and cardinalities across label columns."""
+    if df.empty:
+        raise ValueError("build_missingness_table: DataFrame must not be empty.")
+
+    target_columns = [col for col in LABELS_COLUMNS if col in df.columns]
+    if not target_columns:
+        target_columns = list(df.columns)
+
+    n_rows = len(df)
+    records: list[dict[str, Any]] = []
+    for col in target_columns:
+        series = df[col]
+        if series.dtype == object or pd.api.types.is_string_dtype(series):
+            cleaned = series.where(series.notna(), pd.NA)
+            non_null_mask = cleaned.notna()
+            if non_null_mask.any():
+                stripped = cleaned.loc[non_null_mask].astype(str).str.strip()
+                cleaned = cleaned.astype(object)
+                cleaned.loc[non_null_mask] = stripped.where(stripped != "", pd.NA).to_numpy()
+        else:
+            cleaned = series
+
+        missing_count = int(cleaned.isna().sum())
+        non_null_count = n_rows - missing_count
+        records.append(
+            {
+                "column": col,
+                "missing_count": missing_count,
+                "missing_pct": round((missing_count / n_rows) * 100.0, 2),
+                "non_null_count": non_null_count,
+                "n_unique": int(cleaned.nunique(dropna=True)),
+            }
+        )
+
+    return pd.DataFrame(records)
+
+
+def summarize_age_quality(df: pd.DataFrame) -> dict[str, Any]:
+    """Compute distribution, 5-year step integrity, and boundary outlier counts for age_approx."""
+    _require_columns(df, ("age_approx",), "summarize_age_quality")
+    age = pd.to_numeric(df["age_approx"], errors="coerce")
+    valid = age.dropna()
+    n_rows = len(df)
+    missing_count = int(age.isna().sum())
+
+    if valid.empty:
+        raise ValueError("summarize_age_quality: age_approx has no valid numeric values.")
+
+    q25 = float(valid.quantile(0.25))
+    q75 = float(valid.quantile(0.75))
+    is_step_5 = bool(np.all(np.isclose(np.mod(valid.to_numpy(dtype=np.float64), 5.0), 0.0)))
+
+    return {
+        "total_rows": n_rows,
+        "valid_count": int(len(valid)),
+        "missing_count": missing_count,
+        "missing_pct": round((missing_count / n_rows) * 100.0, 2),
+        "min": float(valid.min()),
+        "max": float(valid.max()),
+        "median": float(valid.median()),
+        "mean": round(float(valid.mean()), 2),
+        "std": round(float(valid.std(ddof=1)), 2) if len(valid) > 1 else 0.0,
+        "q25": q25,
+        "q75": q75,
+        "iqr": q75 - q25,
+        "count_zero": int((valid == 0).sum()),
+        "count_gt_85": int((valid > 85).sum()),
+        "count_85": int((valid == 85).sum()),
+        "is_multiple_of_5": is_step_5,
+        "unique_values": [float(v) for v in sorted(valid.unique().tolist())],
+    }
+
+
+def summarize_lesion_multiplicity(df: pd.DataFrame) -> tuple[dict[str, Any], pd.DataFrame]:
+    """Quantify multi-image lesion repetition and singleton clusters without merging missing IDs."""
+    _require_columns(df, ("image", "lesion_id"), "summarize_lesion_multiplicity")
+
+    lesions = normalize_optional_lesion_ids(df["lesion_id"])
+    clusters = assign_cluster_ids(df)
+    n_rows = len(df)
+    known = lesions.dropna().astype(str)
+    missing_count = int(lesions.isna().sum())
+
+    counts = known.value_counts()
+    multi = counts[counts >= 2]
+    single = counts[counts == 1]
+
+    buckets = [
+        ("1", counts == 1),
+        ("2", counts == 2),
+        ("3", counts == 3),
+        ("4-5", (counts >= 4) & (counts <= 5)),
+        ("6-10", (counts >= 6) & (counts <= 10)),
+        ("11+", counts >= 11),
+    ]
+    bucket_rows: list[dict[str, Any]] = []
+    for label, mask in buckets:
+        n_lesions = int(mask.sum())
+        n_images = int(counts.loc[mask].sum())
+        bucket_rows.append(
+            {
+                "images_per_lesion_bin": label,
+                "lesion_count": n_lesions,
+                "image_count": n_images,
+                "share_of_all_images_pct": round((n_images / n_rows) * 100.0, 2),
+            }
+        )
+
+    summary = {
+        "total_images": n_rows,
+        "known_lesion_images": int(len(known)),
+        "missing_lesion_images": missing_count,
+        "missing_lesion_pct": round((missing_count / n_rows) * 100.0, 2),
+        "unique_known_lesions": int(len(counts)),
+        "total_clusters": int(clusters.nunique()),
+        "single_image_known_lesions": int(len(single)),
+        "multi_image_lesions": int(len(multi)),
+        "multi_image_total_images": int(multi.sum()),
+        "multi_image_pct": round((int(multi.sum()) / n_rows) * 100.0, 2),
+        "max_images_per_lesion": int(counts.max()) if not counts.empty else 0,
+        "top_lesion_id": str(counts.index[0]) if not counts.empty else "",
+        "median_images_per_known_lesion": float(counts.median()) if not counts.empty else 0.0,
+        "mean_images_per_known_lesion": round(float(counts.mean()), 2) if not counts.empty else 0.0,
+    }
+    return summary, pd.DataFrame(bucket_rows)
+
+
+def build_class_distribution_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Summarize 8-class image counts, split breakdown, cluster counts, and imbalance ratios."""
+    _require_columns(df, ("image", "label", "split", "lesion_id"), "build_class_distribution_table")
+    clusters = df["cluster_id"] if "cluster_id" in df.columns else assign_cluster_ids(df)
+    n_rows = len(df)
+    total_counts = df["label"].value_counts().reindex(CLASS_NAMES, fill_value=0)
+    nonzero_counts = total_counts[total_counts > 0]
+    min_positive = int(nonzero_counts.min()) if not nonzero_counts.empty else 1
+
+    split_ct = pd.crosstab(df["label"], df["split"]).reindex(index=CLASS_NAMES, columns=SPLIT_NAMES, fill_value=0)
+    cluster_counts = (
+        pd.DataFrame({"label": df["label"], "cluster_id": clusters})
+        .groupby("label")["cluster_id"]
+        .nunique()
+        .reindex(CLASS_NAMES, fill_value=0)
+    )
+
+    records: list[dict[str, Any]] = []
+    for cls in CLASS_NAMES:
+        cnt = int(total_counts[cls])
+        group = "Referral" if cls in REFERRAL_CLASSES else "Benign"
+        records.append(
+            {
+                "label": cls,
+                "clinical_group": group,
+                "total_count": cnt,
+                "total_pct": round((cnt / n_rows) * 100.0, 2),
+                "train_count": int(split_ct.loc[cls, "train"]),
+                "val_count": int(split_ct.loc[cls, "val"]),
+                "test_count": int(split_ct.loc[cls, "test"]),
+                "unique_clusters": int(cluster_counts[cls]),
+                "imbalance_vs_min": round(cnt / min_positive, 2),
+            }
+        )
+    return pd.DataFrame(records)
+
+
+def summarize_referral_balance(df: pd.DataFrame) -> dict[str, Any]:
+    """Compute binary referral-versus-benign balance and majority-to-minority class ratio."""
+    _require_columns(df, ("label",), "summarize_referral_balance")
+    n_rows = len(df)
+    referral_count = int(df["label"].isin(REFERRAL_CLASSES).sum())
+    benign_count = int(df["label"].isin(BENIGN_CLASSES).sum())
+    counts = df["label"].value_counts().reindex(CLASS_NAMES, fill_value=0)
+    positive = counts[counts > 0]
+    max_cls = str(positive.idxmax())
+    min_cls = str(positive.idxmin())
+    return {
+        "total_images": n_rows,
+        "referral_count": referral_count,
+        "referral_pct": round((referral_count / n_rows) * 100.0, 2),
+        "benign_count": benign_count,
+        "benign_pct": round((benign_count / n_rows) * 100.0, 2),
+        "majority_class": max_cls,
+        "majority_count": int(positive[max_cls]),
+        "minority_class": min_cls,
+        "minority_count": int(positive[min_cls]),
+        "max_min_ratio": round(float(positive[max_cls] / positive[min_cls]), 2),
+    }
+
+
+def infer_hospital_source(df: pd.DataFrame) -> pd.Series:
+    """Extract hospital prefix (HAM, BCN, MSK, Unknown_Source) for EDA and domain audits only."""
+    # Source prefixes are strictly forbidden in model feature matrix X.
+    _require_columns(df, ("lesion_id", "image"), "infer_hospital_source")
+    lesion_upper = normalize_optional_lesion_ids(df["lesion_id"]).fillna("").astype(str).str.upper()
+    image_upper = df["image"].fillna("").astype(str).str.strip().str.upper()
+
+    source = pd.Series("Unknown_Source", index=df.index, dtype="object", name="source")
+    for prefix in ("HAM", "BCN", "MSK"):
+        matched = lesion_upper.str.startswith(prefix) | image_upper.str.startswith(prefix)
+        source = source.where(~matched, prefix)
+    return source
+
+
+def build_split_label_crosstab(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build split-by-label count and row-percentage tables ordered by SPLIT_NAMES and H1 classes."""
+    _require_columns(df, ("split", "label"), "build_split_label_crosstab")
+    counts = pd.crosstab(df["split"], df["label"]).reindex(index=SPLIT_NAMES, columns=CLASS_NAMES, fill_value=0)
+    row_totals = counts.sum(axis=1).replace(0, np.nan)
+    row_pct = counts.div(row_totals, axis=0).fillna(0.0) * 100.0
+    return counts, row_pct.round(2)
+
+
+def build_source_label_crosstab(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Build hospital-source-by-label count, row-percentage, and column-percentage tables."""
+    _require_columns(df, ("label", "lesion_id", "image"), "build_source_label_crosstab")
+    sources = df["source"] if "source" in df.columns else infer_hospital_source(df)
+    counts = pd.crosstab(sources, df["label"]).reindex(index=SOURCE_ORDER, columns=CLASS_NAMES, fill_value=0)
+    row_pct = counts.div(counts.sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0) * 100.0
+    col_pct = counts.div(counts.sum(axis=0).replace(0, np.nan), axis=1).fillna(0.0) * 100.0
+    return counts, row_pct.round(2), col_pct.round(2)
+
+
+def build_split_source_label_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Build a (split, source) x label cross-tabulation with row totals."""
+    _require_columns(df, ("split", "label", "lesion_id", "image"), "build_split_source_label_table")
+    sources = df["source"] if "source" in df.columns else infer_hospital_source(df)
+    table = pd.crosstab([df["split"], sources], df["label"])
+    full_index = pd.MultiIndex.from_product([SPLIT_NAMES, SOURCE_ORDER], names=["split", "source"])
+    table = table.reindex(index=full_index, columns=CLASS_NAMES, fill_value=0)
+    table["Total"] = table.sum(axis=1)
+    return table
+
+
+def compute_cramers_v(contingency: pd.DataFrame) -> dict[str, float | int]:
+    """Compute Pearson chi-square, exact p-value, standard Cramer's V, and Bergsma-corrected V."""
+    if contingency.empty:
+        raise ValueError("compute_cramers_v: contingency table must not be empty.")
+    matrix = contingency.to_numpy(dtype=np.float64)
+    if np.any(matrix < 0) or not np.isfinite(matrix).all():
+        raise ValueError("compute_cramers_v: contingency table must contain finite non-negative counts.")
+
+    non_zero_rows = matrix.sum(axis=1) > 0
+    non_zero_cols = matrix.sum(axis=0) > 0
+    reduced = matrix[np.ix_(non_zero_rows, non_zero_cols)]
+    n_rows, n_cols = reduced.shape
+    if n_rows < 2 or n_cols < 2:
+        raise ValueError(f"compute_cramers_v: need at least 2x2 non-zero cells, got {reduced.shape}.")
+
+    chi2_raw, p_raw, dof_raw, _ = stats.chi2_contingency(reduced, correction=False)
+    chi2 = float(chi2_raw)
+    p_value = float(p_raw)
+    dof = int(dof_raw)
+    n_obs = float(reduced.sum())
+    min_dim = min(n_rows - 1, n_cols - 1)
+    cramers_v = float(np.sqrt(chi2 / (n_obs * min_dim)))
+
+    # Bergsma (2013) finite-sample bias correction prevents inflation on large sparse tables.
+    phi2 = chi2 / n_obs
+    phi2_corr = max(0.0, phi2 - ((n_cols - 1) * (n_rows - 1)) / max(n_obs - 1.0, 1.0))
+    r_corr = n_rows - ((n_rows - 1) ** 2) / max(n_obs - 1.0, 1.0)
+    c_corr = n_cols - ((n_cols - 1) ** 2) / max(n_obs - 1.0, 1.0)
+    denom = min(r_corr - 1.0, c_corr - 1.0)
+    cramers_v_corr = float(np.sqrt(phi2_corr / denom)) if denom > 0 else 0.0
+
+    return {
+        "n_obs": int(round(n_obs)),
+        "chi2": round(chi2, 4),
+        "dof": dof,
+        "p_value": p_value,
+        "cramers_v": round(cramers_v, 4),
+        "cramers_v_corrected": round(cramers_v_corr, 4),
+    }
+
+
+def compute_age_kruskal_wallis(df: pd.DataFrame) -> tuple[dict[str, float | int], pd.DataFrame]:
+    """Run Kruskal-Wallis H-test of age_approx across classes with epsilon-squared effect size."""
+    _require_columns(df, ("label", "age_approx"), "compute_age_kruskal_wallis")
+    work = pd.DataFrame(
+        {
+            "label": df["label"],
+            "age_approx": pd.to_numeric(df["age_approx"], errors="coerce"),
+        }
+    )
+
+    groups: list[NDArray[np.float64]] = []
+    present_classes: list[str] = []
+    summary_rows: list[dict[str, Any]] = []
+    for cls in CLASS_NAMES:
+        cls_age = work.loc[work["label"] == cls, "age_approx"]
+        valid = cls_age.dropna()
+        n_total = int(len(cls_age))
+        n_miss = int(cls_age.isna().sum())
+        if not valid.empty:
+            groups.append(valid.to_numpy(dtype=np.float64))
+            present_classes.append(cls)
+            q25 = float(valid.quantile(0.25))
+            q75 = float(valid.quantile(0.75))
+            summary_rows.append(
+                {
+                    "label": cls,
+                    "n_valid": int(len(valid)),
+                    "missing_count": n_miss,
+                    "missing_pct": round((n_miss / n_total) * 100.0, 2) if n_total else 0.0,
+                    "median": float(valid.median()),
+                    "q25": q25,
+                    "q75": q75,
+                    "iqr": q75 - q25,
+                    "mean": round(float(valid.mean()), 2),
+                    "std": round(float(valid.std(ddof=1)), 2) if len(valid) > 1 else 0.0,
+                }
+            )
+        else:
+            summary_rows.append(
+                {
+                    "label": cls,
+                    "n_valid": 0,
+                    "missing_count": n_miss,
+                    "missing_pct": round((n_miss / n_total) * 100.0, 2) if n_total else 0.0,
+                    "median": np.nan,
+                    "q25": np.nan,
+                    "q75": np.nan,
+                    "iqr": np.nan,
+                    "mean": np.nan,
+                    "std": np.nan,
+                }
+            )
+
+    if len(groups) < 2:
+        raise ValueError("compute_age_kruskal_wallis: at least two classes with valid ages are required.")
+
+    h_raw, p_raw = stats.kruskal(*groups)
+    h_stat = float(h_raw)
+    p_value = float(p_raw)
+    n_obs = sum(len(g) for g in groups)
+    n_groups = len(present_classes)
+    epsilon_sq = (h_stat - n_groups + 1.0) / max(n_obs - n_groups, 1)
+
+    result: dict[str, float | int] = {
+        "n_obs": n_obs,
+        "n_groups": n_groups,
+        "dof": n_groups - 1,
+        "h_statistic": round(h_stat, 4),
+        "p_value": p_value,
+        "epsilon_squared": round(float(max(0.0, epsilon_sq)), 4),
+    }
+    return result, pd.DataFrame(summary_rows)
+
+
+def build_site_label_tables(
+    df: pd.DataFrame,
+    *,
+    include_unknown: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build anatom_site_general x label counts and row-normalized percentages sorted by MEL rate."""
+    _require_columns(df, ("anatom_site_general", "label"), "build_site_label_tables")
+    sites = df["anatom_site_general"].where(df["anatom_site_general"].notna(), pd.NA)
+    non_null = sites.notna()
+    if non_null.any():
+        stripped = sites.loc[non_null].astype(str).str.strip()
+        sites = sites.astype(object)
+        sites.loc[non_null] = stripped.where(stripped != "", pd.NA).to_numpy()
+
+    if include_unknown:
+        site_series = sites.fillna("unknown").astype(str)
+        label_series = df["label"]
+    else:
+        keep_mask = sites.notna()
+        site_series = sites.loc[keep_mask].astype(str)
+        label_series = df.loc[keep_mask, "label"]
+
+    counts = pd.crosstab(site_series, label_series).reindex(columns=CLASS_NAMES, fill_value=0)
+    row_pct = counts.div(counts.sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0) * 100.0
+    order = row_pct.sort_values(by=["MEL", "BCC"], ascending=False).index
+    return counts.loc[order], row_pct.loc[order].round(2)
+
+
+def summarize_age_group_rates(df: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate clinical age bands (<30, 30-49, 50-64, >=65, unknown) against referral and class rates."""
+    _require_columns(df, ("age_approx", "label"), "summarize_age_group_rates")
+    age = pd.to_numeric(df["age_approx"], errors="coerce")
+    band = pd.Series("unknown", index=df.index, dtype="object")
+    band = band.where(age.isna(), ">=65")
+    band = band.where(~((age >= 50) & (age < 65)), "50-64")
+    band = band.where(~((age >= 30) & (age < 50)), "30-49")
+    band = band.where(~(age < 30), "<30")
+
+    band_order = ("<30", "30-49", "50-64", ">=65", "unknown")
+    ct = pd.crosstab(band, df["label"]).reindex(index=band_order, columns=CLASS_NAMES, fill_value=0)
+    totals = ct.sum(axis=1)
+    referral_cols = [c for c in REFERRAL_CLASSES if c in ct.columns]
+
+    out = pd.DataFrame(index=ct.index)
+    out["n_images"] = totals.astype(int)
+    out["referral_pct"] = (ct[referral_cols].sum(axis=1) / totals.replace(0, np.nan) * 100.0).fillna(0.0).round(2)
+    for cls in CLASS_NAMES:
+        out[f"{cls}_pct"] = (ct[cls] / totals.replace(0, np.nan) * 100.0).fillna(0.0).round(2)
+    return out
+
+
+def _compute_single_mask_ratio(mask_path: Path) -> float:
+    with Image.open(mask_path) as img:
+        arr = np.asarray(img.convert("L"), dtype=np.uint8)
+    if arr.size == 0:
+        raise ValueError(f"Empty mask image: {mask_path.name}")
+    return float((arr > 0).mean())
+
+
+def compute_mask_area_ratios(
+    df: pd.DataFrame,
+    raw_dir: Path,
+    *,
+    max_workers: int = 8,
+) -> pd.DataFrame:
+    """Measure foreground white-pixel ratio for every mask safely inside raw_dir."""
+    _require_columns(df, ("image", "label", "split", "mask_path"), "compute_mask_area_ratios")
+    if max_workers < 1:
+        raise ValueError(f"max_workers must be >= 1, got {max_workers}")
+
+    mask_paths: list[Path] = []
+    for raw_rel in df["mask_path"].tolist():
+        if pd.isna(raw_rel):
+            raise ValueError("compute_mask_area_ratios: found missing mask_path entry.")
+        resolved = resolve_relative_path(str(raw_rel).strip(), root=raw_dir)
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Missing mask file: {resolved.name}")
+        mask_paths.append(resolved)
+
+    if max_workers == 1 or len(mask_paths) <= 16:
+        ratios = [_compute_single_mask_ratio(path) for path in mask_paths]
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            ratios = list(executor.map(_compute_single_mask_ratio, mask_paths))
+
+    ratio_arr = np.asarray(ratios, dtype=np.float32)
+    sources = df["source"] if "source" in df.columns else infer_hospital_source(df)
+
+    return pd.DataFrame(
+        {
+            "image": df["image"].astype(str).to_numpy(),
+            "label": df["label"].astype(str).to_numpy(),
+            "split": df["split"].astype(str).to_numpy(),
+            "source": sources.astype(str).to_numpy(),
+            "mask_area_ratio": ratio_arr,
+            "mask_area_pct": (ratio_arr * 100.0).astype(np.float32),
+            "is_lt_2pct": ratio_arr < MASK_EXTREME_LOW,
+            "is_lt_3pct": ratio_arr < MASK_FALLBACK_LOW,
+            "is_gt_90pct": ratio_arr > MASK_EXTREME_HIGH,
+            "is_gt_92pct": ratio_arr > MASK_FALLBACK_HIGH,
+            "triggers_roi_fallback": (ratio_arr < MASK_FALLBACK_LOW) | (ratio_arr > MASK_FALLBACK_HIGH),
+        }
+    )
+
+
+def summarize_mask_audit(mask_df: pd.DataFrame) -> tuple[dict[str, float | int], pd.DataFrame]:
+    """Summarize mask foreground coverage percentiles and ROI fallback rates overall and by class."""
+    _require_columns(mask_df, ("label", "mask_area_ratio"), "summarize_mask_audit")
+    ratios = mask_df["mask_area_ratio"].to_numpy(dtype=np.float64)
+    n_rows = len(ratios)
+
+    lt_2 = int((ratios < MASK_EXTREME_LOW).sum())
+    lt_3 = int((ratios < MASK_FALLBACK_LOW).sum())
+    gt_90 = int((ratios > MASK_EXTREME_HIGH).sum())
+    gt_92 = int((ratios > MASK_FALLBACK_HIGH).sum())
+    extreme = int(((ratios < MASK_EXTREME_LOW) | (ratios > MASK_EXTREME_HIGH)).sum())
+    fallback = int(((ratios < MASK_FALLBACK_LOW) | (ratios > MASK_FALLBACK_HIGH)).sum())
+    pcts = np.percentile(ratios * 100.0, [1, 5, 25, 50, 75, 95, 99])
+
+    overall: dict[str, float | int] = {
+        "total_masks": n_rows,
+        "p01_pct": round(float(pcts[0]), 2),
+        "p05_pct": round(float(pcts[1]), 2),
+        "q25_pct": round(float(pcts[2]), 2),
+        "median_pct": round(float(pcts[3]), 2),
+        "q75_pct": round(float(pcts[4]), 2),
+        "p95_pct": round(float(pcts[5]), 2),
+        "p99_pct": round(float(pcts[6]), 2),
+        "mean_pct": round(float(ratios.mean() * 100.0), 2),
+        "lt_2pct_count": lt_2,
+        "lt_2pct_pct": round((lt_2 / n_rows) * 100.0, 2),
+        "lt_3pct_count": lt_3,
+        "lt_3pct_pct": round((lt_3 / n_rows) * 100.0, 2),
+        "gt_90pct_count": gt_90,
+        "gt_90pct_pct": round((gt_90 / n_rows) * 100.0, 2),
+        "gt_92pct_count": gt_92,
+        "gt_92pct_pct": round((gt_92 / n_rows) * 100.0, 2),
+        "extreme_lt2_or_gt90_count": extreme,
+        "extreme_lt2_or_gt90_pct": round((extreme / n_rows) * 100.0, 2),
+        "fallback_lt3_or_gt92_count": fallback,
+        "fallback_lt3_or_gt92_pct": round((fallback / n_rows) * 100.0, 2),
+    }
+
+    by_class_rows: list[dict[str, Any]] = []
+    for cls in CLASS_NAMES:
+        cls_ratios = mask_df.loc[mask_df["label"] == cls, "mask_area_ratio"].to_numpy(dtype=np.float64)
+        n_cls = len(cls_ratios)
+        if n_cls == 0:
+            by_class_rows.append(
+                {
+                    "label": cls,
+                    "n_masks": 0,
+                    "median_pct": 0.0,
+                    "lt_3pct_pct": 0.0,
+                    "gt_92pct_pct": 0.0,
+                    "fallback_pct": 0.0,
+                }
+            )
+            continue
+        cls_lt3 = float((cls_ratios < MASK_FALLBACK_LOW).mean() * 100.0)
+        cls_gt92 = float((cls_ratios > MASK_FALLBACK_HIGH).mean() * 100.0)
+        cls_fb = float(((cls_ratios < MASK_FALLBACK_LOW) | (cls_ratios > MASK_FALLBACK_HIGH)).mean() * 100.0)
+        by_class_rows.append(
+            {
+                "label": cls,
+                "n_masks": n_cls,
+                "median_pct": round(float(np.median(cls_ratios) * 100.0), 2),
+                "lt_3pct_pct": round(cls_lt3, 2),
+                "gt_92pct_pct": round(cls_gt92, 2),
+                "fallback_pct": round(cls_fb, 2),
+            }
+        )
+    return overall, pd.DataFrame(by_class_rows)
+
+
+def sample_class_grid_rows(
+    df: pd.DataFrame,
+    *,
+    n_per_class: int = 10,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, pd.DataFrame]:
+    """Deterministically sample up to n_per_class rows per class for the 8x10 visual grid."""
+    _require_columns(df, ("image", "label", "image_path"), "sample_class_grid_rows")
+    if n_per_class < 1:
+        raise ValueError(f"n_per_class must be >= 1, got {n_per_class}")
+
+    rng = np.random.default_rng(seed)
+    sampled: dict[str, pd.DataFrame] = {}
+    for cls in CLASS_NAMES:
+        subset = df.loc[df["label"] == cls].sort_values("image").reset_index(drop=True)
+        take = min(n_per_class, len(subset))
+        if take == 0:
+            sampled[cls] = subset
+            continue
+        chosen = np.sort(rng.choice(len(subset), size=take, replace=False))
+        sampled[cls] = subset.iloc[chosen].reset_index(drop=True)
+    return sampled
+
+
+def sample_multi_image_lesions(
+    df: pd.DataFrame,
+    *,
+    n_lesions: int = 5,
+    max_images_per_lesion: int = 6,
+    min_images: int = 4,
+    seed: int = DEFAULT_SEED,
+) -> list[tuple[str, pd.DataFrame]]:
+    """Select diverse multi-image lesions (preferring distinct classes) for visual inspection."""
+    _require_columns(df, ("image", "label", "lesion_id", "image_path"), "sample_multi_image_lesions")
+    if n_lesions < 1 or max_images_per_lesion < 2:
+        raise ValueError("n_lesions must be >= 1 and max_images_per_lesion >= 2.")
+
+    work = df.copy()
+    work["clean_lesion_id"] = normalize_optional_lesion_ids(work["lesion_id"])
+    known = work.loc[work["clean_lesion_id"].notna()].copy()
+    counts = known["clean_lesion_id"].value_counts()
+    eligible_ids = counts[counts >= min_images].index.tolist()
+    if len(eligible_ids) < n_lesions:
+        eligible_ids = counts[counts >= 2].index.tolist()
+
+    rng = np.random.default_rng(seed)
+    selected_ids: list[str] = []
+    preferred_classes = ("MEL", "NV", "BCC", "BKL", "AK", "SCC", "VASC", "DF")
+
+    lesion_primary_class = known.groupby("clean_lesion_id")["label"].agg(lambda s: str(s.mode().iloc[0]))
+    for cls in preferred_classes:
+        if len(selected_ids) >= n_lesions:
+            break
+        candidates = sorted([lid for lid in eligible_ids if lesion_primary_class.loc[lid] == cls])
+        if candidates:
+            # Favor lesions with rich repetition (between min_images and 12) for readable strips.
+            rich = [lid for lid in candidates if min_images <= int(counts.loc[lid]) <= 12]
+            pool = rich if rich else candidates
+            pick = str(pool[int(rng.integers(0, len(pool)))])
+            selected_ids.append(pick)
+
+    for lid in eligible_ids:
+        if len(selected_ids) >= n_lesions:
+            break
+        if str(lid) not in selected_ids:
+            selected_ids.append(str(lid))
+
+    results: list[tuple[str, pd.DataFrame]] = []
+    for lid in selected_ids:
+        sub = known.loc[known["clean_lesion_id"] == lid].sort_values("image").reset_index(drop=True)
+        if len(sub) > max_images_per_lesion:
+            idx = np.linspace(0, len(sub) - 1, num=max_images_per_lesion, dtype=int)
+            sub = sub.iloc[idx].reset_index(drop=True)
+        results.append((lid, sub))
+    return results
+
+
+def sample_confusable_pairs(
+    df: pd.DataFrame,
+    *,
+    pairs: Sequence[tuple[str, str]] = (("MEL", "NV"), ("MEL", "BKL"), ("SCC", "AK")),
+    n_pairs_each: int = 3,
+    seed: int = DEFAULT_SEED,
+) -> dict[tuple[str, str], tuple[pd.DataFrame, pd.DataFrame]]:
+    """Sample clinically confusable class pairs, matching anatomical site when available."""
+    _require_columns(df, ("image", "label", "image_path", "anatom_site_general"), "sample_confusable_pairs")
+    if n_pairs_each < 1:
+        raise ValueError(f"n_pairs_each must be >= 1, got {n_pairs_each}")
+
+    rng = np.random.default_rng(seed)
+    output: dict[tuple[str, str], tuple[pd.DataFrame, pd.DataFrame]] = {}
+    for cls_a, cls_b in pairs:
+        sub_a = df.loc[df["label"] == cls_a].sort_values("image").reset_index(drop=True)
+        sub_b = df.loc[df["label"] == cls_b].sort_values("image").reset_index(drop=True)
+        take = min(n_pairs_each, len(sub_a), len(sub_b))
+        if take == 0:
+            output[(cls_a, cls_b)] = (sub_a.iloc[:0], sub_b.iloc[:0])
+            continue
+
+        chosen_a = sub_a.iloc[np.sort(rng.choice(len(sub_a), size=take, replace=False))].reset_index(drop=True)
+        matched_b_indices: list[int] = []
+        used_b: set[int] = set()
+        for row_idx in range(len(chosen_a)):
+            site_val = chosen_a.loc[row_idx, "anatom_site_general"]
+            if pd.notna(site_val):
+                same_site = [
+                    i for i in sub_b.index[sub_b["anatom_site_general"] == site_val].tolist() if int(i) not in used_b
+                ]
+            else:
+                same_site = []
+            pool = same_site if same_site else [int(i) for i in range(len(sub_b)) if int(i) not in used_b]
+            pick = int(pool[int(rng.integers(0, len(pool)))])
+            used_b.add(pick)
+            matched_b_indices.append(pick)
+
+        chosen_b = sub_b.iloc[matched_b_indices].reset_index(drop=True)
+        output[(cls_a, cls_b)] = (chosen_a, chosen_b)
+    return output
+
+
+def discover_train_embedding_cache(
+    embeddings_dir: Path,
+    *,
+    backbone_priority: Sequence[str] = DEFAULT_UMAP_BACKBONE_PRIORITY,
+) -> tuple[str, Path] | None:
+    """Locate the highest-priority existing H2 <backbone>_train.npz cache file, or None."""
+    directory = Path(embeddings_dir)
+    if not directory.is_dir():
+        return None
+    for backbone in backbone_priority:
+        candidate = directory / f"{backbone}_train.npz"
+        if candidate.is_file():
+            return backbone, candidate
+    return None
+
+
+def load_train_h2_embeddings(
+    train_df: pd.DataFrame,
+    npz_path: Path,
+) -> NDArray[np.float32]:
+    """Load and validate an H2 train-split .npz cache against train_df order and H1 labels."""
+    _require_columns(train_df, ("image", "label", "split"), "load_train_h2_embeddings")
+    non_train = sorted(set(train_df["split"].astype(str).unique()) - {"train"})
+    if non_train:
+        raise ValueError(f"load_train_h2_embeddings is restricted to split == 'train'; found {non_train}")
+    if not npz_path.is_file():
+        raise FileNotFoundError(f"Missing H2 train embedding cache: {npz_path.name}")
+
+    with np.load(npz_path, allow_pickle=False) as archive:
+        actual_keys = set(archive.files)
+        if actual_keys != H2_REQUIRED_KEYS:
+            raise ValueError(f"{npz_path.name}: expected keys {sorted(H2_REQUIRED_KEYS)}, got {sorted(actual_keys)}")
+        embeddings = np.asarray(archive["embeddings"])
+        image_ids = np.asarray(archive["image_ids"])
+        labels = np.asarray(archive["labels"])
+
+    if embeddings.dtype != np.float32:
+        raise ValueError(f"{npz_path.name}: expected float32 embeddings, got {embeddings.dtype}")
+    if embeddings.ndim != 2 or embeddings.shape[1] < 2:
+        raise ValueError(f"{npz_path.name}: expected 2D embeddings with D >= 2, got {embeddings.shape}")
+    if not np.isfinite(embeddings).all():
+        raise ValueError(f"{npz_path.name}: embeddings contain NaN or Inf values.")
+    if (np.linalg.norm(embeddings, axis=1) <= 1e-12).any():
+        raise ValueError(f"{npz_path.name}: embeddings contain zero-norm rows.")
+
+    expected_ids = train_df["image"].astype(str).str.strip().to_numpy(dtype=str)
+    expected_labels = train_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
+    if image_ids.shape != expected_ids.shape or not np.array_equal(image_ids.astype(str, copy=False), expected_ids):
+        raise ValueError(f"{npz_path.name}: image_ids do not align with train split row order.")
+    if labels.dtype != np.int64 or not np.array_equal(labels, expected_labels):
+        raise ValueError(f"{npz_path.name}: labels do not match H1 CLASS_TO_IDX ordering.")
+
+    return np.ascontiguousarray(embeddings, dtype=np.float32)
+
+
+def stratified_train_sample_indices(
+    train_df: pd.DataFrame,
+    *,
+    sample_size: int = 5000,
+    seed: int = DEFAULT_SEED,
+) -> NDArray[np.int64]:
+    """Select deterministic stratified row positions strictly inside split == 'train'."""
+    _require_columns(train_df, ("label", "split"), "stratified_train_sample_indices")
+    non_train = sorted(set(train_df["split"].astype(str).unique()) - {"train"})
+    if non_train:
+        raise ValueError(f"stratified_train_sample_indices requires split == 'train'; found {non_train}")
+    if sample_size < 2:
+        raise ValueError(f"sample_size must be >= 2, got {sample_size}")
+
+    n_total = len(train_df)
+    if n_total <= sample_size:
+        return np.arange(n_total, dtype=np.int64)
+
+    rng = np.random.default_rng(seed)
+    labels = train_df["label"].astype(str).to_numpy()
+    unique_classes, class_counts = np.unique(labels, return_counts=True)
+    if len(unique_classes) > sample_size:
+        raise ValueError(f"sample_size ({sample_size}) is smaller than class count ({len(unique_classes)}).")
+
+    exact_quotas = (class_counts / float(n_total)) * float(sample_size)
+    quotas = np.maximum(1, np.floor(exact_quotas).astype(np.int64))
+    quotas = np.minimum(quotas, class_counts)
+
+    # Adjust rounding residual on classes with largest fractional remainders.
+    residual = sample_size - int(quotas.sum())
+    if residual > 0:
+        remainders = exact_quotas - quotas
+        order = np.argsort(-remainders)
+        for idx in order:
+            if residual == 0:
+                break
+            if quotas[idx] < class_counts[idx]:
+                quotas[idx] += 1
+                residual -= 1
+    elif residual < 0:
+        order = np.argsort(-quotas)
+        for idx in order:
+            if residual == 0:
+                break
+            if quotas[idx] > 1:
+                quotas[idx] -= 1
+                residual += 1
+
+    picked: list[NDArray[np.int64]] = []
+    for cls, quota in zip(unique_classes, quotas, strict=True):
+        cls_positions = np.flatnonzero(labels == cls).astype(np.int64)
+        chosen = np.sort(rng.choice(cls_positions, size=int(quota), replace=False)).astype(np.int64)
+        picked.append(chosen)
+
+    return np.sort(np.concatenate(picked)).astype(np.int64)
+
+
+def _summarize_neighbor_matrix(
+    neighbor_indices: NDArray[np.int64],
+    values: NDArray[Any],
+    categories: Sequence[str],
+) -> tuple[float, float, pd.DataFrame]:
+    neighbor_vals = values[neighbor_indices]
+    purity = round(float((neighbor_vals == values[:, None]).mean()), 4)
+    _, counts = np.unique(values, return_counts=True)
+    probs = counts.astype(np.float64) / float(len(values))
+    chance = round(float(np.sum(probs**2)), 4)
+
+    rows: list[dict[str, Any]] = []
+    for cat in categories:
+        mask = values == cat
+        n_cat = int(mask.sum())
+        row: dict[str, Any] = {"group": cat, "n_sample": n_cat}
+        if n_cat == 0:
+            for target in categories:
+                row[target] = 0.0
+        else:
+            flat_neighbors = neighbor_vals[mask].ravel()
+            for target in categories:
+                row[target] = round(float((flat_neighbors == target).mean() * 100.0), 2)
+        rows.append(row)
+    matrix_df = pd.DataFrame(rows).set_index("group")
+    return purity, chance, matrix_df
+
+
+def _compute_cosine_knn_diagnostics(
+    embeddings_unit: NDArray[np.float32],
+    labels: NDArray[Any],
+    sources: NDArray[Any],
+    *,
+    k: int = 15,
+) -> tuple[float, float, float, float, pd.DataFrame, pd.DataFrame]:
+    from sklearn.neighbors import NearestNeighbors
+
+    n_samples = len(embeddings_unit)
+    k_eff = min(k, max(1, n_samples - 1))
+    nn = NearestNeighbors(n_neighbors=k_eff + 1, metric="cosine", algorithm="brute")
+    nn.fit(embeddings_unit)
+    indices = cast(NDArray[np.int64], nn.kneighbors(embeddings_unit, return_distance=False))[:, 1:]
+
+    knn_label, chance_label, class_knn_pct = _summarize_neighbor_matrix(indices, labels, CLASS_NAMES)
+    knn_source, chance_source, source_knn_pct = _summarize_neighbor_matrix(indices, sources, SOURCE_ORDER)
+    return knn_label, knn_source, chance_label, chance_source, class_knn_pct, source_knn_pct
+
+
+def fit_train_dual_umap(
+    df: pd.DataFrame,
+    *,
+    embeddings_dir: Path,
+    sample_size: int = 5000,
+    backbone_priority: Sequence[str] = DEFAULT_UMAP_BACKBONE_PRIORITY,
+    n_neighbors: int = 15,
+    min_dist: float = 0.1,
+    metric: str = "cosine",
+    seed: int = DEFAULT_SEED,
+) -> UmapEmbeddingBundle | None:
+    """Fit unsupervised 2D UMAP strictly on a stratified train sample from an existing H2 cache."""
+    # Never trigger CPU embedding extraction when H2 caches are absent; return None to skip cleanly.
+    discovered = discover_train_embedding_cache(embeddings_dir, backbone_priority=backbone_priority)
+    if discovered is None:
+        return None
+
+    backbone, npz_path = discovered
+    _require_columns(df, ("image", "label", "split", "lesion_id"), "fit_train_dual_umap")
+    train_df = df.loc[df["split"] == "train"].reset_index(drop=True)
+    if train_df.empty:
+        raise ValueError("fit_train_dual_umap: no rows found with split == 'train'.")
+
+    embeddings = load_train_h2_embeddings(train_df, npz_path)
+    sample_idx = stratified_train_sample_indices(train_df, sample_size=sample_size, seed=seed)
+    sample_df = train_df.iloc[sample_idx].reset_index(drop=True)
+    if "source" not in sample_df.columns:
+        sample_df["source"] = infer_hospital_source(sample_df)
+
+    sub_emb = embeddings[sample_idx]
+    norms = np.linalg.norm(sub_emb, axis=1, keepdims=True)
+    sub_emb_unit = np.ascontiguousarray(sub_emb / np.maximum(norms, 1e-12), dtype=np.float32)
+
+    effective_neighbors = min(n_neighbors, max(2, len(sample_df) - 1))
+
+    umap_module: Any = importlib.import_module("umap")
+    umap_kwargs: dict[str, Any] = {
+        "n_neighbors": effective_neighbors,
+        "min_dist": min_dist,
+        "n_components": 2,
+        "metric": metric,
+        "random_state": seed,
+        "n_jobs": 1,
+    }
+    if "compatibility_layout" in inspect.signature(umap_module.UMAP.__init__).parameters:
+        umap_kwargs["compatibility_layout"] = True
+    reducer: Any = umap_module.UMAP(**umap_kwargs)
+    coords = np.asarray(reducer.fit_transform(sub_emb_unit), dtype=np.float32)
+    if coords.shape != (len(sample_df), 2) or not np.isfinite(coords).all():
+        raise RuntimeError(f"UMAP produced invalid coordinates of shape {coords.shape}.")
+
+    (
+        knn_label,
+        knn_source,
+        chance_label,
+        chance_source,
+        class_knn_pct,
+        source_knn_pct,
+    ) = _compute_cosine_knn_diagnostics(
+        sub_emb_unit,
+        sample_df["label"].astype(str).to_numpy(),
+        sample_df["source"].astype(str).to_numpy(),
+        k=effective_neighbors,
+    )
+
+    return UmapEmbeddingBundle(
+        backbone=backbone,
+        cache_filename=npz_path.name,
+        sample_df=sample_df,
+        coords=coords,
+        embedding_dim=int(embeddings.shape[1]),
+        n_neighbors=effective_neighbors,
+        min_dist=min_dist,
+        metric=metric,
+        knn_purity_label_orig=knn_label,
+        knn_purity_source_orig=knn_source,
+        chance_purity_label=chance_label,
+        chance_purity_source=chance_source,
+        class_knn_pct=class_knn_pct,
+        source_knn_pct=source_knn_pct,
+    )
