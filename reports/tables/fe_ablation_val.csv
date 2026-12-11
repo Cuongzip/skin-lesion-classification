@@ -1,0 +1,12 @@
+experiment,val_balanced_accuracy,val_macro_f1,val_mel_recall,val_malignant_roc_auc
+B0: Dummy (NV),0.125,0.086,0.0,0.5
+FE-1a: Meta Raw + LGBM,0.2772,0.1946,0.1606,0.7998
+FE-1b: Meta FE-1 + LGBM,0.2977,0.2082,0.1684,0.802
+FE-2: MobileNetV3 Frozen LR,0.4933,0.3772,0.4275,0.834
+FE-2: EfficientNet-B0 Frozen LR,0.486,0.3741,0.4016,0.8325
+FE-2: ConvNeXt-Tiny Frozen LR,0.4898,0.3782,0.3912,0.8274
+FE-3b: ROI-cropped 224x224,0.4712,0.358,0.3834,0.827
+FE-3c: 50/50 Prob Average,0.479,0.37,0.3756,0.8371
+FE-4: MobileNetV3 + Meta LR,0.5252,0.4079,0.513,0.8705
+FE-4: EfficientNet-B0 + Meta LR,0.5228,0.409,0.4741,0.8697
+FE-4: ConvNeXt-Tiny + Meta LR,0.5341,0.4144,0.4819,0.8643

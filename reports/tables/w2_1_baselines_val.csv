@@ -1,0 +1,5 @@
+model_name,backbone,eval_split,best_params,cv_balanced_accuracy,val_balanced_accuracy,val_macro_f1,val_accuracy,val_mel_recall,val_mel_roc_auc,val_malignant_roc_auc,benchmark_balanced_accuracy,delta_vs_benchmark,train_time_sec
+dummy_most_frequent,-,val,"{""strategy"": ""most_frequent""}",,0.125,0.086,0.5245,0.0,0.5,0.5,0.125,0.0,0.01
+metadata_lightgbm,-,val,"{""include_interactions"": true, ""learning_rate"": 0.03, ""max_depth"": 4, ""min_child_samples"": 50, ""n_estimators"": 200, ""num_leaves"": 15}",0.3015,0.2977,0.2082,0.3472,0.1684,0.6222,0.802,0.28,0.0177,61.21
+frozen_embedding_lr,mobilenetv3_large_100,val,"{""C"": 1.0, ""embedding_norm"": ""l2"", ""include_metadata"": false}",0.4766,0.4933,0.3772,0.5388,0.4275,0.7783,0.834,0.43,0.0633,38.55
+frozen_embedding_metadata_lr,mobilenetv3_large_100,val,"{""C"": 1.0, ""embedding_norm"": ""l2"", ""include_interactions"": true, ""include_metadata"": true}",0.5048,0.5252,0.4079,0.585,0.513,0.8265,0.8705,0.48,0.0452,58.22
