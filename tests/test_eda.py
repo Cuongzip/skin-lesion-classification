@@ -200,6 +200,7 @@ def test_analysis3_cramers_v_kruskal_wallis_and_site_shortcut() -> None:
     assert list(kw_tbl["label"]) == list(config.CLASS_NAMES)
 
     age_bands = summarize_age_group_rates(df)
+    assert age_bands.index.name == "age_band"
     assert list(age_bands.index) == ["<30", "30-49", "50-64", ">=65", "unknown"]
     assert int(age_bands["n_images"].sum()) == len(df)
 
@@ -384,3 +385,116 @@ def test_analysis5_cache_priority_validation_and_train_only_umap(tmp_path: Path)
     assert list(bundle.source_knn_pct.index) == list(SOURCE_ORDER)
     assert int(bundle.class_knn_pct["n_sample"].sum()) == 32
     assert int(bundle.source_knn_pct["n_sample"].sum()) == 32
+
+
+def test_infer_hospital_source_prioritizes_lesion_id_over_image_fallback() -> None:
+    df = pd.DataFrame(
+        [
+            {"lesion_id": "HAM_0001", "image": "MSK_0001"},
+            {"lesion_id": "BCN_0002", "image": "HAM_0002"},
+            {"lesion_id": np.nan, "image": "MSK_0003"},
+            {"lesion_id": "OTHER_0004", "image": "BCN_0004"},
+            {"lesion_id": "OTHER_0005", "image": "ISIC_0005"},
+        ]
+    )
+    sources = infer_hospital_source(df)
+    assert list(sources) == ["HAM", "BCN", "MSK", "BCN", "Unknown_Source"]
+
+
+def test_load_train_h2_embeddings_rejects_shape_dtype_and_label_errors(tmp_path: Path) -> None:
+    train_df = pd.DataFrame(
+        [
+            {"image": "ISIC_0001", "label": "MEL", "split": "train"},
+            {"image": "ISIC_0002", "label": "NV", "split": "train"},
+            {"image": "ISIC_0003", "label": "BCC", "split": "train"},
+        ]
+    )
+    valid_emb = np.ones((3, 8), dtype=np.float32)
+    valid_ids = train_df["image"].to_numpy(dtype=str)
+    valid_labels = train_df["label"].map(config.CLASS_TO_IDX).to_numpy(dtype=np.int64)
+
+    valid_path = tmp_path / "valid_train.npz"
+    np.savez_compressed(valid_path, embeddings=valid_emb, image_ids=valid_ids, labels=valid_labels)
+    loaded = load_train_h2_embeddings(train_df, valid_path)
+    assert loaded.shape == (3, 8)
+    assert loaded.dtype == np.float32
+
+    gt_path = tmp_path / "gt_rows_train.npz"
+    np.savez_compressed(gt_path, embeddings=np.ones((5, 8), dtype=np.float32), image_ids=valid_ids, labels=valid_labels)
+    with pytest.raises(ValueError, match="mismatches rows"):
+        load_train_h2_embeddings(train_df, gt_path)
+
+    lt_path = tmp_path / "lt_rows_train.npz"
+    np.savez_compressed(lt_path, embeddings=np.ones((2, 8), dtype=np.float32), image_ids=valid_ids, labels=valid_labels)
+    with pytest.raises(ValueError, match="mismatches rows"):
+        load_train_h2_embeddings(train_df, lt_path)
+
+    aligned_5_path = tmp_path / "aligned_5_train.npz"
+    np.savez_compressed(
+        aligned_5_path,
+        embeddings=np.ones((5, 8), dtype=np.float32),
+        image_ids=np.array(["ISIC_0001", "ISIC_0002", "ISIC_0003", "ISIC_0004", "ISIC_0005"], dtype=str),
+        labels=np.array([0, 1, 2, 0, 1], dtype=np.int64),
+    )
+    with pytest.raises(ValueError, match="align"):
+        load_train_h2_embeddings(train_df, aligned_5_path)
+
+    non_str_ids_path = tmp_path / "non_str_ids_train.npz"
+    np.savez_compressed(
+        non_str_ids_path,
+        embeddings=valid_emb,
+        image_ids=np.array([1, 2, 3], dtype=np.int64),
+        labels=valid_labels,
+    )
+    with pytest.raises(ValueError, match="string"):
+        load_train_h2_embeddings(train_df, non_str_ids_path)
+
+    bad_label_df = train_df.copy()
+    bad_label_df.loc[bad_label_df.index[1], "label"] = "INVALID"
+    with pytest.raises(ValueError, match="invalid"):
+        load_train_h2_embeddings(bad_label_df, valid_path)
+
+    nan_label_df = train_df.copy()
+    nan_label_df.loc[nan_label_df.index[2], "label"] = np.nan
+    with pytest.raises(ValueError, match="missing or invalid"):
+        load_train_h2_embeddings(nan_label_df, valid_path)
+
+
+def test_stratified_train_sample_indices_converges_under_extreme_imbalance() -> None:
+    rows = [("NV", "train")] * 1000
+    for cls in config.CLASS_NAMES:
+        if cls != "NV":
+            rows.extend([(cls, "train")] * 5)
+    imbalanced_df = pd.DataFrame(rows, columns=["label", "split"])
+
+    indices = stratified_train_sample_indices(imbalanced_df, sample_size=10, seed=42)
+    assert len(indices) == 10
+    assert len(np.unique(indices)) == 10
+    assert np.array_equal(indices, np.sort(indices))
+    assert np.array_equal(indices, stratified_train_sample_indices(imbalanced_df, sample_size=10, seed=42))
+
+    counts_10 = imbalanced_df.iloc[indices]["label"].value_counts().to_dict()
+    assert set(counts_10.keys()) == set(config.CLASS_NAMES)
+    assert counts_10["NV"] == 3
+    for cls in config.CLASS_NAMES:
+        if cls != "NV":
+            assert counts_10[cls] == 1
+
+    min_indices = stratified_train_sample_indices(imbalanced_df, sample_size=len(config.CLASS_NAMES), seed=42)
+    assert len(min_indices) == len(config.CLASS_NAMES)
+    counts_min = imbalanced_df.iloc[min_indices]["label"].value_counts().to_dict()
+    assert all(counts_min[cls] == 1 for cls in config.CLASS_NAMES)
+
+    dual_rows = [("NV", "train")] * 500 + [("MEL", "train")] * 500
+    for cls in config.CLASS_NAMES:
+        if cls not in {"NV", "MEL"}:
+            dual_rows.extend([(cls, "train")] * 5)
+    dual_df = pd.DataFrame(dual_rows, columns=["label", "split"])
+    dual_indices = stratified_train_sample_indices(dual_df, sample_size=10, seed=42)
+    assert len(dual_indices) == 10
+    counts_dual = dual_df.iloc[dual_indices]["label"].value_counts().to_dict()
+    assert counts_dual["NV"] == 2
+    assert counts_dual["MEL"] == 2
+    for cls in config.CLASS_NAMES:
+        if cls not in {"NV", "MEL"}:
+            assert counts_dual[cls] == 1
