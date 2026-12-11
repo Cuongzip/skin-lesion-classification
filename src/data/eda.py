@@ -301,10 +301,13 @@ def infer_hospital_source(df: pd.DataFrame) -> pd.Series:
     lesion_upper = normalize_optional_lesion_ids(df["lesion_id"]).fillna("").astype(str).str.upper()
     image_upper = df["image"].fillna("").astype(str).str.strip().str.upper()
 
+    prefixes = ("HAM", "BCN", "MSK")
     source = pd.Series("Unknown_Source", index=df.index, dtype="object", name="source")
-    for prefix in ("HAM", "BCN", "MSK"):
-        matched = lesion_upper.str.startswith(prefix) | image_upper.str.startswith(prefix)
-        source = source.where(~matched, prefix)
+    for prefix in prefixes:
+        source = source.where(~lesion_upper.str.startswith(prefix), prefix)
+    for prefix in prefixes:
+        unresolved = source == "Unknown_Source"
+        source = source.where(~(unresolved & image_upper.str.startswith(prefix)), prefix)
     return source
 
 
@@ -485,7 +488,7 @@ def summarize_age_group_rates(df: pd.DataFrame) -> pd.DataFrame:
     """Aggregate clinical age bands (<30, 30-49, 50-64, >=65, unknown) against referral and class rates."""
     _require_columns(df, ("age_approx", "label"), "summarize_age_group_rates")
     age = pd.to_numeric(df["age_approx"], errors="coerce")
-    band = pd.Series("unknown", index=df.index, dtype="object")
+    band = pd.Series("unknown", index=df.index, dtype="object", name="age_band")
     band = band.where(age.isna(), ">=65")
     band = band.where(~((age >= 50) & (age < 65)), "50-64")
     band = band.where(~((age >= 30) & (age < 50)), "30-49")
@@ -769,12 +772,32 @@ def load_train_h2_embeddings(
     npz_path: Path,
 ) -> NDArray[np.float32]:
     """Load and validate an H2 train-split .npz cache against train_df order and H1 labels."""
+    from src.features.extract_embeddings import validate_h2_arrays
+
     _require_columns(train_df, ("image", "label", "split"), "load_train_h2_embeddings")
     non_train = sorted(set(train_df["split"].astype(str).unique()) - {"train"})
     if non_train:
         raise ValueError(f"load_train_h2_embeddings is restricted to split == 'train'; found {non_train}")
     if not npz_path.is_file():
         raise FileNotFoundError(f"Missing H2 train embedding cache: {npz_path.name}")
+
+    if train_df["image"].isna().any():
+        raise ValueError("load_train_h2_embeddings: train_df['image'] contains missing values.")
+    normalized_ids = train_df["image"].astype(str).str.strip()
+    if (normalized_ids == "").any():
+        raise ValueError("load_train_h2_embeddings: train_df['image'] contains empty image IDs.")
+    if not normalized_ids.is_unique:
+        raise ValueError("load_train_h2_embeddings: train_df['image'] contains duplicate image IDs.")
+
+    invalid_label_mask = train_df["label"].isna() | ~train_df["label"].isin(CLASS_NAMES)
+    if invalid_label_mask.any():
+        bad_values = sorted({repr(val) for val in train_df.loc[invalid_label_mask, "label"].tolist()})
+        raise ValueError(
+            f"load_train_h2_embeddings: train_df['label'] contains missing or invalid class labels: {bad_values}"
+        )
+
+    expected_ids = normalized_ids.to_numpy(dtype=str)
+    expected_labels = train_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
 
     with np.load(npz_path, allow_pickle=False) as archive:
         actual_keys = set(archive.files)
@@ -784,21 +807,18 @@ def load_train_h2_embeddings(
         image_ids = np.asarray(archive["image_ids"])
         labels = np.asarray(archive["labels"])
 
-    if embeddings.dtype != np.float32:
-        raise ValueError(f"{npz_path.name}: expected float32 embeddings, got {embeddings.dtype}")
-    if embeddings.ndim != 2 or embeddings.shape[1] < 2:
-        raise ValueError(f"{npz_path.name}: expected 2D embeddings with D >= 2, got {embeddings.shape}")
-    if not np.isfinite(embeddings).all():
-        raise ValueError(f"{npz_path.name}: embeddings contain NaN or Inf values.")
-    if (np.linalg.norm(embeddings, axis=1) <= 1e-12).any():
-        raise ValueError(f"{npz_path.name}: embeddings contain zero-norm rows.")
-
-    expected_ids = train_df["image"].astype(str).str.strip().to_numpy(dtype=str)
-    expected_labels = train_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
-    if image_ids.shape != expected_ids.shape or not np.array_equal(image_ids.astype(str, copy=False), expected_ids):
-        raise ValueError(f"{npz_path.name}: image_ids do not align with train split row order.")
-    if labels.dtype != np.int64 or not np.array_equal(labels, expected_labels):
-        raise ValueError(f"{npz_path.name}: labels do not match H1 CLASS_TO_IDX ordering.")
+    validate_h2_arrays(
+        embeddings,
+        image_ids,
+        labels,
+        expected_image_ids=expected_ids,
+        expected_labels=expected_labels,
+        context=npz_path.name,
+    )
+    if embeddings.shape[0] != len(train_df):
+        raise ValueError(
+            f"{npz_path.name}: embeddings row count {embeddings.shape[0]} does not match train_df ({len(train_df)})."
+        )
 
     return np.ascontiguousarray(embeddings, dtype=np.float32)
 
@@ -831,25 +851,24 @@ def stratified_train_sample_indices(
     quotas = np.maximum(1, np.floor(exact_quotas).astype(np.int64))
     quotas = np.minimum(quotas, class_counts)
 
-    # Adjust rounding residual on classes with largest fractional remainders.
+    # Adjust rounding residual iteratively while keeping each class within [1, class_count].
     residual = sample_size - int(quotas.sum())
-    if residual > 0:
-        remainders = exact_quotas - quotas
-        order = np.argsort(-remainders)
-        for idx in order:
-            if residual == 0:
-                break
-            if quotas[idx] < class_counts[idx]:
-                quotas[idx] += 1
-                residual -= 1
-    elif residual < 0:
-        order = np.argsort(-quotas)
-        for idx in order:
-            if residual == 0:
-                break
-            if quotas[idx] > 1:
-                quotas[idx] -= 1
-                residual += 1
+    while residual > 0:
+        candidates = np.flatnonzero(quotas < class_counts)
+        if candidates.size == 0:
+            raise RuntimeError("Failed to allocate positive stratified sampling residual.")
+        remainders = exact_quotas[candidates] - quotas[candidates]
+        best_idx = int(candidates[int(np.argmax(remainders))])
+        quotas[best_idx] += 1
+        residual -= 1
+    while residual < 0:
+        candidates = np.flatnonzero(quotas > 1)
+        if candidates.size == 0:
+            raise RuntimeError("Failed to reduce negative stratified sampling residual.")
+        overshoot = quotas[candidates] - exact_quotas[candidates]
+        best_idx = int(candidates[int(np.argmax(overshoot))])
+        quotas[best_idx] -= 1
+        residual += 1
 
     picked: list[NDArray[np.int64]] = []
     for cls, quota in zip(unique_classes, quotas, strict=True):
