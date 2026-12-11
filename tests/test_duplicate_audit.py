@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import os
+import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 import imagehash
 import numpy as np
 import pandas as pd
-from PIL import Image
 import pytest
+from numpy.typing import NDArray
+from PIL import Image
 
 from src import config
 from src.data.duplicate_audit import (
@@ -27,7 +31,7 @@ from src.utils import load_json, seed_everything
 
 
 def _make_labels_df(
-    rows: list[tuple[str, str, str, object]],
+    rows: Sequence[tuple[str, str, str, object]],
 ) -> pd.DataFrame:
     records = []
     for image_id, label, split, lesion_id in rows:
@@ -49,8 +53,8 @@ def _make_labels_df(
 
 def _write_textured_rgb_dataset(
     root: Path,
-    rows: list[tuple[str, str, str, object]],
-    patterns: list[np.ndarray],
+    rows: Sequence[tuple[str, str, str, object]],
+    patterns: Sequence[NDArray[np.uint8] | NDArray[np.float64] | NDArray[np.int_]],
 ) -> pd.DataFrame:
     df = _make_labels_df(rows)
     for (_, row), arr in zip(df.iterrows(), patterns, strict=True):
@@ -61,7 +65,7 @@ def _write_textured_rgb_dataset(
     return df
 
 
-def _bits_from_indices(active_bits: list[int]) -> np.ndarray:
+def _bits_from_indices(active_bits: list[int]) -> NDArray[np.uint8]:
     bits = np.zeros(64, dtype=np.uint8)
     for idx in active_bits:
         bits[idx] = 1
@@ -286,9 +290,7 @@ def test_run_leakage_audit_rejects_vignette_collisions_and_covers_val_test_scope
         "ISIC_TR_MISS_C": _bits_from_indices(list(range(1, 64, 2))),
         "ISIC_TE_PHASH_TRUE": _bits_from_indices(list(range(0, 31))),
         "ISIC_TE_VIGNETTE_FP": _bits_from_indices(list(range(0, 28))),
-        "ISIC_VA_COS": _bits_from_indices(
-            list(range(0, 8)) + list(range(32, 40)) + list(range(48, 56))
-        ),
+        "ISIC_VA_COS": _bits_from_indices(list(range(0, 8)) + list(range(32, 40)) + list(range(48, 56))),
         "ISIC_TE_SPLIT_NO_JOINT": _bits_from_indices(list(range(16, 39))),
         "ISIC_VA_JOINT": _bits_from_indices(list(range(1, 64, 2))[9:]),
         "ISIC_TE_KNOWN_DUP": _bits_from_indices(list(range(16, 48))),
@@ -426,8 +428,8 @@ def test_flagged_ranking_prioritizes_cosine_and_smaller_phash_without_masking(
 def test_run_leakage_audit_auto_calibrates_strictly_on_train_lesions(tmp_path: Path) -> None:
     rng = np.random.default_rng(42)
     rows: list[tuple[str, str, str, object]] = []
-    embeddings: dict[str, np.ndarray] = {}
-    phashes: dict[str, np.ndarray] = {}
+    embeddings: dict[str, NDArray[np.float32]] = {}
+    phashes: dict[str, NDArray[np.uint8]] = {}
 
     for idx in range(110):
         img_id = f"ISIC_TR_{idx:04d}"
@@ -438,9 +440,7 @@ def test_run_leakage_audit_auto_calibrates_strictly_on_train_lesions(tmp_path: P
         phashes[img_id] = np.packbits((rng.random(64) > 0.5).astype(np.uint8))
 
     rows.append(("ISIC_TR_SIB", "MEL", "train", "HAM_0000"))
-    embeddings["ISIC_TR_SIB"] = embeddings["ISIC_TR_0000"] + 0.12 * rng.normal(size=32).astype(
-        np.float32
-    )
+    embeddings["ISIC_TR_SIB"] = embeddings["ISIC_TR_0000"] + 0.12 * rng.normal(size=32).astype(np.float32)
     phashes["ISIC_TR_SIB"] = phashes["ISIC_TR_0000"].copy()
 
     rows.append(("ISIC_VA_0001", "NV", "val", np.nan))
@@ -596,3 +596,245 @@ def test_generated_missing_lesion_audit_artifacts_match_contract() -> None:
             phash_flagged["matched_cosine_similarity"] >= phash_cos_floor
         )
         assert valid_phash_flag.all()
+
+
+def test_compute_image_phashes_handles_empty_df_corrupt_image_and_missing_imagehash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty_df = _make_labels_df([])
+    empty_out = compute_image_phashes(empty_df, raw_dir=tmp_path, max_workers=1)
+    assert empty_out.shape == (0, 8)
+    assert empty_out.dtype == np.uint8
+
+    df = _make_labels_df([("ISIC_0001", "MEL", "train", "HAM_00001")])
+    corrupt_path = tmp_path / str(df.loc[0, "image_path"])
+    corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_path.write_bytes(b"not-a-valid-image")
+
+    with pytest.raises(LeakageAuditError, match="Corrupted image"):
+        compute_image_phashes(df, raw_dir=tmp_path, max_workers=1)
+
+    abs_df = df.copy()
+    abs_df.loc[0, "image_path"] = str(corrupt_path.resolve())
+    with pytest.raises(LeakageAuditError, match="relative|Invalid image_path"):
+        compute_image_phashes(abs_df, raw_dir=tmp_path, max_workers=1)
+
+    monkeypatch.setitem(sys.modules, "imagehash", None)
+    with pytest.raises(LeakageAuditError, match="imagehash"):
+        compute_image_phashes(df, raw_dir=tmp_path, max_workers=1)
+
+
+def test_load_h2_embeddings_rejects_nan_inf_corrupt_npz_bad_shape_and_invalid_labels(
+    tmp_path: Path,
+) -> None:
+    df = _make_labels_df(
+        [
+            ("ISIC_TR1", "MEL", "train", "HAM_001"),
+            ("ISIC_V1", "NV", "val", np.nan),
+            ("ISIC_TE1", "BCC", "test", "BCN_002"),
+        ]
+    )
+    emb_dir = tmp_path / "embeddings"
+    emb_dir.mkdir(parents=True)
+
+    def _write_valid_cache() -> None:
+        for split_name, img_id, label in (
+            ("train", "ISIC_TR1", "MEL"),
+            ("val", "ISIC_V1", "NV"),
+            ("test", "ISIC_TE1", "BCC"),
+        ):
+            np.savez(
+                emb_dir / f"mobilenetv3_large_100_{split_name}.npz",
+                embeddings=np.array([[1.0, 2.0, 3.0]], dtype=np.float32),
+                image_ids=np.array([img_id]),
+                labels=np.array([config.CLASS_TO_IDX[label]], dtype=np.int64),
+            )
+
+    _write_valid_cache()
+    bad_label_df = df.copy()
+    bad_label_df.loc[0, "label"] = "UNKNOWN_CLASS"
+    with pytest.raises(LeakageAuditError, match="Unexpected class labels"):
+        load_h2_embeddings(bad_label_df, embeddings_dir=emb_dir)
+
+    np.savez(
+        emb_dir / "mobilenetv3_large_100_train.npz",
+        embeddings=np.array([[np.nan, 1.0, 2.0]], dtype=np.float32),
+        image_ids=np.array(["ISIC_TR1"]),
+        labels=np.array([config.CLASS_TO_IDX["MEL"]], dtype=np.int64),
+    )
+    with pytest.raises(LeakageAuditError, match="NaN or infinite"):
+        load_h2_embeddings(df, embeddings_dir=emb_dir)
+
+    np.savez(
+        emb_dir / "mobilenetv3_large_100_train.npz",
+        embeddings=np.array([1.0, 2.0, 3.0], dtype=np.float32),
+        image_ids=np.array(["ISIC_TR1"]),
+        labels=np.array([config.CLASS_TO_IDX["MEL"]], dtype=np.int64),
+    )
+    with pytest.raises(LeakageAuditError, match="2D embeddings"):
+        load_h2_embeddings(df, embeddings_dir=emb_dir)
+
+    _write_valid_cache()
+    np.savez(
+        emb_dir / "mobilenetv3_large_100_val.npz",
+        embeddings=np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32),
+        image_ids=np.array(["ISIC_V1"]),
+        labels=np.array([config.CLASS_TO_IDX["NV"]], dtype=np.int64),
+    )
+    with pytest.raises(LeakageAuditError, match="mismatches"):
+        load_h2_embeddings(df, embeddings_dir=emb_dir)
+
+    _write_valid_cache()
+    (emb_dir / "mobilenetv3_large_100_test.npz").write_bytes(b"corrupted-zip-bytes")
+    with pytest.raises(LeakageAuditError, match="could not be loaded safely"):
+        load_h2_embeddings(df, embeddings_dir=emb_dir)
+
+
+def test_run_leakage_audit_validates_precomputed_inputs_and_atomic_write_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    df = _make_labels_df(
+        [
+            ("ISIC_TR1", "MEL", "train", "HAM_001"),
+            ("ISIC_VA1", "NV", "val", np.nan),
+            ("ISIC_TE1", "BCC", "test", np.nan),
+        ]
+    )
+    df.to_csv(tmp_path / "labels.csv", index=False)
+
+    valid_phashes: dict[str, NDArray[np.uint8] | imagehash.ImageHash] = {
+        "ISIC_TR1": _bits_from_indices([0, 1, 2]),
+        "ISIC_VA1": _bits_from_indices([10, 11, 12]),
+        "ISIC_TE1": _bits_from_indices([20, 21, 22]),
+    }
+    valid_embs: dict[str, NDArray[np.float32]] = {
+        "ISIC_TR1": np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        "ISIC_VA1": np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        "ISIC_TE1": np.array([0.0, 0.0, 1.0], dtype=np.float32),
+    }
+
+    bad_hash = imagehash.ImageHash(np.zeros((16, 16), dtype=bool))
+    bad_phashes = dict(valid_phashes)
+    bad_phashes["ISIC_TE1"] = bad_hash
+    with pytest.raises(LeakageAuditError, match="64-bit ImageHash"):
+        run_leakage_audit(
+            raw_dir=tmp_path,
+            output_csv=None,
+            cv_splits=0,
+            expected_splits=None,
+            precomputed_embeddings=valid_embs,
+            precomputed_phashes=bad_phashes,
+        )
+
+    bad_embs = dict(valid_embs)
+    bad_embs["ISIC_TE1"] = np.array([np.inf, 0.0, 0.0], dtype=np.float32)
+    with pytest.raises(LeakageAuditError, match="NaN or infinite"):
+        run_leakage_audit(
+            raw_dir=tmp_path,
+            output_csv=None,
+            cv_splits=0,
+            expected_splits=None,
+            precomputed_embeddings=bad_embs,
+            precomputed_phashes=valid_phashes,
+        )
+
+    out_dir = tmp_path / "out"
+    out_csv = out_dir / "audit.csv"
+    out_dir.mkdir(parents=True)
+    out_csv.write_text("existing-content\n", encoding="utf-8")
+
+    def _fail_replace(src: object, dst: object) -> None:
+        raise OSError("simulated atomic replace failure")
+
+    monkeypatch.setattr(os, "replace", _fail_replace)
+    with pytest.raises(OSError, match="simulated atomic replace failure"):
+        run_leakage_audit(
+            raw_dir=tmp_path,
+            output_csv=out_csv,
+            cv_splits=0,
+            expected_splits=None,
+            precomputed_embeddings=valid_embs,
+            precomputed_phashes=valid_phashes,
+        )
+
+    assert out_csv.read_text(encoding="utf-8") == "existing-content\n"
+    assert list(out_dir.glob("*.tmp")) == []
+
+
+def test_extract_timm_embeddings_rejects_bad_args_corrupt_image_and_missing_timm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    df = _make_labels_df([("ISIC_0001", "MEL", "train", "HAM_001")])
+    corrupt_path = tmp_path / str(df.loc[0, "image_path"])
+    corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_path.write_bytes(b"corrupt")
+
+    with pytest.raises(ValueError, match="batch_size"):
+        extract_timm_embeddings(df, raw_dir=tmp_path, batch_size=0, device="cpu")
+    with pytest.raises(ValueError, match="Unsupported device"):
+        extract_timm_embeddings(df, raw_dir=tmp_path, device="tpu")
+
+    with pytest.raises(LeakageAuditError, match="Corrupted image"):
+        extract_timm_embeddings(df, raw_dir=tmp_path, pretrained=False, device="cpu", max_workers=1)
+
+    monkeypatch.setitem(sys.modules, "timm", None)
+    with pytest.raises(LeakageAuditError, match="timm"):
+        extract_timm_embeddings(df, raw_dir=tmp_path, pretrained=False, device="cpu")
+
+
+def test_cli_returns_nonzero_on_audit_errors_and_metadata_only_skips_imagehash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exit_missing = main(["--raw-dir", str(tmp_path / "missing_dir"), "--metadata-only"])
+    assert exit_missing == 1
+
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir(parents=True)
+    df = _make_labels_df(
+        [
+            ("ISIC_TR1", "MEL", "train", "HAM_001"),
+            ("ISIC_TR2", "NV", "train", "HAM_002"),
+            ("ISIC_TR3", "MEL", "train", np.nan),
+            ("ISIC_TR4", "NV", "train", np.nan),
+            ("ISIC_VA1", "MEL", "val", "BCN_001"),
+            ("ISIC_TE1", "NV", "test", np.nan),
+        ]
+    )
+    df.to_csv(raw_dir / "labels.csv", index=False)
+
+    monkeypatch.setitem(sys.modules, "imagehash", None)
+    exit_meta = main(
+        [
+            "--raw-dir",
+            str(raw_dir),
+            "--cv-splits",
+            "2",
+            "--no-verify-split-counts",
+            "--metadata-only",
+        ]
+    )
+    assert exit_meta == 0
+
+    leaky_df = _make_labels_df(
+        [
+            ("ISIC_TR1", "MEL", "train", "LEAK_01"),
+            ("ISIC_TR2", "NV", "train", "HAM_002"),
+            ("ISIC_VA1", "MEL", "val", "LEAK_01"),
+        ]
+    )
+    leaky_df.to_csv(raw_dir / "labels.csv", index=False)
+    exit_leaky = main(
+        [
+            "--raw-dir",
+            str(raw_dir),
+            "--cv-splits",
+            "2",
+            "--no-verify-split-counts",
+            "--metadata-only",
+        ]
+    )
+    assert exit_leaky == 1

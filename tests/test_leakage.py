@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -21,7 +22,7 @@ from src.data.leakage_check import (
 
 
 def _make_labels_df(
-    rows: list[tuple[str, str, str, object]],
+    rows: Sequence[tuple[str, str, str, object]],
 ) -> pd.DataFrame:
     records = []
     for image_id, label, split, lesion_id in rows:
@@ -262,3 +263,119 @@ def test_real_labels_zero_leakage_singleton_clusters_and_train_cv() -> None:
     train_df = loaded.loc[loaded["split"] == "train"].reset_index(drop=True)
     folds = make_train_cv_splits(train_df, n_splits=5, shuffle=True, seed=config.DEFAULT_SEED)
     assert len(folds) == 5
+
+
+@pytest.mark.parametrize("literal_placeholder", ["nan", "null", "NA", "None", "unknown"])
+def test_load_verified_labels_rejects_csv_literal_placeholders_and_missing_file(
+    tmp_path: Path,
+    literal_placeholder: str,
+) -> None:
+    csv_path = tmp_path / "labels.csv"
+    df = _make_labels_df(
+        [
+            ("ISIC_0001", "MEL", "train", "HAM_00001"),
+            ("ISIC_0002", "NV", "val", literal_placeholder),
+            ("ISIC_0003", "BCC", "test", ""),
+        ],
+    )
+    df.to_csv(csv_path, index=False)
+
+    with pytest.raises(LeakageAuditError, match="placeholder"):
+        load_verified_labels(csv_path, expected_splits=None)
+
+    with pytest.raises(LeakageAuditError, match="Missing labels.csv"):
+        load_verified_labels(tmp_path / "does_not_exist.csv", expected_splits=None)
+
+
+def test_assign_cluster_ids_handles_empty_df_and_rejects_invalid_columns_or_images() -> None:
+    empty_df = _make_labels_df([])
+    empty_clusters = assign_cluster_ids(empty_df)
+    assert empty_clusters.name == "cluster_id"
+    assert empty_clusters.empty
+
+    with pytest.raises(LeakageAuditError, match="Missing required columns"):
+        assign_cluster_ids(empty_df.drop(columns=["lesion_id"]))
+
+    null_img_df = _make_labels_df([("ISIC_0001", "MEL", "train", "HAM_00001")])
+    null_img_df.loc[0, "image"] = np.nan
+    with pytest.raises(LeakageAuditError, match="missing values"):
+        assign_cluster_ids(null_img_df)
+
+    blank_img_df = _make_labels_df([("   ", "MEL", "train", "HAM_00001")])
+    with pytest.raises(LeakageAuditError, match="empty"):
+        assign_cluster_ids(blank_img_df)
+
+
+def test_verify_zero_leakage_rejects_empty_df_and_invalid_splits_or_labels() -> None:
+    empty_df = _make_labels_df([])
+    with pytest.raises(LeakageAuditError, match="empty"):
+        verify_zero_leakage(empty_df, expected_splits=None)
+
+    with pytest.raises(LeakageAuditError, match="Missing required columns"):
+        verify_zero_leakage(empty_df.drop(columns=["split"]), expected_splits=None)
+
+    mixed_split_df = _make_labels_df(
+        [
+            ("ISIC_0001", "MEL", "train", "HAM_00001"),
+            ("ISIC_0002", "NV", "holdout", "BCN_00002"),
+        ]
+    )
+    mixed_split_df["split"] = mixed_split_df["split"].astype(object)
+    mixed_split_df.loc[0, "split"] = 123
+    with pytest.raises(LeakageAuditError, match="Unexpected split"):
+        verify_zero_leakage(mixed_split_df, expected_splits=None)
+
+    mixed_label_df = _make_labels_df(
+        [
+            ("ISIC_0001", "MEL", "train", "HAM_00001"),
+            ("ISIC_0002", "BAD_CLASS", "val", "BCN_00002"),
+        ]
+    )
+    mixed_label_df["label"] = mixed_label_df["label"].astype(object)
+    mixed_label_df.loc[0, "label"] = 999
+    with pytest.raises(LeakageAuditError, match="Unexpected class labels"):
+        verify_zero_leakage(mixed_label_df, expected_splits=None)
+
+    null_label_df = _make_labels_df([("ISIC_0001", "MEL", "train", "HAM_00001")])
+    null_label_df.loc[0, "label"] = np.nan
+    with pytest.raises(LeakageAuditError, match="missing values"):
+        verify_zero_leakage(null_label_df, expected_splits=None)
+
+
+def test_make_train_cv_splits_edge_cases_and_missing_sklearn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    few_clusters_df = _make_labels_df(
+        [
+            ("ISIC_0001", "MEL", "train", "HAM_00001"),
+            ("ISIC_0002", "MEL", "train", "HAM_00001"),
+            ("ISIC_0003", "NV", "train", "HAM_00002"),
+            ("ISIC_0004", "NV", "train", "HAM_00002"),
+        ]
+    )
+    with pytest.raises(LeakageAuditError, match="unique clusters"):
+        make_train_cv_splits(few_clusters_df, n_splits=3)
+
+    unshuffled_df = _make_labels_df(
+        [
+            ("ISIC_0001", "MEL", "train", "HAM_00001"),
+            ("ISIC_0002", "MEL", "train", "HAM_00002"),
+            ("ISIC_0003", "NV", "train", "HAM_00003"),
+            ("ISIC_0004", "NV", "train", "HAM_00004"),
+        ]
+    )
+    unshuffled = make_train_cv_splits(unshuffled_df, n_splits=2, shuffle=False)
+    assert len(unshuffled) == 2
+
+    bad_label_df = _make_labels_df(
+        [
+            ("ISIC_0001", "MEL", "train", "HAM_00001"),
+            ("ISIC_0002", "NOT_A_CLASS", "train", "HAM_00002"),
+        ]
+    )
+    with pytest.raises(LeakageAuditError, match="Unexpected class labels"):
+        make_train_cv_splits(bad_label_df, n_splits=2)
+
+    monkeypatch.setitem(sys.modules, "sklearn.model_selection", None)
+    with pytest.raises(LeakageAuditError, match="scikit-learn"):
+        make_train_cv_splits(few_clusters_df, n_splits=2)
