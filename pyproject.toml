@@ -68,18 +68,15 @@ module = [
 ]
 ignore_missing_imports = true
 
-# Pre-existing W0.2/W0.3 modules use unparameterized np.ndarray annotations.
+# Pre-existing W0.2 modules use unparameterized annotations or dynamic timm.data lookups.
 [[tool.mypy.overrides]]
 module = [
     "src.data.leakage_check",
-    "src.features.extract_embeddings",
 ]
 disallow_any_generics = false
 
-# W0.2 duplicate_audit.py and W0.3 dataset.py also access timm.data helpers dynamically.
 [[tool.mypy.overrides]]
 module = [
-    "src.data.dataset",
     "src.data.duplicate_audit",
 ]
 disallow_any_generics = false
