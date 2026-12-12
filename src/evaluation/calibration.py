@@ -451,7 +451,7 @@ def plot_reliability_diagram(
 
     fig, axes = plt.subplots(1, 2, figsize=(11.6, 5.0), dpi=180, sharey=True)
     panels = [
-        (axes[0], result.metrics_before, "A. Trước hiệu chỉnh (T = 1,000)", "#DC2626"),
+        (axes[0], result.metrics_before, "A. Trước hiệu chỉnh (T = 1.000)", "#DC2626"),
         (axes[1], result.metrics_after, f"B. Sau Temperature Scaling (T* = {result.temperature:.3f})", "#0D7A73"),
     ]
 
