@@ -12,13 +12,15 @@ import torch
 from PIL import Image
 
 from src.config import CLASS_NAMES, NUM_CLASSES
-from src.models.backbones import build_visual_classifier
+from src.models.backbones import VisualLesionClassifier, build_visual_classifier
+from src.models.multimodal import MultimodalLesionClassifier
 from src.training.trainer import (
     EXPERIMENT_RUNS_COLUMNS,
     TrainConfig,
     _train_one_epoch,
     append_experiment_run_csv,
     compute_val_metrics_from_logits,
+    load_model_from_checkpoint,
     parse_args,
     train_two_stage_visual_model,
 )
@@ -30,6 +32,8 @@ def _make_synthetic_dataset(
     rows_train: list[dict[str, object]] = []
     rows_val: list[dict[str, object]] = []
     rng = np.random.default_rng(42)
+    sexes = ("male", "female", None)
+    sites = ("anterior torso", "head/neck", "palms/soles", None)
 
     for split, n_per_cls, target_rows in (("train", n_per_class_train, rows_train), ("val", n_per_class_val, rows_val)):
         for cls_idx, cls_name in enumerate(CLASS_NAMES):
@@ -46,6 +50,9 @@ def _make_synthetic_dataset(
                         "label": cls_name,
                         "split": split,
                         "image_path": rel_path,
+                        "age_approx": float(30 + 5 * cls_idx) if k % 2 == 0 else np.nan,
+                        "sex": sexes[(cls_idx + k) % len(sexes)],
+                        "anatom_site_general": sites[(cls_idx + k) % len(sites)],
                     }
                 )
     return pd.DataFrame(rows_train), pd.DataFrame(rows_val)
@@ -219,3 +226,67 @@ def test_trainer_persists_checkpoint_immediately_on_improvement(
     loaded = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     assert loaded["best_epoch"] == 1
     assert loaded["run_id"] == "interrupt_test"
+
+    reloaded_visual, payload_visual = load_model_from_checkpoint(ckpt_path, device="cpu")
+    assert isinstance(reloaded_visual, VisualLesionClassifier)
+    assert payload_visual["is_multimodal"] is False
+
+
+def test_train_multimodal_two_stage_and_checkpoint_reload(tmp_path: Path) -> None:
+    parsed = parse_args(
+        ["--run-id", "mm_cli", "--use-metadata", "--fusion-mode", "concat", "--modality-dropout-p", "0.25"]
+    )
+    assert parsed.use_metadata is True
+    assert parsed.fusion_mode == "concat"
+    assert parsed.modality_dropout_p == pytest.approx(0.25)
+
+    train_df, val_df = _make_synthetic_dataset(tmp_path, n_per_class_train=2, n_per_class_val=1)
+    ckpt_path = tmp_path / "models" / "mm_run.pt"
+    runs_csv = tmp_path / "tables" / "experiment_runs.csv"
+
+    cfg = TrainConfig(
+        run_id="unit_test_mm_effb0",
+        backbone_name="efficientnet_b0",
+        imbalance_strategy="weighted_sampler",
+        label_smoothing=0.05,
+        aug_level="light",
+        stage1_epochs=1,
+        stage2_epochs=1,
+        patience=2,
+        batch_size=8,
+        use_metadata=True,
+        fusion_mode="gated",
+        modality_dropout_p=0.3,
+        use_amp=False,
+        pretrained=False,
+        checkpoint_path=ckpt_path,
+        runs_csv_path=runs_csv,
+        notes="offline multimodal unit test",
+    )
+    summary = train_two_stage_visual_model(
+        train_df,
+        val_df,
+        cfg,
+        raw_dir=tmp_path,
+        device=torch.device("cpu"),
+        log_to_csv=True,
+    )
+    assert summary.checkpoint_path == ckpt_path
+    assert ckpt_path.is_file()
+
+    logged = pd.read_csv(runs_csv)
+    assert logged.loc[0, "model"] == "efficientnet_b0+meta_gated"
+    logged_params = json.loads(str(logged.loc[0, "params"]))
+    assert logged_params["use_metadata"] is True
+    assert logged_params["fusion_mode"] == "gated"
+
+    reloaded_mm, payload_mm = load_model_from_checkpoint(ckpt_path, device="cpu")
+    assert isinstance(reloaded_mm, MultimodalLesionClassifier)
+    assert payload_mm["is_multimodal"] is True
+    d_meta = int(payload_mm["metadata_dim"])
+    with torch.inference_mode():
+        logits_with_meta = reloaded_mm(torch.randn(2, 3, 224, 224), torch.randn(2, d_meta))
+        logits_missing_meta = reloaded_mm(torch.randn(2, 3, 224, 224), None)
+    assert logits_with_meta.shape == (2, NUM_CLASSES)
+    assert torch.isfinite(logits_with_meta).all()
+    assert torch.isfinite(logits_missing_meta).all()

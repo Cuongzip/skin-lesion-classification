@@ -33,7 +33,15 @@ from src.config import (
 )
 from src.data.dataset import ISICDataset, build_dataloader
 from src.data.leakage_check import load_verified_labels
+from src.features.metadata import MetadataPreprocessor
 from src.models.backbones import VisualLesionClassifier, build_visual_classifier
+from src.models.multimodal import (
+    DEFAULT_META_DROPOUT,
+    DEFAULT_META_HIDDEN_DIM,
+    DEFAULT_MODALITY_DROPOUT_P,
+    FusionMode,
+    MultimodalLesionClassifier,
+)
 from src.training.losses import (
     VALID_IMBALANCE_STRATEGIES,
     ImbalanceStrategy,
@@ -85,6 +93,12 @@ class TrainConfig:
     head_dropout: float = 0.2
     drop_path_rate: float = 0.1
     max_grad_norm: float = 1.0
+    use_metadata: bool = False
+    fusion_mode: FusionMode = "gated"
+    modality_dropout_p: float = DEFAULT_MODALITY_DROPOUT_P
+    meta_hidden_dim: int = DEFAULT_META_HIDDEN_DIM
+    meta_dropout: float = DEFAULT_META_DROPOUT
+    include_metadata_interactions: bool = True
     use_amp: bool = True
     pretrained: bool = True
     num_workers: int = 0
@@ -112,6 +126,10 @@ class TrainConfig:
             raise ValueError("Learning rates must be strictly positive.")
         if not (0.0 <= self.label_smoothing < 1.0):
             raise ValueError(f"label_smoothing must be in [0.0, 1.0), got {self.label_smoothing}.")
+        if self.fusion_mode not in ("gated", "concat"):
+            raise ValueError(f"Expected fusion_mode in ('gated', 'concat'), got {self.fusion_mode!r}.")
+        if not (0.0 <= self.modality_dropout_p <= 1.0):
+            raise ValueError(f"modality_dropout_p must be in [0.0, 1.0], got {self.modality_dropout_p}.")
 
 
 @dataclass(frozen=True)
@@ -256,6 +274,17 @@ def _save_checkpoint_atomically(payload: dict[str, Any], path: Path) -> Path:
     return target
 
 
+def _forward_batch_logits(model: nn.Module, batch: dict[str, Any], device: torch.device) -> Tensor:
+    """Run forward pass for either visual-only or multimodal classifiers from a DataLoader batch."""
+    images: Tensor = batch["image"].to(device, non_blocking=True)
+    if "metadata" in batch:
+        metadata: Tensor = batch["metadata"].to(device, non_blocking=True)
+        logits: Tensor = model(images, metadata)
+        return logits
+    logits = model(images)
+    return logits
+
+
 def _train_one_epoch(
     model: nn.Module,
     loader: DataLoader[dict[str, Any]],
@@ -282,12 +311,11 @@ def _train_one_epoch(
     num_batches = len(loader)
 
     for step_idx, batch in enumerate(loader, start=1):
-        images: Tensor = batch["image"].to(device, non_blocking=True)
         targets: Tensor = batch["label"].to(device, non_blocking=True)
         batch_size = int(targets.shape[0])
 
         with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
-            logits: Tensor = model(images)
+            logits: Tensor = _forward_batch_logits(model, batch, device)
             raw_loss: Tensor = criterion(logits, targets)
             scaled_loss = raw_loss / float(grad_accum_steps)
 
@@ -329,12 +357,11 @@ def evaluate_validation_loader(
     targets_chunks: list[NDArray[np.int64]] = []
 
     for batch in loader:
-        images: Tensor = batch["image"].to(device, non_blocking=True)
         targets: Tensor = batch["label"].to(device, non_blocking=True)
         batch_size = int(targets.shape[0])
 
         with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
-            logits: Tensor = model(images)
+            logits: Tensor = _forward_batch_logits(model, batch, device)
             loss: Tensor = criterion(logits, targets)
 
         total_loss += float(loss.detach().item()) * batch_size
@@ -378,12 +405,24 @@ def train_two_stage_visual_model(
     )
     criterion = criterion.to(run_device)
 
+    x_meta_train: NDArray[np.float32] | None = None
+    x_meta_val: NDArray[np.float32] | None = None
+    metadata_preprocessor: MetadataPreprocessor | None = None
+    if config.use_metadata:
+        # Fit clinical metadata preprocessor strictly on train rows (H3 anti-leakage contract).
+        metadata_preprocessor = MetadataPreprocessor(include_interactions=config.include_metadata_interactions).fit(
+            train_df
+        )
+        x_meta_train = metadata_preprocessor.transform(train_df)
+        x_meta_val = metadata_preprocessor.transform(val_df)
+
     train_ds = ISICDataset(
         train_df,
         split="train",
         raw_dir=raw_dir,
         backbone_name=config.backbone_name,
         aug_level=config.aug_level,
+        metadata_features=x_meta_train,
         seed=config.seed,
     )
     val_ds = ISICDataset(
@@ -392,6 +431,7 @@ def train_two_stage_visual_model(
         raw_dir=raw_dir,
         backbone_name=config.backbone_name,
         aug_level="none",
+        metadata_features=x_meta_val,
         seed=config.seed,
     )
 
@@ -411,13 +451,29 @@ def train_two_stage_visual_model(
         seed=config.seed,
     )
 
-    model: VisualLesionClassifier = build_visual_classifier(
-        backbone_name=config.backbone_name,
-        num_classes=NUM_CLASSES,
-        pretrained=config.pretrained,
-        head_dropout=config.head_dropout,
-        drop_path_rate=config.drop_path_rate,
-    ).to(run_device)
+    model: VisualLesionClassifier | MultimodalLesionClassifier
+    if config.use_metadata and metadata_preprocessor is not None:
+        model = MultimodalLesionClassifier(
+            backbone_name=config.backbone_name,
+            metadata_dim=metadata_preprocessor.n_features_out_,
+            num_classes=NUM_CLASSES,
+            pretrained=config.pretrained,
+            meta_hidden_dim=config.meta_hidden_dim,
+            meta_dropout=config.meta_dropout,
+            head_dropout=config.head_dropout,
+            modality_dropout_p=config.modality_dropout_p,
+            fusion_mode=config.fusion_mode,
+            drop_path_rate=config.drop_path_rate,
+            missing_metadata_vector=metadata_preprocessor.get_missing_metadata_vector(),
+        ).to(run_device)
+    else:
+        model = build_visual_classifier(
+            backbone_name=config.backbone_name,
+            num_classes=NUM_CLASSES,
+            pretrained=config.pretrained,
+            head_dropout=config.head_dropout,
+            drop_path_rate=config.drop_path_rate,
+        ).to(run_device)
 
     amp_enabled = config.use_amp and run_device.type == "cuda"
     scaler = torch.amp.GradScaler(device=run_device.type, enabled=amp_enabled)
@@ -463,6 +519,12 @@ def train_two_stage_visual_model(
                     "run_id": config.run_id,
                     "backbone_name": model.backbone_name,
                     "class_names": list(CLASS_NAMES),
+                    "is_multimodal": config.use_metadata,
+                    "metadata_dim": metadata_preprocessor.n_features_out_
+                    if metadata_preprocessor is not None
+                    else None,
+                    "fusion_mode": config.fusion_mode if config.use_metadata else None,
+                    "meta_hidden_dim": config.meta_hidden_dim if config.use_metadata else None,
                     "best_epoch": best_epoch,
                     "best_val_bal_acc": best_val_bal_acc,
                     "best_val_metrics": best_metrics,
@@ -586,30 +648,31 @@ def train_two_stage_visual_model(
         )
 
     if log_to_csv:
-        params_summary = json.dumps(
-            {
-                "strategy": config.imbalance_strategy,
-                "beta": config.effective_beta
-                if config.imbalance_strategy in ("effective_num_ce", "focal_loss")
-                else None,
-                "gamma": config.focal_gamma if config.imbalance_strategy == "focal_loss" else None,
-                "sampler_power": config.sampler_power if config.imbalance_strategy == "weighted_sampler" else None,
-                "label_smoothing": config.label_smoothing,
-                "drop_path_rate": config.drop_path_rate,
-                "aug": config.aug_level,
-                "s1_ep": config.stage1_epochs,
-                "s2_ep": config.stage2_epochs,
-                "eff_bs": config.batch_size * config.grad_accum_steps,
-                "lr_bb": config.lr_backbone,
-                "lr_head": config.lr_head,
-                "seed": config.seed,
-            },
-            sort_keys=True,
-        )
+        params_dict: dict[str, Any] = {
+            "strategy": config.imbalance_strategy,
+            "beta": config.effective_beta if config.imbalance_strategy in ("effective_num_ce", "focal_loss") else None,
+            "gamma": config.focal_gamma if config.imbalance_strategy == "focal_loss" else None,
+            "sampler_power": config.sampler_power if config.imbalance_strategy == "weighted_sampler" else None,
+            "label_smoothing": config.label_smoothing,
+            "drop_path_rate": config.drop_path_rate,
+            "aug": config.aug_level,
+            "s1_ep": config.stage1_epochs,
+            "s2_ep": config.stage2_epochs,
+            "eff_bs": config.batch_size * config.grad_accum_steps,
+            "lr_bb": config.lr_backbone,
+            "lr_head": config.lr_head,
+            "seed": config.seed,
+        }
+        if config.use_metadata:
+            params_dict["use_metadata"] = True
+            params_dict["fusion_mode"] = config.fusion_mode
+            params_dict["modality_dropout_p"] = config.modality_dropout_p
+        params_summary = json.dumps(params_dict, sort_keys=True)
+        model_label = f"{model.backbone_name}+meta_{config.fusion_mode}" if config.use_metadata else model.backbone_name
         append_experiment_run_csv(
             {
                 "run_id": config.run_id,
-                "model": model.backbone_name,
+                "model": model_label,
                 "params": params_summary,
                 "train_time_min": round(elapsed_min, 2),
                 "best_epoch": best_epoch,
@@ -638,6 +701,61 @@ def train_two_stage_visual_model(
         checkpoint_path=saved_ckpt,
         history=tuple(history),
     )
+
+
+train_two_stage_model = train_two_stage_visual_model
+
+
+def load_model_from_checkpoint(
+    checkpoint_path: Path,
+    *,
+    device: torch.device | str = "cpu",
+) -> tuple[VisualLesionClassifier | MultimodalLesionClassifier, dict[str, Any]]:
+    """Load a saved visual or multimodal checkpoint safely with weights_only=True in eval mode."""
+    ckpt_file = Path(checkpoint_path)
+    if not ckpt_file.is_file():
+        raise FileNotFoundError(f"Checkpoint file not found: {ckpt_file}")
+
+    run_device = torch.device(device)
+    payload = cast(dict[str, Any], torch.load(ckpt_file, map_location=run_device, weights_only=True))
+    backbone_name = str(payload["backbone_name"])
+    class_names = list(payload.get("class_names", CLASS_NAMES))
+    if class_names != list(CLASS_NAMES):
+        raise ValueError(f"Checkpoint class_names {class_names} do not match H1 CLASS_NAMES {list(CLASS_NAMES)}.")
+
+    is_multimodal = bool(payload.get("is_multimodal", False))
+    cfg = payload.get("config", {}) if isinstance(payload.get("config"), dict) else {}
+    head_dropout = float(cfg.get("head_dropout", 0.2))
+
+    model: VisualLesionClassifier | MultimodalLesionClassifier
+    if is_multimodal:
+        metadata_dim = int(payload["metadata_dim"])
+        fusion_mode = cast(FusionMode, str(payload.get("fusion_mode", "gated")))
+        meta_hidden_dim = int(payload.get("meta_hidden_dim", DEFAULT_META_HIDDEN_DIM))
+        meta_dropout = float(cfg.get("meta_dropout", DEFAULT_META_DROPOUT))
+        model = MultimodalLesionClassifier(
+            backbone_name=backbone_name,
+            metadata_dim=metadata_dim,
+            num_classes=len(class_names),
+            pretrained=False,
+            meta_hidden_dim=meta_hidden_dim,
+            meta_dropout=meta_dropout,
+            head_dropout=head_dropout,
+            modality_dropout_p=0.0,
+            fusion_mode=fusion_mode,
+        )
+    else:
+        model = build_visual_classifier(
+            backbone_name=backbone_name,
+            num_classes=len(class_names),
+            pretrained=False,
+            head_dropout=head_dropout,
+        )
+
+    model.load_state_dict(payload["model_state_dict"])
+    model.to(run_device)
+    model.eval()
+    return model, payload
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -669,6 +787,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--head-dropout", type=float, default=0.2)
     parser.add_argument("--drop-path-rate", type=float, default=0.1)
+    parser.add_argument(
+        "--use-metadata",
+        action="store_true",
+        help="Train two-branch MultimodalLesionClassifier with train-fitted H3 clinical metadata.",
+    )
+    parser.add_argument("--fusion-mode", choices=("gated", "concat"), default="gated")
+    parser.add_argument("--modality-dropout-p", type=float, default=DEFAULT_MODALITY_DROPOUT_P)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument(
@@ -708,6 +833,9 @@ def main(argv: list[str] | None = None) -> int:
         weight_decay=args.weight_decay,
         head_dropout=args.head_dropout,
         drop_path_rate=args.drop_path_rate,
+        use_metadata=args.use_metadata,
+        fusion_mode=args.fusion_mode,
+        modality_dropout_p=args.modality_dropout_p,
         use_amp=not args.no_amp,
         num_workers=args.num_workers,
         seed=args.seed,
