@@ -1,0 +1,11 @@
+candidate,mode,n_models,infer_time_sec,val_bal_acc,val_macro_f1,val_mel_recall,val_malignant_auc,val_accuracy,ece_raw,nll_raw
+w3_5_convnext_multimodal_ws_single,single_view,1,50.99,0.63,0.5867,0.5207,0.9169,0.7263,0.0318,0.7984
+w3_5_convnext_multimodal_ws_tta4x,tta_4x,1,37.45,0.6394,0.5956,0.5415,0.9201,0.7324,0.0283,0.7832
+w3_5_effb0_multimodal_ws_single,single_view,1,13.55,0.6015,0.5939,0.5622,0.9172,0.7406,0.0198,0.7537
+w3_5_effb0_multimodal_ws_tta4x,tta_4x,1,15.08,0.622,0.6135,0.5881,0.9199,0.7553,0.017,0.7291
+w3_3_effb0_weighted_sampler_single,single_view,1,7.24,0.6154,0.5952,0.5259,0.896,0.7104,0.0535,0.8453
+w3_3_effb0_weighted_sampler_tta4x,tta_4x,1,14.79,0.6104,0.5965,0.5233,0.9012,0.7161,0.0531,0.8069
+w4_1_resnet50_multimodal_ws_single,single_view,1,10.12,0.5766,0.5586,0.5337,0.9127,0.7198,0.0378,0.7941
+w4_1_resnet50_multimodal_ws_tta4x,tta_4x,1,27.59,0.5827,0.5637,0.5363,0.9173,0.7251,0.0425,0.7719
+ensemble_4models_single,ensemble_single,4,81.9,0.6509,0.6303,0.544,0.9246,0.7525,0.0306,0.6964
+ensemble_4models_tta4x,ensemble_tta_4x,4,94.91,0.6532,0.6356,0.5596,0.9262,0.7578,0.0231,0.687
