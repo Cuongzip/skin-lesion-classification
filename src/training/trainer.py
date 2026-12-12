@@ -110,6 +110,8 @@ class TrainConfig:
             raise ValueError(f"grad_accum_steps must be >= 1, got {self.grad_accum_steps}.")
         if self.lr_stage1 <= 0 or self.lr_backbone <= 0 or self.lr_head <= 0:
             raise ValueError("Learning rates must be strictly positive.")
+        if not (0.0 <= self.label_smoothing < 1.0):
+            raise ValueError(f"label_smoothing must be in [0.0, 1.0), got {self.label_smoothing}.")
 
 
 @dataclass(frozen=True)
@@ -265,9 +267,13 @@ def _train_one_epoch(
     use_amp: bool,
     grad_accum_steps: int,
     max_grad_norm: float,
+    freeze_backbone_eval: bool = False,
 ) -> float:
-    """Run one training epoch with optional AMP fp16 and gradient accumulation."""
+    """Run one training epoch with optional AMP fp16, gradient accumulation, and frozen backbone BN stats."""
     model.train()
+    if freeze_backbone_eval and hasattr(model, "backbone"):
+        # Keep frozen backbone BatchNorm running statistics intact during Stage 1 head warm-up.
+        cast(nn.Module, model.backbone).eval()
     optimizer.zero_grad(set_to_none=True)
     amp_enabled = use_amp and device.type == "cuda"
 
@@ -419,14 +425,20 @@ def train_two_stage_visual_model(
     best_val_bal_acc = -1.0
     best_metrics: dict[str, float] = {}
     best_epoch = 0
-    best_state_dict: dict[str, Tensor] | None = None
+    saved_ckpt: Path | None = None
     history: list[EpochMetrics] = []
     start_time = time.perf_counter()
+
+    cfg_dict = asdict(config)
+    cfg_dict["checkpoint_path"] = (
+        format_display_path(config.checkpoint_path) if config.checkpoint_path is not None else None
+    )
+    cfg_dict["runs_csv_path"] = format_display_path(config.runs_csv_path)
 
     def _record_and_maybe_save(
         epoch_idx: int, stage: int, tr_loss: float, va_loss: float, va_m: dict[str, float]
     ) -> bool:
-        nonlocal best_val_bal_acc, best_metrics, best_epoch, best_state_dict
+        nonlocal best_val_bal_acc, best_metrics, best_epoch, saved_ckpt
         history.append(
             EpochMetrics(
                 epoch=epoch_idx,
@@ -445,7 +457,20 @@ def train_two_stage_visual_model(
             best_val_bal_acc = va_m["val_bal_acc"]
             best_metrics = dict(va_m)
             best_epoch = epoch_idx
-            best_state_dict = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            if config.checkpoint_path is not None:
+                best_state_dict = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                payload = {
+                    "run_id": config.run_id,
+                    "backbone_name": model.backbone_name,
+                    "class_names": list(CLASS_NAMES),
+                    "best_epoch": best_epoch,
+                    "best_val_bal_acc": best_val_bal_acc,
+                    "best_val_metrics": best_metrics,
+                    "config": cfg_dict,
+                    "model_state_dict": best_state_dict,
+                }
+                # Persist atomically on every new best epoch so interrupted GPU sessions never lose best weights.
+                saved_ckpt = _save_checkpoint_atomically(payload, config.checkpoint_path)
         logger.info(
             "[%s] Stage %d Epoch %02d | train_loss=%.4f val_loss=%.4f | val_bal_acc=%.4f val_f1=%.4f mel_rec=%.4f mal_auc=%.4f%s",
             config.run_id,
@@ -465,7 +490,7 @@ def train_two_stage_visual_model(
 
     current_epoch = 0
 
-    # Stage 1: Freeze backbone and warm up classifier head.
+    # Stage 1: Freeze backbone (including BatchNorm stats) and warm up classifier head.
     if config.stage1_epochs > 0:
         model.freeze_backbone()
         opt_s1 = torch.optim.AdamW(
@@ -487,6 +512,7 @@ def train_two_stage_visual_model(
                 use_amp=amp_enabled,
                 grad_accum_steps=config.grad_accum_steps,
                 max_grad_norm=config.max_grad_norm,
+                freeze_backbone_eval=True,
             )
             va_loss, va_metrics, _ = evaluate_validation_loader(
                 model,
@@ -550,24 +576,9 @@ def train_two_stage_visual_model(
 
     elapsed_min = (time.perf_counter() - start_time) / 60.0
 
-    saved_ckpt: Path | None = None
-    if config.checkpoint_path is not None and best_state_dict is not None:
-        cfg_dict = asdict(config)
-        cfg_dict["checkpoint_path"] = format_display_path(config.checkpoint_path)
-        cfg_dict["runs_csv_path"] = format_display_path(config.runs_csv_path)
-        payload = {
-            "run_id": config.run_id,
-            "backbone_name": model.backbone_name,
-            "class_names": list(CLASS_NAMES),
-            "best_epoch": best_epoch,
-            "best_val_bal_acc": best_val_bal_acc,
-            "best_val_metrics": best_metrics,
-            "config": cfg_dict,
-            "model_state_dict": best_state_dict,
-        }
-        saved_ckpt = _save_checkpoint_atomically(payload, config.checkpoint_path)
+    if saved_ckpt is not None:
         logger.info(
-            "[%s] Saved best checkpoint (epoch %d, val_bal_acc=%.4f) -> %s",
+            "[%s] Best checkpoint persisted (epoch %d, val_bal_acc=%.4f) -> %s",
             config.run_id,
             best_epoch,
             best_val_bal_acc,
@@ -583,6 +594,8 @@ def train_two_stage_visual_model(
                 else None,
                 "gamma": config.focal_gamma if config.imbalance_strategy == "focal_loss" else None,
                 "sampler_power": config.sampler_power if config.imbalance_strategy == "weighted_sampler" else None,
+                "label_smoothing": config.label_smoothing,
+                "drop_path_rate": config.drop_path_rate,
                 "aug": config.aug_level,
                 "s1_ep": config.stage1_epochs,
                 "s2_ep": config.stage2_epochs,
@@ -643,6 +656,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--beta", type=float, default=0.999, help="Effective number beta parameter.")
     parser.add_argument("--gamma", type=float, default=2.0, help="Focal loss focusing parameter gamma.")
     parser.add_argument("--sampler-power", type=float, default=0.5, help="WeightedRandomSampler power alpha.")
+    parser.add_argument("--label-smoothing", type=float, default=0.0, help="Label smoothing epsilon in [0.0, 1.0).")
     parser.add_argument("--aug-level", choices=("none", "light", "medium"), default="medium")
     parser.add_argument("--stage1-epochs", type=int, default=3)
     parser.add_argument("--stage2-epochs", type=int, default=12)
@@ -681,6 +695,7 @@ def main(argv: list[str] | None = None) -> int:
         effective_beta=args.beta,
         focal_gamma=args.gamma,
         sampler_power=args.sampler_power,
+        label_smoothing=args.label_smoothing,
         aug_level=args.aug_level,
         stage1_epochs=args.stage1_epochs,
         stage2_epochs=args.stage2_epochs,

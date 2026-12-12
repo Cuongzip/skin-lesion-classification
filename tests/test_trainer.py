@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -11,11 +12,14 @@ import torch
 from PIL import Image
 
 from src.config import CLASS_NAMES, NUM_CLASSES
+from src.models.backbones import build_visual_classifier
 from src.training.trainer import (
     EXPERIMENT_RUNS_COLUMNS,
     TrainConfig,
+    _train_one_epoch,
     append_experiment_run_csv,
     compute_val_metrics_from_logits,
+    parse_args,
     train_two_stage_visual_model,
 )
 
@@ -116,13 +120,16 @@ def test_train_two_stage_visual_model_end_to_end_and_blocks_test_split(tmp_path:
     assert ckpt_path.is_file()
     assert runs_csv.is_file()
 
-    loaded = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    loaded = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     assert loaded["class_names"] == list(CLASS_NAMES)
     assert loaded["best_epoch"] == summary.best_epoch
 
     logged = pd.read_csv(runs_csv)
     assert len(logged) == 1
     assert logged.loc[0, "run_id"] == "unit_test_effb0"
+    logged_params = json.loads(str(logged.loc[0, "params"]))
+    assert logged_params["label_smoothing"] == pytest.approx(0.0)
+    assert logged_params["drop_path_rate"] == pytest.approx(0.1)
 
     # Guardrail: passing split=='test' as validation DataFrame must be rejected immediately.
     bad_val_df = val_df.copy()
@@ -131,3 +138,84 @@ def test_train_two_stage_visual_model_end_to_end_and_blocks_test_split(tmp_path:
         train_two_stage_visual_model(
             train_df, bad_val_df, cfg, raw_dir=tmp_path, device=torch.device("cpu"), log_to_csv=False
         )
+
+
+def test_parse_args_label_smoothing_and_stage1_freezes_backbone_bn() -> None:
+    parsed = parse_args(["--run-id", "ls_test", "--label-smoothing", "0.05", "--drop-path-rate", "0.2"])
+    assert parsed.label_smoothing == pytest.approx(0.05)
+    assert parsed.drop_path_rate == pytest.approx(0.2)
+
+    with pytest.raises(ValueError, match="label_smoothing"):
+        TrainConfig(run_id="bad_ls", label_smoothing=1.0)
+
+    # Verify freeze_backbone_eval=True keeps backbone BatchNorm running_mean frozen during Stage 1.
+    model = build_visual_classifier("efficientnet_b0", pretrained=False)
+    model.freeze_backbone()
+    bn_layers = [m for m in model.backbone.modules() if isinstance(m, torch.nn.BatchNorm2d)]
+    assert bn_layers
+    before_means = [bn.running_mean.detach().clone() for bn in bn_layers if bn.running_mean is not None]
+
+    dummy_loader = [
+        {
+            "image": torch.randn(4, 3, 224, 224) * 5.0 + 3.0,
+            "label": torch.tensor([0, 1, 2, 3], dtype=torch.long),
+        }
+    ]
+    optimizer = torch.optim.AdamW(model.get_param_groups(lr_backbone=1e-4, lr_head=1e-3))
+    scaler = torch.amp.GradScaler(device="cpu", enabled=False)
+    _train_one_epoch(
+        model,
+        dummy_loader,  # type: ignore[arg-type]
+        torch.nn.CrossEntropyLoss(),
+        optimizer,
+        scaler,
+        device=torch.device("cpu"),
+        use_amp=False,
+        grad_accum_steps=1,
+        max_grad_norm=1.0,
+        freeze_backbone_eval=True,
+    )
+    assert not model.backbone.training
+    assert model.classifier.training
+    for bn, before in zip(bn_layers, before_means, strict=True):
+        assert bn.running_mean is not None
+        assert torch.allclose(bn.running_mean, before)
+
+
+def test_trainer_persists_checkpoint_immediately_on_improvement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    train_df, val_df = _make_synthetic_dataset(tmp_path, n_per_class_train=2, n_per_class_val=1)
+    ckpt_path = tmp_path / "models" / "interrupted_run.pt"
+
+    call_count = 0
+    real_train_epoch = _train_one_epoch
+
+    def _interrupt_on_second_epoch(*args: object, **kwargs: object) -> float:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 2:
+            raise RuntimeError("Simulated mid-run GPU interruption")
+        return real_train_epoch(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("src.training.trainer._train_one_epoch", _interrupt_on_second_epoch)
+
+    cfg = TrainConfig(
+        run_id="interrupt_test",
+        backbone_name="efficientnet_b0",
+        stage1_epochs=1,
+        stage2_epochs=2,
+        batch_size=8,
+        use_amp=False,
+        pretrained=False,
+        checkpoint_path=ckpt_path,
+    )
+    with pytest.raises(RuntimeError, match="Simulated mid-run GPU interruption"):
+        train_two_stage_visual_model(
+            train_df, val_df, cfg, raw_dir=tmp_path, device=torch.device("cpu"), log_to_csv=False
+        )
+
+    assert ckpt_path.is_file()
+    loaded = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    assert loaded["best_epoch"] == 1
+    assert loaded["run_id"] == "interrupt_test"
