@@ -156,3 +156,37 @@ def test_multimodal_rejects_invalid_inputs() -> None:
             pretrained=False,
             missing_metadata_vector=np.zeros(4, dtype=np.float32),
         )
+
+
+@pytest.mark.parametrize(
+    ("backbone_name", "expected_canonical", "expected_visual_dim"),
+    [
+        ("mobilenetv3_large", "mobilenetv3_large_100", 1280),
+        ("convnext_tiny", "convnext_tiny", 768),
+        ("resnet50", "resnet50", 2048),
+    ],
+)
+def test_multimodal_supports_mobilenetv3_and_other_backbones(
+    backbone_name: str,
+    expected_canonical: str,
+    expected_visual_dim: int,
+) -> None:
+    model = MultimodalLesionClassifier(
+        backbone_name=backbone_name,
+        metadata_dim=10,
+        pretrained=False,
+        fusion_mode="gated",
+    ).eval()
+    assert model.backbone_name == expected_canonical
+    assert model.visual_dim == expected_visual_dim
+
+    images = torch.randn(2, 3, 224, 224)
+    meta = torch.randn(2, 10)
+    with torch.inference_mode():
+        fused, gate = model.forward_features(images, meta)
+        logits = model(images, meta)
+
+    assert fused.shape == (2, expected_visual_dim + 64)
+    assert gate is not None and gate.shape == (2, 64)
+    assert logits.shape == (2, NUM_CLASSES)
+    assert torch.isfinite(logits).all()

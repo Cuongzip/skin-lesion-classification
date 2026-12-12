@@ -103,10 +103,15 @@ class MultimodalLesionClassifier(nn.Module):
             create_kwargs["drop_path_rate"] = float(drop_path_rate)
 
         self.backbone: nn.Module = timm.create_model(self.backbone_name, **create_kwargs)
-        num_features_raw = getattr(self.backbone, "num_features", None)
-        if not isinstance(num_features_raw, int) or num_features_raw < 1:
-            raise ValueError(f"Backbone {self.backbone_name!r} did not expose a positive integer num_features.")
-        self.visual_dim = int(num_features_raw)
+        # Prefer head_hidden_size because MobileNetV3 outputs 1280-d features when num_classes=0 while num_features=960.
+        visual_dim_raw = getattr(self.backbone, "head_hidden_size", None) or getattr(
+            self.backbone, "num_features", None
+        )
+        if not isinstance(visual_dim_raw, int) or visual_dim_raw < 1:
+            raise ValueError(
+                f"Backbone {self.backbone_name!r} did not expose a positive integer visual feature dimension."
+            )
+        self.visual_dim = int(visual_dim_raw)
 
         self.meta_mlp = MetadataMLP(
             in_features=self.metadata_dim,
