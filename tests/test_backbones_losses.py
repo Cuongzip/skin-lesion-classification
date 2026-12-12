@@ -104,3 +104,13 @@ def test_build_criterion_and_sampler_dispatch() -> None:
             assert sampler is not None
         else:
             assert sampler is None
+
+
+def test_visual_classifier_supports_mobilenetv3_head_hidden_size() -> None:
+    model = build_visual_classifier("mobilenetv3_large", pretrained=False).eval()
+    assert model.backbone_name == "mobilenetv3_large_100"
+    assert model.visual_dim == 1280
+    with torch.inference_mode():
+        logits = model(torch.randn(2, 3, 224, 224))
+    assert logits.shape == (2, NUM_CLASSES)
+    assert torch.isfinite(logits).all()
