@@ -165,7 +165,7 @@ def compute_calibration_metrics(
     one_hot[np.arange(len(y_arr)), y_arr] = 1.0
     brier = float(np.mean(np.sum((p_arr - one_hot) ** 2, axis=1)))
 
-    confidences = p_arr.max(axis=1)
+    confidences = np.clip(p_arr.max(axis=1), 0.0, 1.0)
     preds = p_arr.argmax(axis=1).astype(np.int64)
     correct = (preds == y_arr).astype(np.float64)
 
@@ -494,11 +494,11 @@ def plot_reliability_diagram(
         )
 
         stats_box = (
-            f"ECE   = {m.ece:.4f}\n"
-            f"MCE   = {m.mce:.4f}\n"
-            f"NLL   = {m.nll:.4f}\n"
-            f"Brier = {m.brier_score:.4f}\n"
-            f"BalAcc= {m.balanced_accuracy:.4f}"
+            f"ECE    = {m.ece:.4f}\n"
+            f"MCE    = {m.mce:.4f}\n"
+            f"NLL    = {m.nll:.4f}\n"
+            f"Brier  = {m.brier_score:.4f}\n"
+            f"BalAcc = {m.balanced_accuracy:.4f}"
         )
         ax.text(
             0.04,
@@ -518,14 +518,140 @@ def plot_reliability_diagram(
         ax.grid(alpha=0.28, linestyle="--")
         ax.legend(loc="lower right", fontsize=8.0, framealpha=0.95)
 
+    n_val_fmt = f"{result.n_val_samples:,}".replace(",", ".")
     axes[0].set_ylabel("Độ chính xác thực tế trong từng khoảng (15 bins)", fontsize=9.5)
     fig.suptitle(
-        f"Reliability Diagram trên tập validation (n = {result.n_val_samples:,}) - {model_label}",
+        f"Reliability Diagram trên tập validation (n = {n_val_fmt}) - {model_label}",
         fontsize=11.4,
         fontweight="bold",
         y=0.99,
     )
     plt.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
+    fig.savefig(target, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    return target
+
+
+DEFAULT_TTA_COMPARISON_FIG_PATH: Final[Path] = FIGURES_DIR / "w4_01_three_architectures_tta.png"
+
+
+def plot_three_architectures_tta(
+    summary_df: pd.DataFrame,
+    output_path: Path = DEFAULT_TTA_COMPARISON_FIG_PATH,
+    *,
+    target_bal_acc: float = 0.65,
+) -> Path:
+    """Plot horizontal bar comparison across 3 architectures (Single vs 4x TTA) and ensemble from zero x-origin."""
+    required_cols = {"candidate", "val_bal_acc", "val_macro_f1", "val_malignant_auc", "val_mel_recall"}
+    missing = sorted(required_cols - set(summary_df.columns))
+    if missing:
+        raise ValueError(f"summary_df is missing required columns for TTA chart: {missing}")
+    if summary_df.empty:
+        raise ValueError("summary_df cannot be empty when plotting TTA comparison.")
+
+    label_map = {
+        "w4_1_resnet50_multimodal_ws_single": "ResNet-50 + Meta (Single)",
+        "w4_1_resnet50_multimodal_ws_tta4x": "ResNet-50 + Meta (TTA 4x)",
+        "w3_3_effb0_weighted_sampler_single": "EffNet-B0 Visual (Single)",
+        "w3_3_effb0_weighted_sampler_tta4x": "EffNet-B0 Visual (TTA 4x)",
+        "w3_5_effb0_multimodal_ws_single": "EffNet-B0 + Meta (Single)",
+        "w3_5_effb0_multimodal_ws_tta4x": "EffNet-B0 + Meta (TTA 4x)",
+        "w3_5_convnext_multimodal_ws_single": "ConvNeXt-Tiny + Meta (Single)",
+        "w3_5_convnext_multimodal_ws_tta4x": "ConvNeXt-Tiny + Meta (TTA 4x)",
+        "ensemble_4models_single": "Ensemble 3 thế hệ (Single)",
+        "ensemble_4models_tta4x": "Ensemble 3 thế hệ (TTA 4x)",
+    }
+
+    present_ordered = [c for c in label_map if c in set(summary_df["candidate"].astype(str))]
+    if len(present_ordered) == len(summary_df):
+        plot_df = summary_df.set_index("candidate").loc[present_ordered].reset_index()
+    else:
+        plot_df = summary_df.sort_values("val_bal_acc", ascending=True).reset_index(drop=True)
+    plot_df["label"] = plot_df["candidate"].astype(str).map(lambda c: label_map.get(c, c))
+
+    target = Path(output_path)
+    ensure_dir(target.parent)
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.6, 5.8), dpi=180, sharey=True)
+    y = np.arange(len(plot_df))
+    h = 0.36
+    label_bbox = {"facecolor": "white", "edgecolor": "none", "pad": 0.5, "alpha": 0.92}
+
+    ax1.barh(y + h / 2, plot_df["val_bal_acc"], height=h, color="#0F2A47", zorder=2, label="Val Balanced Acc")
+    ax1.barh(y - h / 2, plot_df["val_macro_f1"], height=h, color="#0D7A73", zorder=2, label="Val Macro-F1")
+    ax1.axvline(
+        target_bal_acc,
+        color="#B91C1C",
+        linestyle="--",
+        linewidth=1.2,
+        zorder=1,
+        label=f"Mục tiêu ({target_bal_acc:.2f})",
+    )
+    for idx, row in plot_df.iterrows():
+        ax1.text(
+            float(row["val_bal_acc"]) + 0.010,
+            float(idx) + h / 2,
+            f"{float(row['val_bal_acc']):.4f}",
+            va="center",
+            fontsize=7.8,
+            fontweight="bold",
+            color="#0F2A47",
+            bbox=label_bbox,
+            zorder=3,
+        )
+        ax1.text(
+            float(row["val_macro_f1"]) + 0.010,
+            float(idx) - h / 2,
+            f"{float(row['val_macro_f1']):.4f}",
+            va="center",
+            fontsize=7.8,
+            color="#0D7A73",
+            bbox=label_bbox,
+            zorder=3,
+        )
+    ax1.set_yticks(y)
+    ax1.set_yticklabels(plot_df["label"], fontsize=8.8)
+    ax1.set_xlim(0.0, 0.78)
+    ax1.set_xlabel("Điểm đa lớp trên tập validation (2.448 ảnh)")
+    ax1.set_title("A. Val Balanced Accuracy & Macro-F1", fontsize=10.2, fontweight="bold", pad=26)
+    ax1.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=3, fontsize=8.1, frameon=True, framealpha=0.95)
+    ax1.grid(axis="x", alpha=0.3, linestyle="--")
+
+    ax2.barh(
+        y + h / 2, plot_df["val_malignant_auc"], height=h, color="#1D4ED8", zorder=2, label="Val Malignant ROC-AUC"
+    )
+    ax2.barh(y - h / 2, plot_df["val_mel_recall"], height=h, color="#D97706", zorder=2, label="Val MEL Recall")
+    for idx, row in plot_df.iterrows():
+        ax2.text(
+            float(row["val_malignant_auc"]) + 0.012,
+            float(idx) + h / 2,
+            f"{float(row['val_malignant_auc']):.4f}",
+            va="center",
+            fontsize=7.8,
+            fontweight="bold",
+            color="#1D4ED8",
+        )
+        ax2.text(
+            float(row["val_mel_recall"]) + 0.012,
+            float(idx) - h / 2,
+            f"{float(row['val_mel_recall']):.4f}",
+            va="center",
+            fontsize=7.8,
+            color="#B45309",
+        )
+    ax2.set_xlim(0.0, 1.08)
+    ax2.set_xlabel("Chỉ số sàng lọc ác tính trên tập validation")
+    ax2.set_title("B. Val Malignant ROC-AUC & MEL Recall", fontsize=10.2, fontweight="bold", pad=26)
+    ax2.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2, fontsize=8.1, frameon=True, framealpha=0.95)
+    ax2.grid(axis="x", alpha=0.3, linestyle="--")
+
+    fig.suptitle(
+        "Bước 4.1 - 4.2: So sánh 3 thế hệ kiến trúc (Single vs TTA 4x) và Ensemble vượt mốc 0.65 trên val",
+        fontsize=11.4,
+        fontweight="bold",
+        y=0.99,
+    )
+    plt.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
     fig.savefig(target, dpi=300, bbox_inches="tight")
     plt.close(fig)
     return target
@@ -618,7 +744,16 @@ def load_h4_logits_npz(
         raise ValueError(f"{source.name}: invalid calibrated_probs shape or non-finite values.")
     if not np.isfinite(logits).all():
         raise ValueError(f"{source.name}: logits contains non-finite values.")
-    if temp_arr.size != 1 or not np.isfinite(temp_arr[0]) or float(temp_arr[0]) <= 0.0:
+    if image_ids.ndim != 1 or len(image_ids) != logits.shape[0]:
+        raise ValueError(f"{source.name}: image_ids must be 1D with length {logits.shape[0]}, got {image_ids.shape}.")
+    if labels.ndim != 1 or len(labels) != logits.shape[0]:
+        raise ValueError(f"{source.name}: labels must be 1D with length {logits.shape[0]}, got {labels.shape}.")
+    if (labels < 0).any() or (labels >= NUM_CLASSES).any():
+        raise ValueError(f"{source.name}: labels must lie in [0, {NUM_CLASSES - 1}].")
+    if temp_arr.size != 1:
+        raise ValueError(f"{source.name}: temperature must contain exactly one scalar value.")
+    temp_val = float(temp_arr.reshape(-1)[0])
+    if not np.isfinite(temp_val) or temp_val <= 0.0:
         raise ValueError(f"{source.name}: temperature must be a single strictly positive float.")
     if expected_image_ids is not None and not np.array_equal(image_ids, expected_image_ids):
         raise ValueError(f"{source.name}: image_ids do not match expected split ordering.")
@@ -630,7 +765,7 @@ def load_h4_logits_npz(
         "calibrated_probs": calibrated_probs,
         "image_ids": image_ids,
         "labels": labels,
-        "temperature": float(temp_arr[0]),
+        "temperature": temp_val,
     }
 
 
@@ -741,16 +876,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional positive ensemble weights matching --checkpoints.",
     )
     parser.add_argument("--no-tta", action="store_true", help="Disable symmetric 4x TTA (single-view only).")
-    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--output-logits", type=Path, default=DEFAULT_VAL_LOGITS_PATH)
     parser.add_argument("--output-temp-json", type=Path, default=DEFAULT_CALIBRATION_TEMP_PATH)
     parser.add_argument("--output-figure", type=Path, default=DEFAULT_RELIABILITY_FIG_PATH)
+    parser.add_argument("--output-tta-figure", type=Path, default=DEFAULT_TTA_COMPARISON_FIG_PATH)
     parser.add_argument("--output-csv", type=Path, default=DEFAULT_CALIBRATION_CSV_PATH)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     args = parser.parse_args(argv)
-    if args.weights is not None and len(args.weights) != len(args.checkpoints):
-        parser.error("--weights length must match --checkpoints length.")
+    if args.weights is not None:
+        if len(args.weights) != len(args.checkpoints):
+            parser.error("--weights length must match --checkpoints length.")
+        if any((not np.isfinite(w)) or w <= 0.0 for w in args.weights):
+            parser.error("All --weights values must be finite and strictly positive (> 0).")
     return args
 
 
@@ -939,6 +1078,7 @@ def main(argv: list[str] | None = None) -> int:
         use_tta=winner_tta,
     )
     plot_reliability_diagram(cal_result, args.output_figure, model_label=winner_id)
+    plot_three_architectures_tta(summary_df, args.output_tta_figure)
 
     logger.info(
         "Winner on val: %s | T*=%.4f | BalAcc=%.4f (argmax_preserved=%s) | ECE: %.4f -> %.4f | NLL: %.4f -> %.4f",

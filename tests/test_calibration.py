@@ -19,7 +19,9 @@ from src.evaluation.calibration import (
     fit_temperature_scaling,
     load_calibration_temp_json,
     load_h4_logits_npz,
+    parse_args,
     plot_reliability_diagram,
+    plot_three_architectures_tta,
     predict_checkpoint_logits,
     save_calibration_temp_json,
     save_h4_logits_npz,
@@ -189,3 +191,69 @@ def test_predict_checkpoint_logits_tta_and_test_lock(tmp_path: Path) -> None:
             use_amp=False,
             device=torch.device("cpu"),
         )
+
+
+def test_parse_args_rejects_non_positive_or_non_finite_weights() -> None:
+    for bad_weights in (["-1", "-1"], ["1", "-1"], ["1", "0"], ["1", "nan"], ["1", "inf"]):
+        with pytest.raises(SystemExit):
+            parse_args(["--checkpoints", "a.pt", "b.pt", "--weights", *bad_weights])
+
+    valid = parse_args(["--checkpoints", "a.pt", "b.pt", "--weights", "0.6", "0.4"])
+    assert valid.weights == [0.6, 0.4]
+    assert valid.batch_size == 32
+
+
+def test_calibration_metrics_clips_over_one_confidence_and_h4_guards(tmp_path: Path) -> None:
+    # A row with max probability slightly > 1.0 (within atol=1e-4) must still land in the top ECE bin.
+    probs = np.zeros((4, NUM_CLASSES), dtype=np.float64)
+    probs[:, 0] = 1.00005
+    y = np.zeros(4, dtype=np.int64)
+    metrics = compute_calibration_metrics(y, probs)
+    assert sum(metrics.bin_counts) == 4
+
+    # 0-D scalar temperature must load cleanly, while out-of-range labels must be rejected.
+    npz_scalar = tmp_path / "scalar_temp.npz"
+    np.savez_compressed(
+        npz_scalar,
+        logits=np.zeros((4, NUM_CLASSES), dtype=np.float32),
+        calibrated_probs=np.full((4, NUM_CLASSES), 1.0 / NUM_CLASSES, dtype=np.float32),
+        image_ids=np.array(["a", "b", "c", "d"], dtype=str),
+        labels=np.array([0, 1, 2, 3], dtype=np.int64),
+        temperature=np.array(0.95, dtype=np.float64),
+    )
+    loaded = load_h4_logits_npz(npz_scalar)
+    assert loaded["temperature"] == pytest.approx(0.95)
+
+    npz_bad_label = tmp_path / "bad_label.npz"
+    np.savez_compressed(
+        npz_bad_label,
+        logits=np.zeros((2, NUM_CLASSES), dtype=np.float32),
+        calibrated_probs=np.full((2, NUM_CLASSES), 1.0 / NUM_CLASSES, dtype=np.float32),
+        image_ids=np.array(["a", "b"], dtype=str),
+        labels=np.array([0, NUM_CLASSES], dtype=np.int64),
+        temperature=np.array([1.0], dtype=np.float64),
+    )
+    with pytest.raises(ValueError, match="labels must lie"):
+        load_h4_logits_npz(npz_bad_label)
+
+    # TTA comparison bar chart renderer must reproduce from summary DataFrame.
+    summary_df = pd.DataFrame(
+        [
+            {
+                "candidate": "w3_5_convnext_multimodal_ws_single",
+                "val_bal_acc": 0.6300,
+                "val_macro_f1": 0.5867,
+                "val_malignant_auc": 0.9169,
+                "val_mel_recall": 0.5207,
+            },
+            {
+                "candidate": "ensemble_4models_tta4x",
+                "val_bal_acc": 0.6532,
+                "val_macro_f1": 0.6356,
+                "val_malignant_auc": 0.9262,
+                "val_mel_recall": 0.5596,
+            },
+        ]
+    )
+    out_fig = plot_three_architectures_tta(summary_df, tmp_path / "tta_chart.png")
+    assert out_fig.is_file() and out_fig.stat().st_size > 10_000
