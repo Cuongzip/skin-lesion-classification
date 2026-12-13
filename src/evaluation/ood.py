@@ -852,7 +852,11 @@ def main(argv: list[str] | None = None) -> int:
     x_val_meta: NDArray[np.float32] | None = None
     if bool(payload.get("is_multimodal")):
         cfg_meta = payload.get("config")
-        include_interactions = bool(cfg_meta.get("include_interactions", True)) if isinstance(cfg_meta, dict) else True
+        include_interactions = (
+            bool(cfg_meta.get("include_metadata_interactions", cfg_meta.get("include_interactions", True)))
+            if isinstance(cfg_meta, dict)
+            else True
+        )
         prep_h3 = MetadataPreprocessor(include_interactions=include_interactions).fit(train_df)
         x_val_meta = prep_h3.transform(val_df)
 
