@@ -1,0 +1,2 @@
+embedding_source,backbone_name,n_id_val,n_ood_probes,id_false_alarm_rate,id_maha_exceed_rate,id_cosine_exceed_rate,ood_detection_tpr,ood_maha_tpr,ood_cosine_tpr,auroc_mahalanobis,auroc_cosine,auroc_combined,maha_threshold,cosine_threshold,entropy_threshold
+frozen_h2,convnext_tiny,2448,92,0.017565359477124183,0.014297385620915032,0.006944444444444444,1.0,0.5108695652173914,0.9891304347826086,0.925529269678886,0.9995826229042342,1.0,39.725285351130594,0.5557155315256456,0.78
