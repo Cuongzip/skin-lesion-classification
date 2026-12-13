@@ -1,0 +1,192 @@
+"""Unit tests for Mini U-Net lesion segmentation and automatic ROI cropping (W5.1)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+from PIL import Image
+
+from src.features.roi_crop import RoiCropConfig
+from src.models.unet_seg import (
+    BCEDiceLoss,
+    LesionSegmentationDataset,
+    MiniUNetConfig,
+    SoftDiceLoss,
+    build_mini_unet,
+    compute_sample_dice_iou,
+    crop_roi_with_mini_unet,
+    evaluate_segmentation_split,
+    load_mini_unet,
+    predict_lesion_mask,
+    train_mini_unet,
+)
+
+
+def _create_synthetic_seg_dataset(tmp_path: Path, n_train: int = 4, n_val: int = 2, n_test: int = 2) -> pd.DataFrame:
+    """Create tiny synthetic RGB + binary lesion mask pairs on disk for fast unit tests."""
+    rows: list[dict[str, object]] = []
+    rng = np.random.default_rng(42)
+    classes = ["MEL", "NV", "BCC", "BKL"]
+
+    for split, count in (("train", n_train), ("val", n_val), ("test", n_test)):
+        for i in range(count):
+            cls_name = classes[i % len(classes)]
+            img_id = f"SYN_{split}_{i:03d}"
+            img_rel = f"images/{split}/{cls_name}/{img_id}.jpg"
+            mask_rel = f"masks/{split}/{cls_name}/{img_id}.png"
+
+            img_path = tmp_path / img_rel
+            mask_path = tmp_path / mask_rel
+            img_path.parent.mkdir(parents=True, exist_ok=True)
+            mask_path.parent.mkdir(parents=True, exist_ok=True)
+
+            rgb = rng.integers(80, 180, size=(224, 224, 3), dtype=np.uint8)
+            mask = np.zeros((224, 224), dtype=np.uint8)
+            mask[64:160, 64:160] = 255
+            rgb[64:160, 64:160] = np.array([60, 40, 35], dtype=np.uint8)
+
+            Image.fromarray(rgb, mode="RGB").save(img_path, format="JPEG")
+            Image.fromarray(mask, mode="L").save(mask_path, format="PNG")
+            rows.append(
+                {
+                    "image": img_id,
+                    "label": cls_name,
+                    "split": split,
+                    "image_path": img_rel,
+                    "mask_path": mask_rel,
+                    "lesion_id": f"L_{split}_{i:03d}",
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def test_soft_dice_and_bce_dice_loss_behavior() -> None:
+    targets = torch.zeros((2, 1, 16, 16), dtype=torch.float32)
+    targets[:, :, 4:12, 4:12] = 1.0
+
+    good_logits = torch.where(targets > 0.5, torch.full_like(targets, 8.0), torch.full_like(targets, -8.0))
+    bad_logits = -good_logits
+
+    dice_loss = SoftDiceLoss(smooth=1.0)
+    combined_loss = BCEDiceLoss(bce_weight=0.5, dice_weight=0.5, smooth=1.0)
+
+    good_d = float(dice_loss(good_logits, targets).item())
+    bad_d = float(dice_loss(bad_logits, targets).item())
+    assert 0.0 <= good_d < 0.02
+    assert bad_d > 0.90
+
+    grad_logits = torch.zeros_like(targets, requires_grad=True)
+    loss = combined_loss(grad_logits, targets)
+    loss.backward()
+    assert grad_logits.grad is not None
+    assert torch.isfinite(grad_logits.grad).all()
+
+
+def test_compute_sample_dice_iou_edge_cases() -> None:
+    pred = np.zeros((3, 10, 10), dtype=np.uint8)
+    gt = np.zeros((3, 10, 10), dtype=np.uint8)
+
+    # Sample 0: exact match (area 25)
+    pred[0, 0:5, 0:5] = 1
+    gt[0, 0:5, 0:5] = 1
+    # Sample 1: partial overlap (pred=20, gt=20, inter=10 -> dice=0.5, iou=1/3)
+    pred[1, 0:4, 0:5] = 1
+    gt[1, 2:6, 0:5] = 1
+    # Sample 2: both empty -> convention dice=1.0, iou=1.0
+
+    dice, iou, prec, rec = compute_sample_dice_iou(pred, gt)
+    assert dice[0] == pytest.approx(1.0)
+    assert iou[0] == pytest.approx(1.0)
+    assert dice[1] == pytest.approx(0.5)
+    assert iou[1] == pytest.approx(1.0 / 3.0)
+    assert prec[1] == pytest.approx(0.5)
+    assert rec[1] == pytest.approx(0.5)
+    assert dice[2] == pytest.approx(1.0)
+    assert iou[2] == pytest.approx(1.0)
+
+
+def test_segmentation_dataset_guards_and_shapes(tmp_path: Path) -> None:
+    df = _create_synthetic_seg_dataset(tmp_path)
+    val_df = df.loc[df["split"] == "val"].reset_index(drop=True)
+
+    ds = LesionSegmentationDataset(val_df, split="val", raw_dir=tmp_path)
+    sample = ds[0]
+    assert tuple(sample["image"].shape) == (3, 224, 224)
+    assert tuple(sample["mask"].shape) == (1, 224, 224)
+    assert set(np.unique(sample["mask"].numpy()).tolist()).issubset({0.0, 1.0})
+
+    # Passing mixed splits must fail loudly.
+    with pytest.raises(ValueError, match="unexpected splits"):
+        LesionSegmentationDataset(df, split="val", raw_dir=tmp_path)
+
+
+def test_train_load_predict_and_test_guard_smoke(tmp_path: Path) -> None:
+    df = _create_synthetic_seg_dataset(tmp_path, n_train=4, n_val=2, n_test=2)
+    ckpt_path = tmp_path / "models" / "mini_unet_smoke.pt"
+    hist_path = tmp_path / "reports" / "w5_1_history.csv"
+
+    cfg = MiniUNetConfig(
+        encoder_name="mobilenet_v2",
+        encoder_weights=None,
+        epochs=1,
+        batch_size=2,
+        lr=1e-3,
+        use_amp=False,
+        num_workers=0,
+        checkpoint_path=ckpt_path,
+        history_csv_path=hist_path,
+    )
+    res = train_mini_unet(df, cfg, raw_dir=tmp_path, device="cpu")
+    assert res.best_epoch == 1
+    assert 0.0 <= res.best_val_dice <= 1.0
+    assert ckpt_path.is_file()
+    assert hist_path.is_file()
+
+    model, payload = load_mini_unet(ckpt_path, device="cpu")
+    assert payload["split_trained"] == "train"
+    assert payload["split_selected"] == "val"
+
+    # Non-224 input RGB image must return mask/prob matching original shape and valid ROI crop.
+    non_square_rgb = np.full((180, 260, 3), 120, dtype=np.uint8)
+    roi_res, pred_mask, prob_map = crop_roi_with_mini_unet(
+        non_square_rgb,
+        model,
+        device="cpu",
+        roi_config=RoiCropConfig(),
+    )
+    assert pred_mask.shape == (180, 260)
+    assert prob_map.shape == (180, 260)
+    assert roi_res.image.shape == (224, 224, 3)
+
+    # Direct mask prediction validation guard.
+    with pytest.raises(ValueError, match="uint8 RGB"):
+        predict_lesion_mask(model, np.zeros((224, 224), dtype=np.uint8), device="cpu")  # type: ignore[arg-type]
+
+    # Test-split evaluation must remain blocked unless explicitly unlocked after freezing model.
+    with pytest.raises(ValueError, match="allow_test_eval=True"):
+        evaluate_segmentation_split(model, df, split="test", raw_dir=tmp_path, batch_size=2, device="cpu")
+
+    val_summary, val_per_cls = evaluate_segmentation_split(
+        model,
+        df,
+        split="val",
+        raw_dir=tmp_path,
+        batch_size=2,
+        device="cpu",
+    )
+    assert val_summary.split == "val"
+    assert val_summary.n_samples == 2
+    assert len(val_per_cls) >= 1
+
+
+def test_build_mini_unet_forward_shape() -> None:
+    model = build_mini_unet(encoder_name="mobilenet_v2", encoder_weights=None)
+    model.eval()
+    x = torch.randn(2, 3, 224, 224)
+    with torch.inference_mode():
+        y = model(x)
+    assert tuple(y.shape) == (2, 1, 224, 224)
