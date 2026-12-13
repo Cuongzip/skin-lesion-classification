@@ -1,0 +1,4 @@
+mode,requires_gt_mask,fallback_rate_pct,roi_bbox_iou_vs_gt,val_bal_acc,val_macro_f1,val_mel_recall,val_malignant_auc,val_accuracy,infer_ms_per_img
+1. Không cắt (Full Image 224x224),False,0.0,,0.6296,0.5863,0.5207,0.9169,0.7259,7.4
+2. Cắt ROI từ mặt nạ gốc (GT Mask),True,5.23,1.0,0.5902,0.5452,0.487,0.8931,0.6985,6.11
+3. Cắt ROI tự động Mini U-Net (+15% biên),False,4.7,0.931,0.5852,0.5403,0.4793,0.8933,0.6969,18.69
