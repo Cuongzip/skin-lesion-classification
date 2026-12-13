@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import random
 import tempfile
 import time
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final, cast
 
@@ -31,6 +33,7 @@ from src.config import (
     RAW_DATA_DIR,
     TABLES_DIR,
 )
+from src.data.dataset import seed_dataloader_worker
 from src.data.leakage_check import load_verified_labels
 from src.features.roi_crop import RoiCropConfig, RoiCropResult, crop_lesion_roi_with_info
 from src.utils import ensure_dir, format_display_path, resolve_relative_path, seed_everything
@@ -142,8 +145,9 @@ class SoftDiceLoss(nn.Module):
         self.smooth = float(smooth)
 
     def forward(self, logits: Tensor, targets: Tensor) -> Tensor:
-        probs = torch.sigmoid(logits)
-        targets_f = targets.to(dtype=probs.dtype)
+        # Compute Soft Dice in float32 to prevent float16 sum overflow (> 65,504) on large 224x224 masks.
+        probs = torch.sigmoid(logits.float())
+        targets_f = targets.float()
         # Flatten spatial axes per sample so every lesion contributes equally regardless of area.
         probs_flat = probs.reshape(probs.shape[0], -1)
         targets_flat = targets_f.reshape(targets_f.shape[0], -1)
@@ -168,9 +172,10 @@ class BCEDiceLoss(nn.Module):
         self.dice = SoftDiceLoss(smooth=smooth)
 
     def forward(self, logits: Tensor, targets: Tensor) -> Tensor:
-        targets_f = targets.to(dtype=logits.dtype)
-        loss_bce: Tensor = self.bce(logits, targets_f)
-        loss_dice: Tensor = self.dice(logits, targets_f)
+        logits_f = logits.float()
+        targets_f = targets.float()
+        loss_bce: Tensor = self.bce(logits_f, targets_f)
+        loss_dice: Tensor = self.dice(logits_f, targets_f)
         return self.bce_weight * loss_bce + self.dice_weight * loss_dice
 
 
@@ -206,6 +211,7 @@ def build_segmentation_transform(
     split: str,
     *,
     image_size: tuple[int, int] = IMAGE_SIZE,
+    seed: int | None = None,
 ) -> A.Compose:
     """Build synchronized image+mask transforms (augmentations strictly enabled on train only)."""
     if split not in VALID_SEG_SPLITS:
@@ -231,7 +237,14 @@ def build_segmentation_transform(
             ]
         )
     ops.append(A.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD, max_pixel_value=255.0))
-    return A.Compose(ops)
+    compose_seed = random.randrange(0, 2**32) if seed is None else int(seed)
+    return A.Compose(ops, seed=compose_seed)
+
+
+@lru_cache(maxsize=8)
+def _get_val_segmentation_transform(image_size: tuple[int, int]) -> A.Compose:
+    """Cache deterministic validation/inference transforms to avoid rebuilding A.Compose per image."""
+    return build_segmentation_transform("val", image_size=image_size, seed=DEFAULT_SEED)
 
 
 class LesionSegmentationDataset(Dataset[dict[str, Any]]):
@@ -245,6 +258,7 @@ class LesionSegmentationDataset(Dataset[dict[str, Any]]):
         raw_dir: Path = RAW_DATA_DIR,
         image_size: tuple[int, int] = IMAGE_SIZE,
         return_raw_rgb: bool = False,
+        seed: int | None = None,
     ) -> None:
         if split not in VALID_SEG_SPLITS:
             raise ValueError(f"split must be one of {sorted(VALID_SEG_SPLITS)}, got {split!r}.")
@@ -266,7 +280,7 @@ class LesionSegmentationDataset(Dataset[dict[str, Any]]):
         self.raw_dir = Path(raw_dir)
         self.image_size = (int(image_size[0]), int(image_size[1]))
         self.return_raw_rgb = return_raw_rgb
-        self.transform = build_segmentation_transform(split, image_size=self.image_size)
+        self.transform = build_segmentation_transform(split, image_size=self.image_size, seed=seed)
 
     def __len__(self) -> int:
         return len(self.df)
@@ -454,6 +468,7 @@ def _build_seg_dataloader(
         shuffle=shuffle,
         num_workers=num_workers,
         pin_memory=torch.cuda.is_available(),
+        worker_init_fn=seed_dataloader_worker if num_workers > 0 else None,
         generator=generator if shuffle else None,
     )
 
@@ -472,16 +487,19 @@ def train_mini_unet(
     if len(train_df) == 0 or len(val_df) == 0:
         raise ValueError("labels_df must contain non-empty 'train' and 'val' splits.")
 
-    # Hard anti-leakage guard: train/val splits must never carry any test rows.
-    if (train_df["split"] != "train").any() or (val_df["split"] != "val").any():
-        raise ValueError("Detected split contamination in Mini U-Net training dataframes.")
+    # Hard anti-leakage guard: verify non-null lesion_id values do not overlap between train and val.
+    if "lesion_id" in labels_df.columns:
+        train_lesions = set(train_df["lesion_id"].dropna().astype(str))
+        val_lesions = set(val_df["lesion_id"].dropna().astype(str))
+        if not train_lesions.isdisjoint(val_lesions):
+            raise ValueError("Detected overlapping lesion_id values between train and val splits.")
 
     run_device = (
         torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     )
 
-    train_ds = LesionSegmentationDataset(train_df, split="train", raw_dir=raw_dir)
-    val_ds = LesionSegmentationDataset(val_df, split="val", raw_dir=raw_dir)
+    train_ds = LesionSegmentationDataset(train_df, split="train", raw_dir=raw_dir, seed=config.seed)
+    val_ds = LesionSegmentationDataset(val_df, split="val", raw_dir=raw_dir, seed=config.seed)
 
     train_loader = _build_seg_dataloader(
         train_ds,
@@ -672,6 +690,7 @@ def predict_lesion_mask(
     device: torch.device | str | None = None,
     threshold: float = DEFAULT_SEG_THRESHOLD,
     image_size: tuple[int, int] = IMAGE_SIZE,
+    use_amp: bool = True,
 ) -> tuple[NDArray[np.uint8], NDArray[np.float32]]:
     """Predict a binary lesion mask (0/1 uint8) and probability map matching the input RGB shape."""
     if (
@@ -688,17 +707,29 @@ def predict_lesion_mask(
         raise ValueError(f"threshold must lie in (0, 1), got {threshold}.")
 
     orig_h, orig_w = int(image_rgb.shape[0]), int(image_rgb.shape[1])
+    target_size = (int(image_size[0]), int(image_size[1]))
     model_device = torch.device(device) if device is not None else next(model.parameters()).device
+    if device is not None:
+        model = model.to(model_device)
 
-    transform = build_segmentation_transform("val", image_size=image_size)
+    transform = _get_val_segmentation_transform(target_size)
     norm_img = transform(image=image_rgb)["image"]
     tensor = torch.from_numpy(np.ascontiguousarray(np.transpose(norm_img, (2, 0, 1)), dtype=np.float32)).unsqueeze(0)
     tensor = tensor.to(model_device)
 
+    was_training = model.training
+    amp_enabled = use_amp and model_device.type == "cuda"
     model.eval()
-    with torch.inference_mode():
-        logits: Tensor = model(tensor)
-        probs_small = torch.sigmoid(logits.float()).squeeze(0).squeeze(0).cpu().numpy().astype(np.float32)
+    try:
+        with (
+            torch.inference_mode(),
+            torch.amp.autocast(device_type=model_device.type, dtype=torch.float16, enabled=amp_enabled),
+        ):
+            logits: Tensor = model(tensor)
+            probs_small = torch.sigmoid(logits.float()).squeeze(0).squeeze(0).cpu().numpy().astype(np.float32)
+    finally:
+        if was_training:
+            model.train()
 
     if probs_small.shape != (orig_h, orig_w):
         prob_map = np.asarray(
@@ -719,6 +750,7 @@ def crop_roi_with_mini_unet(
     device: torch.device | str | None = None,
     threshold: float = DEFAULT_SEG_THRESHOLD,
     roi_config: RoiCropConfig | None = None,
+    use_amp: bool = True,
 ) -> tuple[RoiCropResult, NDArray[np.uint8], NDArray[np.float32]]:
     """Run Mini U-Net mask prediction followed by morphological ROI cropping and safe fallback."""
     binary_mask, prob_map = predict_lesion_mask(
@@ -726,6 +758,7 @@ def crop_roi_with_mini_unet(
         image_rgb,
         device=device,
         threshold=threshold,
+        use_amp=use_amp,
     )
     roi_result = crop_lesion_roi_with_info(image_rgb, binary_mask, config=roi_config)
     return roi_result, binary_mask, prob_map
@@ -743,6 +776,7 @@ def evaluate_segmentation_split(
     threshold: float = DEFAULT_SEG_THRESHOLD,
     roi_config: RoiCropConfig | None = None,
     device: torch.device | str | None = None,
+    use_amp: bool = True,
     seed: int = DEFAULT_SEED,
 ) -> tuple[SegmentationSplitSummary, pd.DataFrame]:
     """Evaluate a frozen Mini U-Net on val (or frozen one-shot test masks) with per-class breakdown."""
@@ -758,12 +792,15 @@ def evaluate_segmentation_split(
         raise ValueError(f"No rows found for split {split!r}.")
 
     run_device = torch.device(device) if device is not None else next(model.parameters()).device
+    if device is not None:
+        model = model.to(run_device)
     cfg = roi_config or RoiCropConfig()
-    ds = LesionSegmentationDataset(split_df, split=split, raw_dir=raw_dir)
+    ds = LesionSegmentationDataset(split_df, split=split, raw_dir=raw_dir, seed=seed)
     loader = _build_seg_dataloader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, seed=seed)
 
+    was_training = model.training
     model.eval()
-    amp_enabled = run_device.type == "cuda"
+    amp_enabled = use_amp and run_device.type == "cuda"
     dice_all: list[NDArray[np.float64]] = []
     iou_all: list[NDArray[np.float64]] = []
     prec_all: list[NDArray[np.float64]] = []
@@ -775,34 +812,38 @@ def evaluate_segmentation_split(
     # Dummy RGB image used purely to check fallback rate through the exact roi_crop rules.
     dummy_rgb = np.zeros((IMAGE_SIZE[0], IMAGE_SIZE[1], 3), dtype=np.uint8)
 
-    with torch.inference_mode():
-        for batch in loader:
-            images = batch["image"].to(run_device, non_blocking=True)
-            gt_masks = (batch["mask"].squeeze(1).cpu().numpy() > 0.5).astype(np.uint8)
+    try:
+        with torch.inference_mode():
+            for batch in loader:
+                images = batch["image"].to(run_device, non_blocking=True)
+                gt_masks = (batch["mask"].squeeze(1).cpu().numpy() > 0.5).astype(np.uint8)
 
-            if run_device.type == "cuda":
-                torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            with torch.amp.autocast(device_type=run_device.type, dtype=torch.float16, enabled=amp_enabled):
-                logits: Tensor = model(images)
-            if run_device.type == "cuda":
-                torch.cuda.synchronize()
-            total_infer_sec += time.perf_counter() - t0
+                if run_device.type == "cuda":
+                    torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                with torch.amp.autocast(device_type=run_device.type, dtype=torch.float16, enabled=amp_enabled):
+                    logits: Tensor = model(images)
+                if run_device.type == "cuda":
+                    torch.cuda.synchronize()
+                total_infer_sec += time.perf_counter() - t0
 
-            probs = torch.sigmoid(logits.float()).squeeze(1).cpu().numpy()
-            pred_masks = (probs >= threshold).astype(np.uint8)
+                probs = torch.sigmoid(logits.float()).squeeze(1).cpu().numpy()
+                pred_masks = (probs >= threshold).astype(np.uint8)
 
-            d, j, p, r = compute_sample_dice_iou(pred_masks, gt_masks)
-            dice_all.append(d)
-            iou_all.append(j)
-            prec_all.append(p)
-            rec_all.append(r)
+                d, j, p, r = compute_sample_dice_iou(pred_masks, gt_masks)
+                dice_all.append(d)
+                iou_all.append(j)
+                prec_all.append(p)
+                rec_all.append(r)
 
-            for idx_in_batch in range(pred_masks.shape[0]):
-                if crop_lesion_roi_with_info(dummy_rgb, pred_masks[idx_in_batch], config=cfg).used_fallback:
-                    pred_fallbacks += 1
-                if crop_lesion_roi_with_info(dummy_rgb, gt_masks[idx_in_batch], config=cfg).used_fallback:
-                    gt_fallbacks += 1
+                for idx_in_batch in range(pred_masks.shape[0]):
+                    if crop_lesion_roi_with_info(dummy_rgb, pred_masks[idx_in_batch], config=cfg).used_fallback:
+                        pred_fallbacks += 1
+                    if crop_lesion_roi_with_info(dummy_rgb, gt_masks[idx_in_batch], config=cfg).used_fallback:
+                        gt_fallbacks += 1
+    finally:
+        if was_training:
+            model.train()
 
     dice_vec = np.concatenate(dice_all)
     iou_vec = np.concatenate(iou_all)
