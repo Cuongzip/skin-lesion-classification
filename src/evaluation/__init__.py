@@ -1,4 +1,4 @@
-"""Model evaluation, symmetric TTA, calibration, referral thresholding, and Cluster Bootstrap."""
+"""Model evaluation, TTA, calibration, thresholding, Cluster Bootstrap, Grad-CAM, and OOD detection."""
 
 from __future__ import annotations
 
