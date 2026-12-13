@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 import cv2
-import matplotlib
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import timm
@@ -20,9 +20,6 @@ from numpy.typing import NDArray
 from PIL import Image
 from sklearn.metrics import roc_auc_score
 from torch import Tensor
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 
 from src.config import (
     CLASS_NAMES,
@@ -391,6 +388,7 @@ def load_frozen_ood_backbone(
         torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     )
     model: torch.nn.Module = timm.create_model(backbone_name, pretrained=pretrained, num_classes=0, global_pool="avg")
+    model.backbone_name = str(backbone_name)  # type: ignore[assignment]
     model = model.to(run_device)
     model.eval()
     return model
@@ -423,6 +421,17 @@ def extract_visual_embedding_for_rgb(
     image_size: tuple[int, int] = IMAGE_SIZE,
 ) -> NDArray[np.float32]:
     """Extract a single 1D visual backbone feature vector from an RGB uint8 image for OOD scoring."""
+    if (
+        not isinstance(image_rgb, np.ndarray)
+        or image_rgb.ndim != 3
+        or image_rgb.shape[2] != 3
+        or image_rgb.dtype != np.uint8
+    ):
+        raise ValueError(
+            "image_rgb must be an (H, W, 3) uint8 RGB array; "
+            f"got shape={getattr(image_rgb, 'shape', None)}, dtype={getattr(image_rgb, 'dtype', None)}."
+        )
+
     resolved_backbone = backbone_name or str(getattr(model, "backbone_name", "convnext_tiny"))
     val_transform = build_transforms(
         split="val", backbone_name=resolved_backbone, aug_level="none", image_size=image_size
@@ -430,12 +439,19 @@ def extract_visual_embedding_for_rgb(
     tensor_chw = cast(Tensor, val_transform(image=image_rgb)["image"]).unsqueeze(0)
 
     run_device = torch.device(device) if device is not None else next(model.parameters()).device
+    if device is not None:
+        model = model.to(run_device)
     backbone = cast(torch.nn.Module, getattr(model, "backbone", model))
+    was_training = model.training
     model.eval()
-    with torch.inference_mode():
-        feats: Tensor = backbone(tensor_chw.to(run_device))
-        if feats.ndim > 2:
-            feats = torch.flatten(feats, 1)
+    try:
+        with torch.inference_mode():
+            feats: Tensor = backbone(tensor_chw.to(run_device))
+            if feats.ndim > 2:
+                feats = torch.flatten(feats, 1)
+    finally:
+        if was_training:
+            model.train()
     return np.ascontiguousarray(feats.float().squeeze(0).cpu().numpy(), dtype=np.float32)
 
 
@@ -468,21 +484,28 @@ def extract_split_visual_embeddings(
     )
     loader = build_dataloader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, seed=seed)
     run_device = torch.device(device) if device is not None else next(model.parameters()).device
+    if device is not None:
+        model = model.to(run_device)
     backbone = cast(torch.nn.Module, getattr(model, "backbone", model))
     amp_on = run_device.type == "cuda"
 
+    was_training = model.training
     model.eval()
     chunks: list[NDArray[np.float32]] = []
     label_chunks: list[NDArray[np.int64]] = []
-    with torch.inference_mode():
-        for batch in loader:
-            imgs = batch["image"].to(run_device, non_blocking=True)
-            with torch.amp.autocast(device_type=run_device.type, dtype=torch.float16, enabled=amp_on):
-                feats: Tensor = backbone(imgs)
-                if feats.ndim > 2:
-                    feats = torch.flatten(feats, 1)
-            chunks.append(feats.float().cpu().numpy().astype(np.float32))
-            label_chunks.append(batch["label"].cpu().numpy().astype(np.int64))
+    try:
+        with torch.inference_mode():
+            for batch in loader:
+                imgs = batch["image"].to(run_device, non_blocking=True)
+                with torch.amp.autocast(device_type=run_device.type, dtype=torch.float16, enabled=amp_on):
+                    feats: Tensor = backbone(imgs)
+                    if feats.ndim > 2:
+                        feats = torch.flatten(feats, 1)
+                chunks.append(feats.float().cpu().numpy().astype(np.float32))
+                label_chunks.append(batch["label"].cpu().numpy().astype(np.int64))
+    finally:
+        if was_training:
+            model.train()
 
     return np.concatenate(chunks, axis=0), np.concatenate(label_chunks, axis=0)
 
@@ -539,9 +562,24 @@ def build_non_dermoscopic_ood_probes(
         )
         probes.append((f"landscape_synth_{i:02d}", grad))
 
-    # 5. Real non-dermoscopic document/chart figures already inside reports/figures/ (if present).
+    # 5. Pure statistical charts inside reports/figures/ only (explicitly exclude dermoscopy photo grids & self-outputs).
+    excluded_prefixes = ("eda_04_", "fe_03_", "w5_03_", "w5_05_", "w5_06_")
+    excluded_tokens = (
+        "sample",
+        "confusable",
+        "multi_image",
+        "roi_examples",
+        "qualitative",
+        "gradcam",
+        "ood_separation",
+    )
     if figures_dir is not None and Path(figures_dir).is_dir():
-        for png_path in sorted(Path(figures_dir).glob("*.png"))[:12]:
+        chart_paths = [
+            p
+            for p in sorted(Path(figures_dir).glob("*.png"))
+            if not p.name.startswith(excluded_prefixes) and not any(tok in p.stem.lower() for tok in excluded_tokens)
+        ]
+        for png_path in chart_paths[:12]:
             try:
                 with Image.open(png_path) as im:
                     rgb = np.asarray(im.convert("RGB").resize((w, h), Image.Resampling.BILINEAR), dtype=np.uint8)
@@ -610,7 +648,8 @@ def plot_ood_separation(
     ensure_dir(target.parent)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.4, 4.6), dpi=180)
-    ax1.hist(id_maha, bins=40, density=True, alpha=0.72, color="#0D7A73", label=f"Ảnh soi da val (n={len(id_maha):,})")
+    n_val_fmt = f"{len(id_maha):,}".replace(",", ".")
+    ax1.hist(id_maha, bins=40, density=True, alpha=0.72, color="#0D7A73", label=f"Ảnh soi da val (n={n_val_fmt})")
     ax1.hist(
         ood_maha,
         bins=25,
@@ -634,7 +673,7 @@ def plot_ood_separation(
     ax1.legend(loc="upper right", fontsize=8.2, framealpha=0.95)
     ax1.grid(alpha=0.28, linestyle="--")
 
-    ax2.hist(id_cos, bins=40, density=True, alpha=0.72, color="#1D4ED8", label=f"Ảnh soi da val (n={len(id_cos):,})")
+    ax2.hist(id_cos, bins=40, density=True, alpha=0.72, color="#1D4ED8", label=f"Ảnh soi da val (n={n_val_fmt})")
     ax2.hist(
         ood_cos, bins=25, density=True, alpha=0.72, color="#D97706", label=f"Ảnh ngoài phân phối OOD (n={len(ood_cos)})"
     )
@@ -645,10 +684,11 @@ def plot_ood_separation(
         linewidth=1.4,
         label=f"Ngưỡng P{detector.percentile:.0f} train = {detector.cosine_threshold_:.3f}",
     )
+    ax2.set_ylim(0.0, ax2.get_ylim()[1] * 1.12)
     ax2.set_xlabel("Khoảng cách Cosine nhỏ nhất tới tâm lớp train")
     ax2.set_ylabel("Mật độ xác suất")
     ax2.set_title(f"B. Khoảng cách Cosine (AUROC = {metrics.auroc_cosine:.4f})", fontsize=10.3, fontweight="bold")
-    ax2.legend(loc="upper right", fontsize=8.2, framealpha=0.95)
+    ax2.legend(loc="upper left", fontsize=8.2, framealpha=0.95)
     ax2.grid(alpha=0.28, linestyle="--")
 
     fig.suptitle(
@@ -703,6 +743,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for W5.2: fit OOD strictly on train, benchmark on val + probes, and verify Grad-CAM grid."""
+    plt.switch_backend("Agg")
     args = parse_args(argv)
     seed_everything(args.seed)
 
@@ -808,8 +849,13 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # Generate H5 verification Grad-CAM grid on 6 representative validation lesions (test strictly locked).
-    prep_h3 = MetadataPreprocessor(include_interactions=True).fit(train_df)
-    x_val_meta = prep_h3.transform(val_df)
+    x_val_meta: NDArray[np.float32] | None = None
+    if bool(payload.get("is_multimodal")):
+        cfg_meta = payload.get("config")
+        include_interactions = bool(cfg_meta.get("include_interactions", True)) if isinstance(cfg_meta, dict) else True
+        prep_h3 = MetadataPreprocessor(include_interactions=include_interactions).fit(train_df)
+        x_val_meta = prep_h3.transform(val_df)
+
     grid_items: list[GradCAMGridItem] = []
     target_classes_preview = ("MEL", "BCC", "SCC", "AK", "NV", "VASC")
     for cls_name in target_classes_preview:
@@ -822,7 +868,7 @@ def main(argv: list[str] | None = None) -> int:
             Image.open(resolve_relative_path(str(row["image_path"]), root=RAW_DATA_DIR)).convert("RGB"),
             dtype=np.uint8,
         )
-        meta_vec = x_val_meta[row_idx] if payload.get("is_multimodal") else None
+        meta_vec = x_val_meta[row_idx] if x_val_meta is not None else None
         gcam = compute_gradcam_for_rgb(
             model,
             rgb,

@@ -8,14 +8,11 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 import cv2
-import matplotlib
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from numpy.typing import NDArray
 from torch import Tensor, nn
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 
 from src.config import CLASS_NAMES, IMAGE_SIZE, NUM_CLASSES
 from src.data.dataset import build_transforms
@@ -72,7 +69,13 @@ def resolve_gradcam_target_layer(model: nn.Module) -> tuple[nn.Module, str]:
                 return cast(nn.Module, blocks[-1]), "backbone.stages[-1].blocks[-1]"
             return cast(nn.Module, last_stage), "backbone.stages[-1]"
 
-    # EfficientNet / MobileNetV3: conv_head / bn2 outputs (B, C, 7, 7) right before global pool.
+    # MobileNetV3: conv_head sits after global_pool (1x1), so select backbone.blocks[-1] (7x7 spatial map).
+    if "mobilenetv3" in backbone_name:
+        blocks = getattr(backbone, "blocks", None)
+        if blocks is not None and len(blocks) > 0:
+            return cast(nn.Module, blocks[-1]), "backbone.blocks[-1]"
+
+    # EfficientNet: bn2 / conv_head outputs (B, C, 7, 7) right before global pool.
     if hasattr(backbone, "bn2") and isinstance(backbone.bn2, nn.Module):
         return backbone.bn2, "backbone.bn2"
     if hasattr(backbone, "conv_head") and isinstance(backbone.conv_head, nn.Module):
@@ -192,11 +195,13 @@ def compute_gradcam_heatmap(
     handle = resolved_layer.register_forward_hook(_forward_hook)
     try:
         model_device = next(model.parameters()).device
-        inp = image_tensor.detach().to(device=model_device, dtype=torch.float32).requires_grad_(True)
-        meta_in = metadata.detach().to(device=model_device, dtype=torch.float32) if metadata is not None else None
-
         model.zero_grad(set_to_none=True)
-        with torch.enable_grad():
+        # Exit any outer torch.inference_mode() cleanly and clone tensors before enabling autograd.
+        with torch.inference_mode(False), torch.enable_grad():
+            inp = image_tensor.detach().clone().to(device=model_device, dtype=torch.float32).requires_grad_(True)
+            meta_in = (
+                metadata.detach().clone().to(device=model_device, dtype=torch.float32) if metadata is not None else None
+            )
             is_multimodal = hasattr(model, "meta_mlp")
             logits: Tensor = model(inp, meta_in) if is_multimodal else model(inp)
             if logits.ndim != 2 or logits.shape[1] != NUM_CLASSES:
@@ -252,6 +257,7 @@ def compute_gradcam_for_rgb(
     backbone_name: str | None = None,
     metadata: NDArray[np.floating[Any]] | Tensor | None = None,
     target_class: int | None = None,
+    target_layer: nn.Module | None = None,
     temperature: float = 1.0,
     device: torch.device | str | None = None,
     alpha: float = DEFAULT_GRADCAM_ALPHA,
@@ -289,6 +295,7 @@ def compute_gradcam_for_rgb(
         tensor_chw,
         metadata=meta_tensor,
         target_class=target_class,
+        target_layer=target_layer,
     )
 
     orig_h, orig_w = int(image_rgb.shape[0]), int(image_rgb.shape[1])
@@ -326,7 +333,7 @@ def plot_gradcam_grid(
     *,
     title: str = "Lưới kiểm định Grad-CAM (Ảnh gốc vs Bản đồ chú ý)",
     ncols_pairs: int = 2,
-    dpi: int = 220,
+    dpi: int = 300,
 ) -> Path:
     """Render paired Original | Grad-CAM tiles into a high-resolution grid figure (H5 contract for 04_error_analysis)."""
     if len(items) == 0:
