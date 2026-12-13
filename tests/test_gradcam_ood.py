@@ -6,6 +6,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
+from PIL import Image
 
 from src.config import NUM_CLASSES
 from src.evaluation.gradcam import (
@@ -23,6 +25,8 @@ from src.evaluation.ood import (
     build_non_dermoscopic_ood_probes,
     compute_normalized_entropy,
     evaluate_ood_separation,
+    extract_visual_embedding_for_rgb,
+    load_frozen_ood_backbone,
 )
 from src.models.backbones import VisualLesionClassifier
 from src.models.multimodal import MultimodalLesionClassifier
@@ -136,7 +140,7 @@ def test_ood_detector_anti_leakage_fit_separation_and_serialization(tmp_path: Pa
     assert unc_verdict.is_high_uncertainty
     assert unc_verdict.warning_message == UNCERTAINTY_WARNING_MESSAGE
 
-    # Far out-of-distribution vector -> OOD flag + exact mandatory AGENTS.md warning string.
+    # Far out-of-distribution vector -> OOD flag + exact mandatory clinical warning string.
     ood_vec = np.full(dim, 25.0, dtype=np.float64)
     ood_verdict = loaded.score_one(ood_vec, probs=confident_probs)
     assert ood_verdict.is_ood
@@ -152,9 +156,54 @@ def test_ood_detector_anti_leakage_fit_separation_and_serialization(tmp_path: Pa
     assert bench.id_false_alarm_rate < 0.15
 
 
-def test_build_non_dermoscopic_ood_probes_deterministic() -> None:
+def test_build_non_dermoscopic_ood_probes_deterministic(tmp_path: Path) -> None:
     probes = build_non_dermoscopic_ood_probes(n_per_category=3, figures_dir=None, seed=42)
     assert len(probes) == 12
     for name, rgb in probes:
         assert isinstance(name, str) and len(name) > 0
         assert rgb.shape == (224, 224, 3) and rgb.dtype == np.uint8
+
+    # Lesion photo grids and self-output charts must be excluded, while pure statistical charts are kept.
+    dummy = Image.fromarray(np.full((64, 64, 3), 200, dtype=np.uint8), mode="RGB")
+    for fname in (
+        "eda_01_class_distribution.png",
+        "eda_04_class_samples_8x10.png",
+        "fe_03_roi_examples.png",
+        "w5_03_unet_qualitative_val.png",
+        "w5_05_ood_separation_val.png",
+        "w5_06_gradcam_val_grid.png",
+    ):
+        dummy.save(tmp_path / fname)
+
+    probes_with_charts = build_non_dermoscopic_ood_probes(n_per_category=1, figures_dir=tmp_path, seed=42)
+    names = [n for n, _ in probes_with_charts]
+    assert "chart_eda_01_class_distribution" in names
+    assert all(
+        "eda_04" not in n and "fe_03" not in n and "w5_03" not in n and "w5_05" not in n and "w5_06" not in n
+        for n in names
+    )
+
+
+def test_gradcam_works_inside_inference_mode_and_on_mobilenetv3_and_ood_input_guard() -> None:
+    # Calling Grad-CAM inside torch.inference_mode() must succeed without RuntimeError.
+    model = VisualLesionClassifier(backbone_name="mobilenetv3_large_100", pretrained=False)
+    layer, layer_name = resolve_gradcam_target_layer(model)
+    assert layer_name == "backbone.blocks[-1]"
+
+    rng = np.random.default_rng(11)
+    rgb = rng.integers(20, 230, size=(224, 224, 3), dtype=np.uint8)
+    with torch.inference_mode():
+        res = compute_gradcam_for_rgb(model, rgb, target_layer=layer, device="cpu")
+    assert res.heatmap.shape == (224, 224)
+    assert float(res.heatmap.max()) > 0.0
+
+    # Frozen OOD encoder carries backbone_name and validates RGB input cleanly while preserving train mode.
+    ood_enc = load_frozen_ood_backbone("efficientnet_b0", pretrained=False, device="cpu")
+    assert getattr(ood_enc, "backbone_name", None) == "efficientnet_b0"
+    ood_enc.train()
+    emb = extract_visual_embedding_for_rgb(ood_enc, rgb, device="cpu")
+    assert emb.ndim == 1 and emb.shape[0] > 0
+    assert ood_enc.training is True
+
+    with pytest.raises(ValueError, match="uint8 RGB"):
+        extract_visual_embedding_for_rgb(ood_enc, np.zeros((224, 224), dtype=np.uint8), device="cpu")  # type: ignore[arg-type]
