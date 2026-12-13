@@ -190,3 +190,32 @@ def test_build_mini_unet_forward_shape() -> None:
     with torch.inference_mode():
         y = model(x)
     assert tuple(y.shape) == (2, 1, 224, 224)
+
+
+def test_train_segmentation_transform_is_deterministic_under_seed(tmp_path: Path) -> None:
+    from src.utils import seed_everything
+
+    df = _create_synthetic_seg_dataset(tmp_path, n_train=4, n_val=2, n_test=2)
+    train_df = df.loc[df["split"] == "train"].reset_index(drop=True)
+
+    seed_everything(42)
+    ds_a = LesionSegmentationDataset(train_df, split="train", raw_dir=tmp_path, seed=42)
+    sample_a = ds_a[0]
+
+    seed_everything(42)
+    ds_b = LesionSegmentationDataset(train_df, split="train", raw_dir=tmp_path, seed=42)
+    sample_b = ds_b[0]
+
+    assert torch.equal(sample_a["image"], sample_b["image"])
+    assert torch.equal(sample_a["mask"], sample_b["mask"])
+
+
+def test_soft_dice_and_bce_dice_loss_do_not_overflow_in_float16() -> None:
+    # Full 224x224 mask has 50,176 ones -> 2*inter = 100,352 > float16 max (65,504).
+    targets = torch.ones((2, 1, 224, 224), dtype=torch.float16)
+    logits = torch.full((2, 1, 224, 224), 4.0, dtype=torch.float16)
+    d_val = SoftDiceLoss()(logits, targets)
+    c_val = BCEDiceLoss()(logits, targets)
+    assert torch.isfinite(d_val)
+    assert torch.isfinite(c_val)
+    assert float(d_val.item()) < 0.05
