@@ -164,6 +164,8 @@ class LeakyEfficientNetConfig:
             "aug_level": self.aug_level,
             "batch_size": self.batch_size,
             "drop_path_rate": self.drop_path_rate,
+            "effective_beta": self.effective_beta,
+            "focal_gamma": self.focal_gamma,
             "grad_accum_steps": self.grad_accum_steps,
             "head_dropout": self.head_dropout,
             "imbalance_strategy": self.imbalance_strategy,

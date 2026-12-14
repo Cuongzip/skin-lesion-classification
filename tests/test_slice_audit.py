@@ -469,10 +469,7 @@ def test_evaluation_package_reexports_w42_symbols() -> None:
         "TemperatureScalingResult",
         "TestEvaluationReport",
         "ThresholdSelectionResult",
-        "LeakyControlResult",
-        "LeakyEfficientNetConfig",
         "SliceAuditReport",
-        "run_leaky_image_split_control",
         "run_slice_audit",
         "evaluate_locked_test_slices",
         "compute_palms_soles_nv_audit",
@@ -480,3 +477,12 @@ def test_evaluation_package_reexports_w42_symbols() -> None:
     for sym in expected_symbols:
         assert hasattr(evaluation_pkg, sym)
         assert sym in evaluation_pkg.__all__
+
+    isolated_symbols = (
+        "LeakyControlResult",
+        "LeakyEfficientNetConfig",
+        "run_leaky_image_split_control",
+    )
+    for sym in isolated_symbols:
+        assert not hasattr(evaluation_pkg, sym)
+        assert sym not in evaluation_pkg.__all__
