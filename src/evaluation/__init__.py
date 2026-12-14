@@ -1,4 +1,4 @@
-"""Model evaluation, TTA, calibration, thresholding, Cluster Bootstrap, Grad-CAM, OOD, and audits."""
+"""Model evaluation, TTA, calibration, thresholding, Cluster Bootstrap, Grad-CAM, OOD, and slice audits."""
 
 from __future__ import annotations
 
@@ -44,23 +44,6 @@ from src.evaluation.evaluate_test import (
     TestEvaluationReport,
     evaluate_locked_test,
     plot_bootstrap_ci_forest,
-)
-from src.evaluation.leaky_control import (
-    LEAKY_CONTROL_COLUMNS,
-    LEAKY_CONTROL_DEFAULT_FROZEN_BACKBONES,
-    LEAKY_CONTROL_DEFAULT_OUTPUT_CSV,
-    LEAKY_CONTROL_SPLIT_TAG,
-    LEAKY_CONTROL_VALID_MODELS,
-    LeakyControlResult,
-    LeakyEfficientNetConfig,
-    build_leaky_control_checkpoint_path,
-    build_leaky_efficientnet_train_configs,
-    build_leaky_image_split,
-    identify_test_train_siblings,
-    load_full_h2_embeddings,
-    results_to_leakage_dataframe,
-    run_leaky_control_suite,
-    run_leaky_image_split_control,
 )
 from src.evaluation.metrics import (
     DEFAULT_CONFUSION_MATRIX_FIG_PATH,
@@ -137,13 +120,6 @@ __all__ = [
     "DEFAULT_TRADEOFF_FIG_PATH",
     "DEFAULT_TTA_COMPARISON_FIG_PATH",
     "DEFAULT_VAL_LOGITS_PATH",
-    "LEAKY_CONTROL_COLUMNS",
-    "LEAKY_CONTROL_DEFAULT_FROZEN_BACKBONES",
-    "LEAKY_CONTROL_DEFAULT_OUTPUT_CSV",
-    "LEAKY_CONTROL_SPLIT_TAG",
-    "LEAKY_CONTROL_VALID_MODELS",
-    "LeakyControlResult",
-    "LeakyEfficientNetConfig",
     "MetricCI",
     "MulticlassSummary",
     "PER_CLASS_COLUMNS",
@@ -158,9 +134,6 @@ __all__ = [
     "apply_symmetric_tta_views",
     "apply_temperature_scaling",
     "build_cluster_ids_from_df",
-    "build_leaky_control_checkpoint_path",
-    "build_leaky_efficientnet_train_configs",
-    "build_leaky_image_split",
     "build_malignant_targets",
     "cluster_bootstrap_metrics",
     "combine_model_logits",
@@ -178,9 +151,7 @@ __all__ = [
     "evaluate_locked_test_slices",
     "evaluate_referral_policy",
     "fit_temperature_scaling",
-    "identify_test_train_siblings",
     "load_calibration_temp_json",
-    "load_full_h2_embeddings",
     "load_h4_logits_npz",
     "load_referral_config",
     "map_age_group",
@@ -193,9 +164,6 @@ __all__ = [
     "plot_three_architectures_tta",
     "predict_checkpoint_logits",
     "predict_logits_from_loader",
-    "results_to_leakage_dataframe",
-    "run_leaky_control_suite",
-    "run_leaky_image_split_control",
     "run_slice_audit",
     "save_calibration_temp_json",
     "save_h4_logits_npz",

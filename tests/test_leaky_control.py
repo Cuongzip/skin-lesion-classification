@@ -456,12 +456,39 @@ def test_efficientnet_leaky_control_configs_and_isolated_execution(
     assert result.leaky_bal_acc_delta > 0.0
 
 
+def test_leaky_efficientnet_config_to_params_dict_logs_loss_params() -> None:
+    default_params = LeakyEfficientNetConfig().to_params_dict()
+    assert default_params["effective_beta"] == pytest.approx(0.999)
+    assert default_params["focal_gamma"] == pytest.approx(2.0)
+
+    effective_cfg = LeakyEfficientNetConfig(
+        imbalance_strategy="effective_num_ce",
+        effective_beta=0.9999,
+        focal_gamma=1.5,
+    )
+    effective_params = effective_cfg.to_params_dict()
+    assert effective_params["effective_beta"] == pytest.approx(0.9999)
+    assert effective_params["focal_gamma"] == pytest.approx(1.5)
+
+    focal_cfg = LeakyEfficientNetConfig(
+        imbalance_strategy="focal_loss",
+        effective_beta=0.995,
+        focal_gamma=3.0,
+    )
+    focal_params = focal_cfg.to_params_dict()
+    assert focal_params["effective_beta"] == pytest.approx(0.995)
+    assert focal_params["focal_gamma"] == pytest.approx(3.0)
+
+
 def test_app_and_main_eval_do_not_import_leaky_control() -> None:
     targets = list((PROJECT_ROOT / "app").glob("*.py")) + [
+        PROJECT_ROOT / "src" / "evaluation" / "__init__.py",
         PROJECT_ROOT / "src" / "evaluation" / "bootstrap.py",
         PROJECT_ROOT / "src" / "evaluation" / "calibration.py",
         PROJECT_ROOT / "src" / "evaluation" / "evaluate_test.py",
+        PROJECT_ROOT / "src" / "evaluation" / "gradcam.py",
         PROJECT_ROOT / "src" / "evaluation" / "metrics.py",
+        PROJECT_ROOT / "src" / "evaluation" / "ood.py",
         PROJECT_ROOT / "src" / "evaluation" / "slice_audit.py",
         PROJECT_ROOT / "src" / "evaluation" / "thresholding.py",
     ]
