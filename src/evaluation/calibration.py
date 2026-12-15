@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
+from matplotlib.layout_engine import ConstrainedLayoutEngine
 from numpy.typing import NDArray
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score, recall_score, roc_auc_score
 from torch import Tensor, nn
@@ -39,6 +40,7 @@ from src.config import (
 from src.data.dataset import ISICDataset, build_dataloader
 from src.data.leakage_check import load_verified_labels
 from src.features.metadata import MetadataPreprocessor
+from src.notebook_style import OKABE_ITO_PALETTE
 from src.training.trainer import load_model_from_checkpoint
 from src.utils import ensure_dir, format_display_path, get_logger, seed_everything
 
@@ -48,6 +50,18 @@ DEFAULT_CALIBRATION_TEMP_PATH: Final[Path] = MODELS_DIR / "calibration_temp.json
 DEFAULT_VAL_LOGITS_PATH: Final[Path] = MODELS_DIR / "val_logits.npz"
 DEFAULT_RELIABILITY_FIG_PATH: Final[Path] = FIGURES_DIR / "reliability_diagram.png"
 DEFAULT_CALIBRATION_CSV_PATH: Final[Path] = TABLES_DIR / "calibration_val_summary.csv"
+CANDIDATE_DISPLAY_LABELS: Final[dict[str, str]] = {
+    "w4_1_resnet50_multimodal_ws_single": "ResNet-50 + Meta (Single)",
+    "w4_1_resnet50_multimodal_ws_tta4x": "ResNet-50 + Meta (TTA 4x)",
+    "w3_3_effb0_weighted_sampler_single": "EffNet-B0 Visual (Single)",
+    "w3_3_effb0_weighted_sampler_tta4x": "EffNet-B0 Visual (TTA 4x)",
+    "w3_5_effb0_multimodal_ws_single": "EffNet-B0 + Meta (Single)",
+    "w3_5_effb0_multimodal_ws_tta4x": "EffNet-B0 + Meta (TTA 4x)",
+    "w3_5_convnext_multimodal_ws_single": "ConvNeXt-Tiny + Meta (Single)",
+    "w3_5_convnext_multimodal_ws_tta4x": "ConvNeXt-Tiny + Meta (TTA 4x)",
+    "ensemble_4models_single": "Ensemble 3 thế hệ (Single)",
+    "ensemble_4models_tta4x": "Ensemble 3 thế hệ (TTA 4x)",
+}
 H4_LOGITS_REQUIRED_KEYS: Final[frozenset[str]] = frozenset(
     {"logits", "calibrated_probs", "image_ids", "labels", "temperature"}
 )
@@ -448,14 +462,26 @@ def plot_reliability_diagram(
     """Plot side-by-side Reliability Diagrams before (T=1.00) and after Temperature Scaling (T*)."""
     target = Path(output_path)
     ensure_dir(target.parent)
+    display_label = CANDIDATE_DISPLAY_LABELS.get(model_label, model_label)
 
-    fig, axes = plt.subplots(1, 2, figsize=(11.6, 5.0), dpi=180, sharey=True)
+    fig, axes = plt.subplots(1, 2, figsize=(12.2, 5.1), dpi=180, sharey=True, layout="constrained")
+    layout_engine = fig.get_layout_engine()
+    if isinstance(layout_engine, ConstrainedLayoutEngine):
+        layout_engine.set(w_pad=0.10, wspace=0.08)
+
     panels = [
-        (axes[0], result.metrics_before, "A. Trước hiệu chỉnh (T = 1.000)", "#DC2626"),
-        (axes[1], result.metrics_after, f"B. Sau Temperature Scaling (T* = {result.temperature:.3f})", "#0D7A73"),
+        (axes[0], result.metrics_before, "A. Trước hiệu chỉnh (T = 1.000)", OKABE_ITO_PALETTE["vermillion"]),
+        (
+            axes[1],
+            result.metrics_after,
+            f"B. Sau Temperature Scaling (T* = {result.temperature:.3f})",
+            OKABE_ITO_PALETTE["bluish_green"],
+        ),
     ]
 
     for ax, m, title, bar_color in panels:
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
         edges = np.asarray(m.bin_edges, dtype=np.float64)
         widths = np.diff(edges)
         centers = edges[:-1] + widths / 2.0
@@ -472,7 +498,7 @@ def plot_reliability_diagram(
             accs[non_empty],
             width=widths[non_empty] * 0.88,
             color=bar_color,
-            alpha=0.82,
+            alpha=0.85,
             edgecolor="#0F172A",
             linewidth=0.7,
             label="Độ chính xác thực nghiệm",
@@ -487,7 +513,7 @@ def plot_reliability_diagram(
             width=widths[non_empty] * 0.88,
             color="#FCA5A5",
             alpha=0.45,
-            edgecolor="#B91C1C",
+            edgecolor=OKABE_ITO_PALETTE["target_red"],
             hatch="///",
             linewidth=0.6,
             label="Sai lệch |Acc - Conf|",
@@ -518,16 +544,14 @@ def plot_reliability_diagram(
         ax.grid(alpha=0.28, linestyle="--")
         ax.legend(loc="lower right", fontsize=8.0, framealpha=0.95)
 
-    n_val_fmt = f"{result.n_val_samples:,}".replace(",", ".")
+    n_val_fmt = f"{result.n_val_samples:,}"
     axes[0].set_ylabel("Độ chính xác thực tế trong từng khoảng (15 bins)", fontsize=9.5)
     fig.suptitle(
-        f"Reliability Diagram trên tập validation (n = {n_val_fmt}) - {model_label}",
-        fontsize=11.4,
+        f"Reliability Diagram trên tập validation (n = {n_val_fmt}): {display_label}",
+        fontsize=11.6,
         fontweight="bold",
-        y=0.99,
     )
-    plt.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
-    fig.savefig(target, dpi=300, bbox_inches="tight")
+    fig.savefig(target, dpi=300, bbox_inches="tight", facecolor="white")
     plt.close(fig)
     return target
 
@@ -549,110 +573,131 @@ def plot_three_architectures_tta(
     if summary_df.empty:
         raise ValueError("summary_df cannot be empty when plotting TTA comparison.")
 
-    label_map = {
-        "w4_1_resnet50_multimodal_ws_single": "ResNet-50 + Meta (Single)",
-        "w4_1_resnet50_multimodal_ws_tta4x": "ResNet-50 + Meta (TTA 4x)",
-        "w3_3_effb0_weighted_sampler_single": "EffNet-B0 Visual (Single)",
-        "w3_3_effb0_weighted_sampler_tta4x": "EffNet-B0 Visual (TTA 4x)",
-        "w3_5_effb0_multimodal_ws_single": "EffNet-B0 + Meta (Single)",
-        "w3_5_effb0_multimodal_ws_tta4x": "EffNet-B0 + Meta (TTA 4x)",
-        "w3_5_convnext_multimodal_ws_single": "ConvNeXt-Tiny + Meta (Single)",
-        "w3_5_convnext_multimodal_ws_tta4x": "ConvNeXt-Tiny + Meta (TTA 4x)",
-        "ensemble_4models_single": "Ensemble 3 thế hệ (Single)",
-        "ensemble_4models_tta4x": "Ensemble 3 thế hệ (TTA 4x)",
-    }
-
-    present_ordered = [c for c in label_map if c in set(summary_df["candidate"].astype(str))]
+    present_ordered = [c for c in CANDIDATE_DISPLAY_LABELS if c in set(summary_df["candidate"].astype(str))]
     if len(present_ordered) == len(summary_df):
         plot_df = summary_df.set_index("candidate").loc[present_ordered].reset_index()
     else:
         plot_df = summary_df.sort_values("val_bal_acc", ascending=True).reset_index(drop=True)
-    plot_df["label"] = plot_df["candidate"].astype(str).map(lambda c: label_map.get(c, c))
+    plot_df["label"] = plot_df["candidate"].astype(str).map(lambda c: CANDIDATE_DISPLAY_LABELS.get(c, c))
 
     target = Path(output_path)
     ensure_dir(target.parent)
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.6, 5.8), dpi=180, sharey=True)
-    y = np.arange(len(plot_df))
-    h = 0.36
-    label_bbox = {"facecolor": "white", "edgecolor": "none", "pad": 0.5, "alpha": 0.92}
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 6.2), dpi=180, sharey=True, layout="constrained")
+    for ax in (ax1, ax2):
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
 
-    ax1.barh(y + h / 2, plot_df["val_bal_acc"], height=h, color="#0F2A47", zorder=2, label="Val Balanced Acc")
-    ax1.barh(y - h / 2, plot_df["val_macro_f1"], height=h, color="#0D7A73", zorder=2, label="Val Macro-F1")
+    y = np.arange(len(plot_df))
+    h = 0.37
+
+    ax1.barh(
+        y + h / 2,
+        plot_df["val_bal_acc"],
+        height=h,
+        color=OKABE_ITO_PALETTE["blue"],
+        zorder=2,
+        label="Val Balanced Acc",
+    )
+    ax1.barh(
+        y - h / 2,
+        plot_df["val_macro_f1"],
+        height=h,
+        color=OKABE_ITO_PALETTE["dark_teal"],
+        zorder=2,
+        label="Val Macro-F1",
+    )
     ax1.axvline(
         target_bal_acc,
-        color="#B91C1C",
+        color=OKABE_ITO_PALETTE["target_red"],
         linestyle="--",
-        linewidth=1.2,
+        linewidth=1.3,
         zorder=1,
         label=f"Mục tiêu ({target_bal_acc:.2f})",
     )
     for idx, row in plot_df.iterrows():
-        ax1.text(
-            float(row["val_bal_acc"]) + 0.010,
-            float(idx) + h / 2,
-            f"{float(row['val_bal_acc']):.4f}",
-            va="center",
-            fontsize=7.8,
-            fontweight="bold",
-            color="#0F2A47",
-            bbox=label_bbox,
-            zorder=3,
-        )
-        ax1.text(
-            float(row["val_macro_f1"]) + 0.010,
-            float(idx) - h / 2,
-            f"{float(row['val_macro_f1']):.4f}",
-            va="center",
-            fontsize=7.8,
-            color="#0D7A73",
-            bbox=label_bbox,
-            zorder=3,
-        )
+        for col_name, y_off, bar_color in (
+            ("val_bal_acc", h / 2, OKABE_ITO_PALETTE["blue"]),
+            ("val_macro_f1", -h / 2, OKABE_ITO_PALETTE["dark_teal"]),
+        ):
+            val = float(row[col_name])
+            # Anchor inside the bar left of target_bal_acc so the dashed goal line never crosses text.
+            if 0.20 <= val < target_bal_acc + 0.09:
+                x_pos = min(val, target_bal_acc) - 0.012
+                ha = "right"
+                txt_color = "white"
+            else:
+                x_pos = val + 0.010
+                ha = "left"
+                txt_color = bar_color
+            ax1.text(
+                x_pos,
+                float(idx) + y_off,
+                f"{val:.4f}",
+                va="center",
+                ha=ha,
+                fontsize=7.9,
+                fontweight="bold" if col_name == "val_bal_acc" else "normal",
+                color=txt_color,
+                zorder=3,
+            )
+
     ax1.set_yticks(y)
     ax1.set_yticklabels(plot_df["label"], fontsize=8.8)
-    ax1.set_xlim(0.0, 0.78)
-    ax1.set_xlabel("Điểm đa lớp trên tập validation (2.448 ảnh)")
-    ax1.set_title("A. Val Balanced Accuracy & Macro-F1", fontsize=10.2, fontweight="bold", pad=26)
-    ax1.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=3, fontsize=8.1, frameon=True, framealpha=0.95)
+    ax1.set_xlim(0.0, max(0.73, target_bal_acc + 0.08))
+    ax1.set_xlabel("Điểm đa lớp trên tập validation (2,448 ảnh)")
+    ax1.set_title("A. Val Balanced Accuracy và Macro-F1", fontsize=10.5, fontweight="bold", pad=28)
+    ax1.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=3, fontsize=8.3, frameon=False)
     ax1.grid(axis="x", alpha=0.3, linestyle="--")
 
     ax2.barh(
-        y + h / 2, plot_df["val_malignant_auc"], height=h, color="#1D4ED8", zorder=2, label="Val Malignant ROC-AUC"
+        y + h / 2,
+        plot_df["val_malignant_auc"],
+        height=h,
+        color=OKABE_ITO_PALETTE["blue"],
+        zorder=2,
+        label="Val Malignant ROC-AUC",
     )
-    ax2.barh(y - h / 2, plot_df["val_mel_recall"], height=h, color="#D97706", zorder=2, label="Val MEL Recall")
+    ax2.barh(
+        y - h / 2,
+        plot_df["val_mel_recall"],
+        height=h,
+        color=OKABE_ITO_PALETTE["orange"],
+        zorder=2,
+        label="Val MEL Recall",
+    )
     for idx, row in plot_df.iterrows():
         ax2.text(
             float(row["val_malignant_auc"]) + 0.012,
             float(idx) + h / 2,
             f"{float(row['val_malignant_auc']):.4f}",
             va="center",
-            fontsize=7.8,
+            ha="left",
+            fontsize=7.9,
             fontweight="bold",
-            color="#1D4ED8",
+            color=OKABE_ITO_PALETTE["blue"],
         )
         ax2.text(
             float(row["val_mel_recall"]) + 0.012,
             float(idx) - h / 2,
             f"{float(row['val_mel_recall']):.4f}",
             va="center",
-            fontsize=7.8,
-            color="#B45309",
+            ha="left",
+            fontsize=7.9,
+            color="#9A5B00",
         )
-    ax2.set_xlim(0.0, 1.08)
+    ax2.set_xlim(0.0, 1.10)
     ax2.set_xlabel("Chỉ số sàng lọc ác tính trên tập validation")
-    ax2.set_title("B. Val Malignant ROC-AUC & MEL Recall", fontsize=10.2, fontweight="bold", pad=26)
-    ax2.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2, fontsize=8.1, frameon=True, framealpha=0.95)
+    ax2.set_title("B. Val Malignant ROC-AUC và MEL Recall", fontsize=10.5, fontweight="bold", pad=28)
+    ax2.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2, fontsize=8.3, frameon=False)
     ax2.grid(axis="x", alpha=0.3, linestyle="--")
 
     fig.suptitle(
         "Bước 4.1 - 4.2: So sánh 3 thế hệ kiến trúc (Single vs TTA 4x) và Ensemble vượt mốc 0.65 trên val",
-        fontsize=11.4,
+        fontsize=11.8,
         fontweight="bold",
-        y=0.99,
     )
-    plt.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
-    fig.savefig(target, dpi=300, bbox_inches="tight")
+    fig.savefig(target, dpi=300, bbox_inches="tight", facecolor="white")
     plt.close(fig)
     return target
 

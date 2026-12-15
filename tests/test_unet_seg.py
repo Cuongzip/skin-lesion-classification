@@ -10,6 +10,7 @@ import pytest
 import torch
 from PIL import Image
 
+from src.config import CLASS_NAMES
 from src.features.roi_crop import RoiCropConfig
 from src.models.unet_seg import (
     BCEDiceLoss,
@@ -17,8 +18,10 @@ from src.models.unet_seg import (
     MiniUNetConfig,
     SoftDiceLoss,
     build_mini_unet,
+    compute_bbox_iou,
     compute_sample_dice_iou,
     crop_roi_with_mini_unet,
+    evaluate_roi_three_modes_val,
     evaluate_segmentation_split,
     load_mini_unet,
     predict_lesion_mask,
@@ -219,3 +222,81 @@ def test_soft_dice_and_bce_dice_loss_do_not_overflow_in_float16() -> None:
     assert torch.isfinite(d_val)
     assert torch.isfinite(c_val)
     assert float(d_val.item()) < 0.05
+
+
+def test_compute_bbox_iou_cases() -> None:
+    assert compute_bbox_iou((0, 0, 10, 10), (0, 0, 10, 10)) == pytest.approx(1.0)
+    assert compute_bbox_iou((0, 0, 10, 10), (10, 10, 20, 20)) == pytest.approx(0.0)
+    assert compute_bbox_iou((0, 0, 10, 10), (5, 0, 15, 10)) == pytest.approx(50.0 / 150.0)
+
+
+def test_evaluate_roi_three_modes_val_smoke(tmp_path: Path) -> None:
+    from src.training.trainer import TrainConfig, train_two_stage_visual_model
+
+    rng = np.random.default_rng(42)
+    rows: list[dict[str, object]] = []
+    for split in ("train", "val"):
+        for cls_name in CLASS_NAMES:
+            img_id = f"SYN_{split}_{cls_name}"
+            img_rel = f"images/{split}/{cls_name}/{img_id}.jpg"
+            mask_rel = f"masks/{split}/{cls_name}/{img_id}.png"
+            (tmp_path / img_rel).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / mask_rel).parent.mkdir(parents=True, exist_ok=True)
+
+            rgb = rng.integers(80, 180, size=(224, 224, 3), dtype=np.uint8)
+            mask = np.zeros((224, 224), dtype=np.uint8)
+            mask[64:160, 64:160] = 255
+            Image.fromarray(rgb, mode="RGB").save(tmp_path / img_rel, format="JPEG")
+            Image.fromarray(mask, mode="L").save(tmp_path / mask_rel, format="PNG")
+            rows.append(
+                {
+                    "image": img_id,
+                    "label": cls_name,
+                    "split": split,
+                    "image_path": img_rel,
+                    "mask_path": mask_rel,
+                    "lesion_id": f"L_{split}_{cls_name}",
+                }
+            )
+    df = pd.DataFrame(rows)
+    train_df = df.loc[df["split"] == "train"].reset_index(drop=True)
+    val_df = df.loc[df["split"] == "val"].reset_index(drop=True)
+
+    clf_ckpt = tmp_path / "models" / "tiny_clf.pt"
+    train_two_stage_visual_model(
+        train_df,
+        val_df,
+        TrainConfig(
+            run_id="roi3_smoke",
+            backbone_name="efficientnet_b0",
+            imbalance_strategy="unweighted_ce",
+            stage1_epochs=1,
+            stage2_epochs=0,
+            batch_size=4,
+            use_amp=False,
+            pretrained=False,
+            checkpoint_path=clf_ckpt,
+        ),
+        raw_dir=tmp_path,
+        device=torch.device("cpu"),
+        log_to_csv=False,
+    )
+
+    unet = build_mini_unet(encoder_name="mobilenet_v2", encoder_weights=None)
+    out_csv = tmp_path / "tables" / "w5_1_roi_3modes_val.csv"
+    res = evaluate_roi_three_modes_val(
+        unet,
+        clf_ckpt,
+        df,
+        raw_dir=tmp_path,
+        batch_size=4,
+        device="cpu",
+        use_amp=False,
+        output_csv=out_csv,
+    )
+    assert res.n_val_samples == len(CLASS_NAMES)
+    assert len(res.summary_df) == 3
+    assert np.isnan(res.summary_df.loc[0, "roi_bbox_iou_vs_gt"])
+    assert res.summary_df.loc[1, "roi_bbox_iou_vs_gt"] == pytest.approx(1.0)
+    assert 0.0 <= float(res.mean_bbox_iou) <= 1.0
+    assert out_csv.is_file()

@@ -12,6 +12,7 @@ from PIL import Image
 
 from src.config import CLASS_NAMES, NUM_CLASSES
 from src.evaluation.calibration import (
+    CANDIDATE_DISPLAY_LABELS,
     apply_symmetric_tta_views,
     apply_temperature_scaling,
     combine_model_logits,
@@ -257,3 +258,13 @@ def test_calibration_metrics_clips_over_one_confidence_and_h4_guards(tmp_path: P
     )
     out_fig = plot_three_architectures_tta(summary_df, tmp_path / "tta_chart.png")
     assert out_fig.is_file() and out_fig.stat().st_size > 10_000
+
+    assert CANDIDATE_DISPLAY_LABELS["ensemble_4models_tta4x"] == "Ensemble 3 thế hệ (TTA 4x)"
+    rel_named_fig = plot_reliability_diagram(
+        fit_temperature_scaling(
+            np.tile(np.array([[2.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]), (16, 1)), np.zeros(16, dtype=np.int64)
+        ),
+        tmp_path / "rel_named.png",
+        model_label="ensemble_4models_tta4x",
+    )
+    assert rel_named_fig.is_file() and rel_named_fig.stat().st_size > 10_000

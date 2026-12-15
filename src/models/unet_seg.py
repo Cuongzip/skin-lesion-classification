@@ -33,9 +33,11 @@ from src.config import (
     RAW_DATA_DIR,
     TABLES_DIR,
 )
-from src.data.dataset import seed_dataloader_worker
+from src.data.dataset import ISICDataset, seed_dataloader_worker
 from src.data.leakage_check import load_verified_labels
+from src.features.metadata import MetadataPreprocessor
 from src.features.roi_crop import RoiCropConfig, RoiCropResult, crop_lesion_roi_with_info
+from src.training.trainer import compute_val_metrics_from_logits, load_model_from_checkpoint
 from src.utils import ensure_dir, format_display_path, resolve_relative_path, seed_everything
 
 DEFAULT_UNET_ENCODER: Final[str] = "mobilenet_v2"
@@ -133,6 +135,18 @@ class MiniUNetTrainingResult:
     checkpoint_path: Path | None
     history_csv_path: Path | None
     history: list[SegmentationEpochRecord]
+
+
+@dataclass(frozen=True)
+class RoiThreeModesResult:
+    """Validation comparison across full-image, GT-mask ROI, and Mini U-Net ROI modes."""
+
+    summary_df: pd.DataFrame
+    mean_bbox_iou: float
+    median_bbox_iou: float
+    gt_fallback_count: int
+    pred_fallback_count: int
+    n_val_samples: int
 
 
 class SoftDiceLoss(nn.Module):
@@ -885,6 +899,247 @@ def evaluate_segmentation_split(
                 }
             )
     return summary, pd.DataFrame(per_class_rows)
+
+
+def compute_bbox_iou(box_a: tuple[int, int, int, int], box_b: tuple[int, int, int, int]) -> float:
+    """Compute intersection-over-union between two (x1, y1, x2, y2) bounding boxes."""
+    ix1, iy1 = max(box_a[0], box_b[0]), max(box_a[1], box_b[1])
+    ix2, iy2 = min(box_a[2], box_b[2]), min(box_a[3], box_b[3])
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    area_a = max(0, box_a[2] - box_a[0]) * max(0, box_a[3] - box_a[1])
+    area_b = max(0, box_b[2] - box_b[0]) * max(0, box_b[3] - box_b[1])
+    union = area_a + area_b - inter
+    return float(inter / union) if union > 0 else 1.0
+
+
+def evaluate_roi_three_modes_val(
+    unet_model: nn.Module,
+    classifier_checkpoint: Path,
+    labels_df: pd.DataFrame,
+    *,
+    raw_dir: Path = RAW_DATA_DIR,
+    roi_config: RoiCropConfig | None = None,
+    batch_size: int = 32,
+    num_workers: int = 0,
+    threshold: float = DEFAULT_SEG_THRESHOLD,
+    device: torch.device | str | None = None,
+    use_amp: bool = True,
+    output_csv: Path | None = None,
+    seed: int = DEFAULT_SEED,
+) -> RoiThreeModesResult:
+    """Compare full-image, GT-mask ROI, and Mini U-Net ROI classification on split == 'val'."""
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+    if not (0.0 < threshold < 1.0):
+        raise ValueError(f"threshold must lie in (0, 1), got {threshold}.")
+
+    train_df = labels_df.loc[labels_df["split"] == "train"].reset_index(drop=True)
+    val_df = labels_df.loc[labels_df["split"] == "val"].reset_index(drop=True)
+    if train_df.empty or val_df.empty:
+        raise ValueError("labels_df must contain non-empty 'train' and 'val' splits.")
+
+    run_device = (
+        torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    amp_on = use_amp and run_device.type == "cuda"
+    cfg = roi_config or RoiCropConfig()
+
+    clf, payload = load_model_from_checkpoint(classifier_checkpoint, device=run_device)
+    is_multimodal = bool(payload.get("is_multimodal", False))
+    backbone_name = str(payload["backbone_name"])
+
+    x_val_meta: NDArray[np.float32] | None = None
+    if is_multimodal:
+        # Fit clinical preprocessor strictly on train rows to prevent validation leakage.
+        prep_h3 = MetadataPreprocessor(include_interactions=True).fit(train_df)
+        x_val_meta = prep_h3.transform(val_df)
+
+    y_val = val_df["label_idx"].to_numpy(dtype=np.int64) if "label_idx" in val_df.columns else None
+    if y_val is None:
+        from src.config import CLASS_TO_IDX
+
+        y_val = val_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
+
+    seg_val_ds = LesionSegmentationDataset(val_df, split="val", raw_dir=raw_dir, seed=seed)
+    seg_val_loader = _build_seg_dataloader(
+        seg_val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        seed=seed,
+    )
+
+    was_training = unet_model.training
+    unet_model = unet_model.to(run_device)
+    unet_model.eval()
+    pred_masks_val: dict[str, NDArray[np.uint8]] = {}
+    seg_gpu_sec = 0.0
+
+    try:
+        with torch.inference_mode():
+            warm_imgs = next(iter(seg_val_loader))["image"].to(run_device, non_blocking=True)
+            with torch.amp.autocast(device_type=run_device.type, dtype=torch.float16, enabled=amp_on):
+                _ = unet_model(warm_imgs)
+            if amp_on:
+                torch.cuda.synchronize()
+
+            for batch in seg_val_loader:
+                imgs_b = batch["image"].to(run_device, non_blocking=True)
+                if amp_on:
+                    torch.cuda.synchronize()
+                t_s = time.perf_counter()
+                with torch.amp.autocast(device_type=run_device.type, dtype=torch.float16, enabled=amp_on):
+                    seg_logits: Tensor = unet_model(imgs_b)
+                if amp_on:
+                    torch.cuda.synchronize()
+                seg_gpu_sec += time.perf_counter() - t_s
+
+                probs_b = torch.sigmoid(seg_logits.float()).squeeze(1).cpu().numpy()
+                masks_b = (probs_b >= threshold).astype(np.uint8)
+                for img_id, mask_arr in zip(batch["image_id"], masks_b, strict=True):
+                    pred_masks_val[str(img_id)] = mask_arr
+    finally:
+        if was_training:
+            unet_model.train()
+
+    seg_ms_per_img = (seg_gpu_sec * 1000.0) / len(val_df)
+
+    # Cache val RGB/masks outside timed classification loop so I/O does not skew mode latency.
+    val_rgb_cache: list[NDArray[np.uint8]] = []
+    gt_mask_cache: list[NDArray[np.uint8]] = []
+    bbox_ious: list[float] = []
+    gt_fb_count = 0
+    pred_fb_count = 0
+    for row in val_df.itertuples(index=False):
+        rgb_path = resolve_relative_path(str(row.image_path), root=raw_dir)
+        mask_path = resolve_relative_path(str(row.mask_path), root=raw_dir)
+        with Image.open(rgb_path) as im_rgb, Image.open(mask_path) as im_mask:
+            rgb = np.ascontiguousarray(np.asarray(im_rgb.convert("RGB"), dtype=np.uint8))
+            gt_bin = _normalize_binary_mask(np.asarray(im_mask.convert("L")))
+        val_rgb_cache.append(rgb)
+        gt_mask_cache.append(gt_bin)
+
+        gt_roi = crop_lesion_roi_with_info(rgb, gt_bin, config=cfg)
+        pred_roi = crop_lesion_roi_with_info(rgb, pred_masks_val[str(row.image)], config=cfg)
+        gt_fb_count += int(gt_roi.used_fallback)
+        pred_fb_count += int(pred_roi.used_fallback)
+        bbox_ious.append(compute_bbox_iou(gt_roi.bbox, pred_roi.bbox))
+
+    ds_base = ISICDataset(
+        val_df,
+        split="val",
+        raw_dir=raw_dir,
+        backbone_name=backbone_name,
+        aug_level="none",
+        metadata_features=x_val_meta,
+        seed=seed,
+    )
+    warm_n = min(batch_size, len(val_rgb_cache))
+    with torch.inference_mode():
+        warm_t = torch.stack([ds_base.transform(image=val_rgb_cache[i])["image"] for i in range(warm_n)], dim=0).to(
+            run_device
+        )
+        with torch.amp.autocast(device_type=run_device.type, dtype=torch.float16, enabled=amp_on):
+            if is_multimodal and x_val_meta is not None:
+                warm_m = torch.from_numpy(x_val_meta[:warm_n]).to(run_device)
+                _ = clf(warm_t, warm_m)
+            else:
+                _ = clf(warm_t)
+        if amp_on:
+            torch.cuda.synchronize()
+
+    def _run_timed_mode(masks_list: list[NDArray[np.uint8]] | None) -> tuple[dict[str, float], float]:
+        chunks: list[NDArray[np.float32]] = []
+        batch_imgs: list[Tensor] = []
+        batch_metas: list[Tensor] = []
+        if amp_on:
+            torch.cuda.synchronize()
+        t_start = time.perf_counter()
+        with torch.inference_mode():
+            for idx, rgb in enumerate(val_rgb_cache):
+                img_in = (
+                    crop_lesion_roi_with_info(rgb, masks_list[idx], config=cfg).image if masks_list is not None else rgb
+                )
+                batch_imgs.append(ds_base.transform(image=img_in)["image"])
+                if is_multimodal and x_val_meta is not None:
+                    batch_metas.append(torch.from_numpy(x_val_meta[idx]))
+                if len(batch_imgs) == batch_size or idx == len(val_rgb_cache) - 1:
+                    imgs_b = torch.stack(batch_imgs, dim=0).to(run_device, non_blocking=True)
+                    with torch.amp.autocast(device_type=run_device.type, dtype=torch.float16, enabled=amp_on):
+                        if is_multimodal and x_val_meta is not None:
+                            metas_b = torch.stack(batch_metas, dim=0).to(run_device, non_blocking=True)
+                            logits = clf(imgs_b, metas_b)
+                        else:
+                            logits = clf(imgs_b)
+                    chunks.append(logits.float().cpu().numpy().astype(np.float32))
+                    batch_imgs.clear()
+                    batch_metas.clear()
+        if amp_on:
+            torch.cuda.synchronize()
+        elapsed_ms = (time.perf_counter() - t_start) * 1000.0 / len(val_rgb_cache)
+        metrics = compute_val_metrics_from_logits(y_val, np.concatenate(chunks, axis=0))
+        return metrics, elapsed_ms
+
+    pred_mask_list = [pred_masks_val[str(img_id)] for img_id in val_df["image"].astype(str)]
+    m_full, ms_full = _run_timed_mode(None)
+    m_gt_roi, ms_gt = _run_timed_mode(gt_mask_cache)
+    m_unet_roi, ms_unet_crop_clf = _run_timed_mode(pred_mask_list)
+    ms_unet_total = ms_unet_crop_clf + seg_ms_per_img
+
+    mean_bbox_iou = float(np.mean(bbox_ious))
+    median_bbox_iou = float(np.median(bbox_ious))
+    summary_df = pd.DataFrame(
+        [
+            {
+                "mode": "1. Không cắt (Full Image 224x224)",
+                "requires_gt_mask": False,
+                "fallback_rate_pct": 0.0,
+                "roi_bbox_iou_vs_gt": np.nan,
+                "val_bal_acc": round(m_full["val_bal_acc"], 4),
+                "val_macro_f1": round(m_full["val_macro_f1"], 4),
+                "val_mel_recall": round(m_full["val_mel_recall"], 4),
+                "val_malignant_auc": round(m_full["val_malignant_auc"], 4),
+                "val_accuracy": round(m_full["val_accuracy"], 4),
+                "infer_ms_per_img": round(ms_full, 2),
+            },
+            {
+                "mode": "2. Cắt ROI từ mặt nạ gốc (GT Mask)",
+                "requires_gt_mask": True,
+                "fallback_rate_pct": round(100.0 * gt_fb_count / len(val_df), 2),
+                "roi_bbox_iou_vs_gt": 1.0000,
+                "val_bal_acc": round(m_gt_roi["val_bal_acc"], 4),
+                "val_macro_f1": round(m_gt_roi["val_macro_f1"], 4),
+                "val_mel_recall": round(m_gt_roi["val_mel_recall"], 4),
+                "val_malignant_auc": round(m_gt_roi["val_malignant_auc"], 4),
+                "val_accuracy": round(m_gt_roi["val_accuracy"], 4),
+                "infer_ms_per_img": round(ms_gt, 2),
+            },
+            {
+                "mode": "3. Cắt ROI tự động Mini U-Net (+15% biên)",
+                "requires_gt_mask": False,
+                "fallback_rate_pct": round(100.0 * pred_fb_count / len(val_df), 2),
+                "roi_bbox_iou_vs_gt": round(mean_bbox_iou, 4),
+                "val_bal_acc": round(m_unet_roi["val_bal_acc"], 4),
+                "val_macro_f1": round(m_unet_roi["val_macro_f1"], 4),
+                "val_mel_recall": round(m_unet_roi["val_mel_recall"], 4),
+                "val_malignant_auc": round(m_unet_roi["val_malignant_auc"], 4),
+                "val_accuracy": round(m_unet_roi["val_accuracy"], 4),
+                "infer_ms_per_img": round(ms_unet_total, 2),
+            },
+        ]
+    )
+
+    if output_csv is not None:
+        _save_csv_atomically(summary_df, output_csv)
+
+    return RoiThreeModesResult(
+        summary_df=summary_df,
+        mean_bbox_iou=mean_bbox_iou,
+        median_bbox_iou=median_bbox_iou,
+        gt_fallback_count=gt_fb_count,
+        pred_fallback_count=pred_fb_count,
+        n_val_samples=len(val_df),
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
