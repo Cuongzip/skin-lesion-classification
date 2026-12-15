@@ -980,17 +980,17 @@ def evaluate_roi_three_modes_val(
             warm_imgs = next(iter(seg_val_loader))["image"].to(run_device, non_blocking=True)
             with torch.amp.autocast(device_type=run_device.type, dtype=torch.float16, enabled=amp_on):
                 _ = unet_model(warm_imgs)
-            if amp_on:
+            if run_device.type == "cuda":
                 torch.cuda.synchronize()
 
             for batch in seg_val_loader:
                 imgs_b = batch["image"].to(run_device, non_blocking=True)
-                if amp_on:
+                if run_device.type == "cuda":
                     torch.cuda.synchronize()
                 t_s = time.perf_counter()
                 with torch.amp.autocast(device_type=run_device.type, dtype=torch.float16, enabled=amp_on):
                     seg_logits: Tensor = unet_model(imgs_b)
-                if amp_on:
+                if run_device.type == "cuda":
                     torch.cuda.synchronize()
                 seg_gpu_sec += time.perf_counter() - t_s
 
@@ -1045,14 +1045,14 @@ def evaluate_roi_three_modes_val(
                 _ = clf(warm_t, warm_m)
             else:
                 _ = clf(warm_t)
-        if amp_on:
+        if run_device.type == "cuda":
             torch.cuda.synchronize()
 
     def _run_timed_mode(masks_list: list[NDArray[np.uint8]] | None) -> tuple[dict[str, float], float]:
         chunks: list[NDArray[np.float32]] = []
         batch_imgs: list[Tensor] = []
         batch_metas: list[Tensor] = []
-        if amp_on:
+        if run_device.type == "cuda":
             torch.cuda.synchronize()
         t_start = time.perf_counter()
         with torch.inference_mode():
@@ -1074,7 +1074,7 @@ def evaluate_roi_three_modes_val(
                     chunks.append(logits.float().cpu().numpy().astype(np.float32))
                     batch_imgs.clear()
                     batch_metas.clear()
-        if amp_on:
+        if run_device.type == "cuda":
             torch.cuda.synchronize()
         elapsed_ms = (time.perf_counter() - t_start) * 1000.0 / len(val_rgb_cache)
         metrics = compute_val_metrics_from_logits(y_val, np.concatenate(chunks, axis=0))
