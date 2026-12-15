@@ -110,3 +110,48 @@ def test_format_p_value_and_apply_publication_style() -> None:
     assert plt.rcParams["savefig.dpi"] == 300
     assert "DejaVu Sans" in plt.rcParams["font.sans-serif"]
     assert OKABE_ITO_PALETTE["blue"] == "#0072B2"
+
+
+def test_style_table_escapes_html_in_caption_columns_and_index() -> None:
+    df = pd.DataFrame(
+        {
+            "<script>": ["<b>val</b>", "ok"],
+            "> 92% (%)": [12.3, 45.6],
+            "Fallback (< 3% hoặc > 92%) (%)": [1.0, 2.0],
+        },
+        index=pd.Index(["<script>row</script>", "row < 3% & > 92%"]),
+    )
+    html_out = style_table(
+        df,
+        caption="Bảng (< 3% hoặc > 92%) <script>alert(1)</script>",
+        hide_index=False,
+    ).to_html()
+
+    assert "<script>" not in html_out
+    assert "</script>" not in html_out
+    assert "<caption>Bảng (&lt; 3% hoặc &gt; 92%) &lt;script&gt;alert(1)&lt;/script&gt;</caption>" in html_out
+    assert ">&lt;script&gt;</th>" in html_out
+    assert ">&gt; 92% (%)</th>" in html_out
+    assert ">Fallback (&lt; 3% hoặc &gt; 92%) (%)</th>" in html_out
+    assert ">&lt;script&gt;row&lt;/script&gt;</th>" in html_out
+    assert ">row &lt; 3% &amp; &gt; 92%</th>" in html_out
+    assert ">&lt;b&gt;val&lt;/b&gt;</td>" in html_out
+
+    compact_df = pd.DataFrame({"<3%": [1.2], ">92%": [3.4]})
+    compact_html = style_table(compact_df, caption="Ngưỡng <3% và >92%", hide_index=True).to_html()
+    assert "<caption>Ngưỡng &lt;3% và &gt;92%</caption>" in compact_html
+    assert ">&lt;3%</th>" in compact_html
+    assert ">&gt;92%</th>" in compact_html
+
+
+def test_style_table_int_cols_handles_non_finite_values() -> None:
+    df = pd.DataFrame(
+        {
+            "item": ["a", "b", "c", "d"],
+            "count": [1234.0, np.inf, -np.inf, np.nan],
+        }
+    )
+    html_out = style_table(df, int_cols=["count"], na_rep="-").to_html()
+
+    assert ">1,234<" in html_out
+    assert html_out.count(">-<") == 3

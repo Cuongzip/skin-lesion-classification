@@ -205,7 +205,10 @@ def _make_int_formatter(*, na_rep: str) -> Callable[[Any], str]:
             return na_rep
         if isinstance(value, str):
             return value
-        return f"{int(round(float(value))):,}"
+        num = float(value)
+        if not np.isfinite(num):
+            return na_rep
+        return f"{int(round(num)):,}"
 
     return _fmt
 
@@ -410,9 +413,12 @@ def style_table(
     if hide_index:
         styler = styler.hide(axis="index")
     if caption:
-        styler = styler.set_caption(caption)
+        styler = styler.set_caption(html.escape(caption, quote=False))
 
     styler = styler.format(display_formats, na_rep=na_rep, escape="html")
+    styler = styler.format_index(escape="html", axis=1)
+    if not hide_index:
+        styler = styler.format_index(escape="html", axis=0)
 
     styles: list[dict[str, Any]] = [
         {
