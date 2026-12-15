@@ -1,0 +1,3 @@
+model,bal_acc_with_meta,bal_acc_missing_meta,delta_bal_acc,mal_auc_with_meta,mal_auc_missing_meta
+ConvNeXt-Tiny + Meta H3,0.6296,0.6162,-0.0134,0.9169,0.8959
+EfficientNet-B0 + Meta H3,0.6015,0.5644,-0.037,0.9172,0.8964
