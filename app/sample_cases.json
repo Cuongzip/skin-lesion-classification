@@ -1,0 +1,585 @@
+{
+  "cases": [
+    {
+      "case_id": "case_01_mel_typical_tp",
+      "clinical_note_vi": "Ca MEL điển hình được phát hiện chính xác với P(MEL) = 0.998 và s_refer = 0.999 vượt xa ngưỡng chuyển khám tau* = 0.323.",
+      "cluster_id": "BCN_0005503",
+      "display_name": "Ca 01: MEL điển hình (Khuyến nghị chuyển khám)",
+      "expected_prediction": {
+        "calibrated_probs": {
+          "AK": 0.000324,
+          "BCC": 0.000295,
+          "BKL": 0.00081,
+          "DF": 0.000167,
+          "MEL": 0.997574,
+          "NV": 0.000276,
+          "SCC": 0.000471,
+          "VASC": 8.2e-05
+        },
+        "pred_label": "MEL",
+        "pred_label_idx": 0,
+        "pred_prob": 0.997574,
+        "refer_recommended": true,
+        "s_refer": 0.998664,
+        "top3": [
+          {
+            "label": "MEL",
+            "label_idx": 0,
+            "prob": 0.997574
+          },
+          {
+            "label": "BKL",
+            "label_idx": 4,
+            "prob": 0.00081
+          },
+          {
+            "label": "SCC",
+            "label_idx": 7,
+            "prob": 0.000471
+          }
+        ]
+      },
+      "image": "ISIC_0057286",
+      "image_path": "data/raw/images/test/MEL/ISIC_0057286.jpg",
+      "lesion_id": "BCN_0005503",
+      "mask_path": "data/raw/masks/test/MEL/ISIC_0057286.png",
+      "metadata": {
+        "age_approx": 55.0,
+        "anatom_site_general": "upper extremity",
+        "sex": "male"
+      },
+      "scenario_key": "mel_typical_tp",
+      "split": "test",
+      "title_vi": "U hắc tố ác tính (MEL) điển hình, độ tin cậy cao",
+      "true_is_referral": true,
+      "true_label": "MEL",
+      "true_label_idx": 0
+    },
+    {
+      "case_id": "case_02_mel_borderline_rescued",
+      "clinical_note_vi": "Ca MEL khó có nhãn đứng đầu là NV (0.452) nhưng tổng xác suất nhóm ác tính s_refer = 0.443 vẫn đạt ngưỡng tau* = 0.323 nên được giữ lại chuyển khám.",
+      "cluster_id": "HAM_0001344",
+      "display_name": "Ca 02: MEL vùng biên được cứu bởi ngưỡng chuyển khám",
+      "expected_prediction": {
+        "calibrated_probs": {
+          "AK": 0.001713,
+          "BCC": 0.001928,
+          "BKL": 0.101953,
+          "DF": 0.002673,
+          "MEL": 0.434748,
+          "NV": 0.452061,
+          "SCC": 0.004819,
+          "VASC": 0.000105
+        },
+        "pred_label": "NV",
+        "pred_label_idx": 1,
+        "pred_prob": 0.452061,
+        "refer_recommended": true,
+        "s_refer": 0.443208,
+        "top3": [
+          {
+            "label": "NV",
+            "label_idx": 1,
+            "prob": 0.452061
+          },
+          {
+            "label": "MEL",
+            "label_idx": 0,
+            "prob": 0.434748
+          },
+          {
+            "label": "BKL",
+            "label_idx": 4,
+            "prob": 0.101953
+          }
+        ]
+      },
+      "image": "ISIC_0032687",
+      "image_path": "data/raw/images/test/MEL/ISIC_0032687.jpg",
+      "lesion_id": "HAM_0001344",
+      "mask_path": "data/raw/masks/test/MEL/ISIC_0032687.png",
+      "metadata": {
+        "age_approx": 45.0,
+        "anatom_site_general": "posterior torso",
+        "sex": "male"
+      },
+      "scenario_key": "mel_borderline_rescued",
+      "split": "test",
+      "title_vi": "Ca MEL khó được cứu nhờ tổng xác suất chuyển khám tau*",
+      "true_is_referral": true,
+      "true_label": "MEL",
+      "true_label_idx": 0
+    },
+    {
+      "case_id": "case_03_mel_early_missed_fn",
+      "clinical_note_vi": "Ca MEL không điển hình dự đoán là NV (0.819) với s_refer = 0.149 thấp hơn ngưỡng tau* = 0.323, minh họa giới hạn sàng lọc và vai trò cảnh báo y tế.",
+      "cluster_id": "singleton_ISIC_0010251",
+      "display_name": "Ca 03: MEL giai đoạn sớm dưới ngưỡng (Âm tính giả)",
+      "expected_prediction": {
+        "calibrated_probs": {
+          "AK": 0.003432,
+          "BCC": 0.004451,
+          "BKL": 0.022123,
+          "DF": 0.005127,
+          "MEL": 0.13875,
+          "NV": 0.819409,
+          "SCC": 0.002401,
+          "VASC": 0.004307
+        },
+        "pred_label": "NV",
+        "pred_label_idx": 1,
+        "pred_prob": 0.819409,
+        "refer_recommended": false,
+        "s_refer": 0.149034,
+        "top3": [
+          {
+            "label": "NV",
+            "label_idx": 1,
+            "prob": 0.819409
+          },
+          {
+            "label": "MEL",
+            "label_idx": 0,
+            "prob": 0.13875
+          },
+          {
+            "label": "BKL",
+            "label_idx": 4,
+            "prob": 0.022123
+          }
+        ]
+      },
+      "image": "ISIC_0010251",
+      "image_path": "data/raw/images/test/MEL/ISIC_0010251.jpg",
+      "lesion_id": null,
+      "mask_path": "data/raw/masks/test/MEL/ISIC_0010251.png",
+      "metadata": {
+        "age_approx": 60.0,
+        "anatom_site_general": "anterior torso",
+        "sex": "female"
+      },
+      "scenario_key": "mel_early_missed_fn",
+      "split": "test",
+      "title_vi": "Ca MEL không điển hình lọt dưới ngưỡng chuyển khám (FN)",
+      "true_is_referral": true,
+      "true_label": "MEL",
+      "true_label_idx": 0
+    },
+    {
+      "case_id": "case_04_bcc_typical_tp",
+      "clinical_note_vi": "Ca BCC điển hình có xác suất P(BCC) = 0.996 và s_refer = 0.999 >= tau* = 0.323, hệ thống khuyến nghị chuyển khám chuyên khoa.",
+      "cluster_id": "BCN_0003593",
+      "display_name": "Ca 04: BCC điển hình (Khuyến nghị chuyển khám)",
+      "expected_prediction": {
+        "calibrated_probs": {
+          "AK": 0.000839,
+          "BCC": 0.996085,
+          "BKL": 0.000325,
+          "DF": 6.2e-05,
+          "MEL": 0.000228,
+          "NV": 8.5e-05,
+          "SCC": 0.002346,
+          "VASC": 3.1e-05
+        },
+        "pred_label": "BCC",
+        "pred_label_idx": 2,
+        "pred_prob": 0.996085,
+        "refer_recommended": true,
+        "s_refer": 0.999497,
+        "top3": [
+          {
+            "label": "BCC",
+            "label_idx": 2,
+            "prob": 0.996085
+          },
+          {
+            "label": "SCC",
+            "label_idx": 7,
+            "prob": 0.002346
+          },
+          {
+            "label": "AK",
+            "label_idx": 3,
+            "prob": 0.000839
+          }
+        ]
+      },
+      "image": "ISIC_0070891",
+      "image_path": "data/raw/images/test/BCC/ISIC_0070891.jpg",
+      "lesion_id": "BCN_0003593",
+      "mask_path": "data/raw/masks/test/BCC/ISIC_0070891.png",
+      "metadata": {
+        "age_approx": 75.0,
+        "anatom_site_general": "anterior torso",
+        "sex": "male"
+      },
+      "scenario_key": "bcc_typical_tp",
+      "split": "test",
+      "title_vi": "Ung thư biểu mô tế bào đáy (BCC) điển hình",
+      "true_is_referral": true,
+      "true_label": "BCC",
+      "true_label_idx": 2
+    },
+    {
+      "case_id": "case_05_scc_typical_tp",
+      "clinical_note_vi": "Ca SCC điển hình trên tập kiểm thử đạt P(SCC) = 0.938 và s_refer = 0.996 >= tau* = 0.323, kích hoạt đúng khuyến nghị chuyển khám.",
+      "cluster_id": "BCN_0003425",
+      "display_name": "Ca 05: SCC điển hình (Khuyến nghị chuyển khám)",
+      "expected_prediction": {
+        "calibrated_probs": {
+          "AK": 0.053809,
+          "BCC": 0.003394,
+          "BKL": 0.003036,
+          "DF": 0.000184,
+          "MEL": 0.000809,
+          "NV": 0.000117,
+          "SCC": 0.938482,
+          "VASC": 0.000169
+        },
+        "pred_label": "SCC",
+        "pred_label_idx": 7,
+        "pred_prob": 0.938482,
+        "refer_recommended": true,
+        "s_refer": 0.996494,
+        "top3": [
+          {
+            "label": "SCC",
+            "label_idx": 7,
+            "prob": 0.938482
+          },
+          {
+            "label": "AK",
+            "label_idx": 3,
+            "prob": 0.053809
+          },
+          {
+            "label": "BCC",
+            "label_idx": 2,
+            "prob": 0.003394
+          }
+        ]
+      },
+      "image": "ISIC_0057426",
+      "image_path": "data/raw/images/test/SCC/ISIC_0057426.jpg",
+      "lesion_id": "BCN_0003425",
+      "mask_path": "data/raw/masks/test/SCC/ISIC_0057426.png",
+      "metadata": {
+        "age_approx": 65.0,
+        "anatom_site_general": "upper extremity",
+        "sex": "male"
+      },
+      "scenario_key": "scc_typical_tp",
+      "split": "test",
+      "title_vi": "Ung thư biểu mô tế bào vảy (SCC) điển hình",
+      "true_is_referral": true,
+      "true_label": "SCC",
+      "true_label_idx": 7
+    },
+    {
+      "case_id": "case_06_ak_precancer_referred",
+      "clinical_note_vi": "Tổn thương tiền ung thư AK có s_refer = 0.980 >= tau* = 0.323 (dự đoán top-1 là AK 0.927), minh họa lý do gộp AK vào nhóm chuyển khám.",
+      "cluster_id": "BCN_0002710",
+      "display_name": "Ca 06: AK tiền ung thư (Khuyến nghị chuyển khám)",
+      "expected_prediction": {
+        "calibrated_probs": {
+          "AK": 0.926721,
+          "BCC": 0.018786,
+          "BKL": 0.017867,
+          "DF": 0.000278,
+          "MEL": 0.021134,
+          "NV": 0.001291,
+          "SCC": 0.013663,
+          "VASC": 0.00026
+        },
+        "pred_label": "AK",
+        "pred_label_idx": 3,
+        "pred_prob": 0.926721,
+        "refer_recommended": true,
+        "s_refer": 0.980304,
+        "top3": [
+          {
+            "label": "AK",
+            "label_idx": 3,
+            "prob": 0.926721
+          },
+          {
+            "label": "MEL",
+            "label_idx": 0,
+            "prob": 0.021134
+          },
+          {
+            "label": "BCC",
+            "label_idx": 2,
+            "prob": 0.018786
+          }
+        ]
+      },
+      "image": "ISIC_0057638",
+      "image_path": "data/raw/images/test/AK/ISIC_0057638.jpg",
+      "lesion_id": "BCN_0002710",
+      "mask_path": "data/raw/masks/test/AK/ISIC_0057638.png",
+      "metadata": {
+        "age_approx": 50.0,
+        "anatom_site_general": "head/neck",
+        "sex": "male"
+      },
+      "scenario_key": "ak_precancer_referred",
+      "split": "test",
+      "title_vi": "Dày sừng ánh sáng (AK) tiền ung thư được chuyển khám",
+      "true_is_referral": true,
+      "true_label": "AK",
+      "true_label_idx": 3
+    },
+    {
+      "case_id": "case_07_nv_clear_benign_tn",
+      "clinical_note_vi": "Nốt ruồi lành tính NV rõ ràng với P(NV) = 0.998 và s_refer = 0.001 << tau* = 0.323, không cần chuyển khám.",
+      "cluster_id": "HAM_0001886",
+      "display_name": "Ca 07: NV lành tính rõ ràng (Theo dõi định kỳ)",
+      "expected_prediction": {
+        "calibrated_probs": {
+          "AK": 5.9e-05,
+          "BCC": 0.000133,
+          "BKL": 0.000425,
+          "DF": 7.5e-05,
+          "MEL": 0.000993,
+          "NV": 0.998108,
+          "SCC": 8.5e-05,
+          "VASC": 0.000122
+        },
+        "pred_label": "NV",
+        "pred_label_idx": 1,
+        "pred_prob": 0.998108,
+        "refer_recommended": false,
+        "s_refer": 0.00127,
+        "top3": [
+          {
+            "label": "NV",
+            "label_idx": 1,
+            "prob": 0.998108
+          },
+          {
+            "label": "MEL",
+            "label_idx": 0,
+            "prob": 0.000993
+          },
+          {
+            "label": "BKL",
+            "label_idx": 4,
+            "prob": 0.000425
+          }
+        ]
+      },
+      "image": "ISIC_0028318",
+      "image_path": "data/raw/images/test/NV/ISIC_0028318.jpg",
+      "lesion_id": "HAM_0001886",
+      "mask_path": "data/raw/masks/test/NV/ISIC_0028318.png",
+      "metadata": {
+        "age_approx": 50.0,
+        "anatom_site_general": "lower extremity",
+        "sex": "female"
+      },
+      "scenario_key": "nv_clear_benign_tn",
+      "split": "test",
+      "title_vi": "Nốt ruồi lành tính (NV) điển hình, nguy cơ ác tính thấp",
+      "true_is_referral": false,
+      "true_label": "NV",
+      "true_label_idx": 1
+    },
+    {
+      "case_id": "case_08_benign_borderline_tradeoff",
+      "clinical_note_vi": "Ca lành tính BKL (vị trí anterior torso) có dự đoán top-1 là BKL (0.443) và s_refer = 0.403 vượt ngưỡng chuyển khám tau* = 0.323, minh họa đánh đổi độ nhạy và độ đặc hiệu.",
+      "cluster_id": "BCN_0001139",
+      "display_name": "Ca 08: Tổn thương lành tính sát ngưỡng chuyển khám",
+      "expected_prediction": {
+        "calibrated_probs": {
+          "AK": 0.033625,
+          "BCC": 0.003785,
+          "BKL": 0.44311,
+          "DF": 0.005569,
+          "MEL": 0.353447,
+          "NV": 0.143437,
+          "SCC": 0.011868,
+          "VASC": 0.005159
+        },
+        "pred_label": "BKL",
+        "pred_label_idx": 4,
+        "pred_prob": 0.44311,
+        "refer_recommended": true,
+        "s_refer": 0.402725,
+        "top3": [
+          {
+            "label": "BKL",
+            "label_idx": 4,
+            "prob": 0.44311
+          },
+          {
+            "label": "MEL",
+            "label_idx": 0,
+            "prob": 0.353447
+          },
+          {
+            "label": "NV",
+            "label_idx": 1,
+            "prob": 0.143437
+          }
+        ]
+      },
+      "image": "ISIC_0062009",
+      "image_path": "data/raw/images/test/BKL/ISIC_0062009.jpg",
+      "lesion_id": "BCN_0001139",
+      "mask_path": "data/raw/masks/test/BKL/ISIC_0062009.png",
+      "metadata": {
+        "age_approx": 75.0,
+        "anatom_site_general": "anterior torso",
+        "sex": "male"
+      },
+      "scenario_key": "benign_borderline_tradeoff",
+      "split": "test",
+      "title_vi": "Ca lành tính dễ nhầm sát ngưỡng chuyển khám tau*",
+      "true_is_referral": false,
+      "true_label": "BKL",
+      "true_label_idx": 4
+    },
+    {
+      "case_id": "case_09_df_rare_class",
+      "clinical_note_vi": "Ca lớp hiếm DF (chỉ 22 ảnh trong tập kiểm thử) được dự đoán là DF (1.000, s_refer = 0.000 so với tau* = 0.323, không chuyển khám).",
+      "cluster_id": "BCN_0001642",
+      "display_name": "Ca 09: DF lớp hiếm (U xơ bì lành tính)",
+      "expected_prediction": {
+        "calibrated_probs": {
+          "AK": 5e-06,
+          "BCC": 0.000121,
+          "BKL": 2.6e-05,
+          "DF": 0.999554,
+          "MEL": 3.1e-05,
+          "NV": 0.000227,
+          "SCC": 5e-06,
+          "VASC": 3.1e-05
+        },
+        "pred_label": "DF",
+        "pred_label_idx": 5,
+        "pred_prob": 0.999554,
+        "refer_recommended": false,
+        "s_refer": 0.000162,
+        "top3": [
+          {
+            "label": "DF",
+            "label_idx": 5,
+            "prob": 0.999554
+          },
+          {
+            "label": "NV",
+            "label_idx": 1,
+            "prob": 0.000227
+          },
+          {
+            "label": "BCC",
+            "label_idx": 2,
+            "prob": 0.000121
+          }
+        ]
+      },
+      "image": "ISIC_0056495",
+      "image_path": "data/raw/images/test/DF/ISIC_0056495.jpg",
+      "lesion_id": "BCN_0001642",
+      "mask_path": "data/raw/masks/test/DF/ISIC_0056495.png",
+      "metadata": {
+        "age_approx": 40.0,
+        "anatom_site_general": "lower extremity",
+        "sex": "female"
+      },
+      "scenario_key": "df_rare_class",
+      "split": "test",
+      "title_vi": "U xơ bì lành tính (DF), đại diện lớp hiếm",
+      "true_is_referral": false,
+      "true_label": "DF",
+      "true_label_idx": 5
+    },
+    {
+      "case_id": "case_10_vasc_rare_class",
+      "clinical_note_vi": "Ca lớp hiếm VASC (chỉ 26 ảnh trong tập kiểm thử) được dự đoán là VASC (0.999, s_refer = 0.001 so với tau* = 0.323, không chuyển khám).",
+      "cluster_id": "HAM_0002650",
+      "display_name": "Ca 10: VASC lớp hiếm (Tổn thương mạch máu)",
+      "expected_prediction": {
+        "calibrated_probs": {
+          "AK": 0.000127,
+          "BCC": 0.000189,
+          "BKL": 9.1e-05,
+          "DF": 6.8e-05,
+          "MEL": 0.000187,
+          "NV": 0.00075,
+          "SCC": 4.5e-05,
+          "VASC": 0.998542
+        },
+        "pred_label": "VASC",
+        "pred_label_idx": 6,
+        "pred_prob": 0.998542,
+        "refer_recommended": false,
+        "s_refer": 0.000548,
+        "top3": [
+          {
+            "label": "VASC",
+            "label_idx": 6,
+            "prob": 0.998542
+          },
+          {
+            "label": "NV",
+            "label_idx": 1,
+            "prob": 0.00075
+          },
+          {
+            "label": "BCC",
+            "label_idx": 2,
+            "prob": 0.000189
+          }
+        ]
+      },
+      "image": "ISIC_0029742",
+      "image_path": "data/raw/images/test/VASC/ISIC_0029742.jpg",
+      "lesion_id": "HAM_0002650",
+      "mask_path": "data/raw/masks/test/VASC/ISIC_0029742.png",
+      "metadata": {
+        "age_approx": 5.0,
+        "anatom_site_general": "posterior torso",
+        "sex": "male"
+      },
+      "scenario_key": "vasc_rare_class",
+      "split": "test",
+      "title_vi": "Tổn thương mạch máu lành tính (VASC), đại diện lớp hiếm",
+      "true_is_referral": false,
+      "true_label": "VASC",
+      "true_label_idx": 6
+    }
+  ],
+  "class_names": [
+    "MEL",
+    "NV",
+    "BCC",
+    "AK",
+    "BKL",
+    "DF",
+    "VASC",
+    "SCC"
+  ],
+  "min_sensitivity_target": 0.9,
+  "model_id": "ensemble_4models_tta4x",
+  "n_cases": 10,
+  "notes_vi": "10 ca mẫu độc lập theo mã tổn thương từ tập test, dự đoán tham chiếu bằng ensemble_4models_tta4x ở nhiệt độ T* và ngưỡng chuyển khám tau* đã khóa trên tập val.",
+  "referral_classes": [
+    "MEL",
+    "BCC",
+    "SCC",
+    "AK"
+  ],
+  "schema_version": "1.0",
+  "seed": 42,
+  "source_files": {
+    "calibration_temp": "models/calibration_temp.json",
+    "labels_csv": "data/raw/labels.csv",
+    "referral_config": "models/referral_config.json",
+    "test_logits": "models/test_logits.npz"
+  },
+  "split": "test",
+  "tau_star": 0.32323393031987346,
+  "temperature": 0.974349
+}
