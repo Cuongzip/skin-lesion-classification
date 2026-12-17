@@ -1,0 +1,273 @@
+"""Offline unit and safety-contract tests for W6.1 Streamlit inference and UI compliance."""
+
+from __future__ import annotations
+
+import ast
+import py_compile
+import re
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+from torch import Tensor, nn
+
+from src.app_inference import (
+    CLINICAL_DISCLAIMER_VI,
+    DEFAULT_OOD_SAMPLE_IMAGE_PATH,
+    LoadedClassifierEntry,
+    LoadedScreeningBundle,
+    build_probability_bar_figure,
+    draw_mask_contour_overlay,
+    load_rgb_image,
+    load_sample_cases,
+    predict_single_image,
+)
+from src.config import APP_DIR, CLASS_NAMES, NUM_CLASSES, PROJECT_ROOT, REFERRAL_CLASS_INDICES
+from src.evaluation.ood import OOD_WARNING_MESSAGE, DermoscopyOODDetector
+from src.features.metadata import MetadataPreprocessor
+
+
+class _TinyConvClassifier(nn.Module):
+    """Minimal visual or multimodal Conv2d classifier supporting Grad-CAM hooks and fast CPU tests."""
+
+    def __init__(self, *, meta_dim: int = 0, bias_vector: list[float] | None = None) -> None:
+        super().__init__()
+        self.backbone_name = "efficientnet_b0"
+        self.conv = nn.Conv2d(3, 8, kernel_size=3, padding=1)
+        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.is_mm = meta_dim > 0
+        if self.is_mm:
+            self.meta_mlp = nn.Linear(meta_dim, 8)
+            self.head = nn.Linear(16, NUM_CLASSES)
+        else:
+            self.head = nn.Linear(8, NUM_CLASSES)
+        if bias_vector is not None:
+            with torch.no_grad():
+                self.head.weight.zero_()
+                self.head.bias.copy_(torch.tensor(bias_vector, dtype=torch.float32))
+
+    def forward(self, x: Tensor, metadata: Tensor | None = None) -> Tensor:
+        feat = torch.relu(self.conv(x))
+        pooled = self.pool(feat).flatten(1)
+        if self.is_mm:
+            meta_out = torch.zeros_like(pooled) if metadata is None else torch.relu(self.meta_mlp(metadata))
+            return self.head(torch.cat([pooled, meta_out], dim=1))
+        return self.head(pooled)
+
+
+class _TinyOODEncoder(nn.Module):
+    """Deterministic visual encoder mapping bright vs dark inputs to separable 8D embeddings."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.backbone_name = "convnext_tiny"
+        self.dummy = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x: Tensor) -> Tensor:
+        # Mean spatial RGB statistics tiled to an 8D feature vector.
+        channel_mean = x.mean(dim=(2, 3))
+        channel_std = x.std(dim=(2, 3))
+        extra = x.abs().mean(dim=(1, 2, 3)).unsqueeze(1)
+        return torch.cat([channel_mean, channel_std, extra, extra * 0.5], dim=1) + 0.0 * self.dummy
+
+
+class _TinyUNet(nn.Module):
+    """Synthetic segmentation model outputting a centered square lesion mask."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.bias = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x: Tensor) -> Tensor:
+        b, _c, h, w = x.shape
+        out = torch.full((b, 1, h, w), -5.0, device=x.device, dtype=x.dtype)
+        out[:, :, h // 4 : (3 * h) // 4, w // 4 : (3 * w) // 4] = 5.0
+        return out + 0.0 * self.bias
+
+
+def _build_synthetic_bundle(*, bias_vector: list[float], with_unet: bool = True) -> LoadedScreeningBundle:
+    train_meta_df = pd.DataFrame(
+        {
+            "split": ["train"] * 6,
+            "age_approx": [40.0, 50.0, 60.0, 55.0, 45.0, np.nan],
+            "sex": ["male", "female", "male", "female", "male", None],
+            "anatom_site_general": [
+                "anterior torso",
+                "posterior torso",
+                "head/neck",
+                "upper extremity",
+                "lower extremity",
+                None,
+            ],
+        }
+    )
+    prep = MetadataPreprocessor(include_interactions=True).fit(train_meta_df)
+    mm_model = _TinyConvClassifier(meta_dim=prep.n_features_out_, bias_vector=bias_vector).eval()
+    vis_model = _TinyConvClassifier(meta_dim=0, bias_vector=bias_vector).eval()
+
+    rng = np.random.default_rng(42)
+    train_embs = rng.normal(loc=0.0, scale=0.05, size=(64, 8)).astype(np.float32)
+    train_labels = np.arange(64, dtype=np.int64) % NUM_CLASSES
+    ood_det = DermoscopyOODDetector(percentile=99.0, shrinkage=0.1, entropy_threshold=0.78).fit(
+        train_embs, train_labels, split_name="train"
+    )
+    ood_enc = _TinyOODEncoder().eval()
+
+    mm_entry = LoadedClassifierEntry(
+        name="tiny_mm",
+        model=mm_model,
+        backbone_name="efficientnet_b0",
+        is_multimodal=True,
+        weight=0.7,
+    )
+    vis_entry = LoadedClassifierEntry(
+        name="tiny_vis",
+        model=vis_model,
+        backbone_name="efficientnet_b0",
+        is_multimodal=False,
+        weight=0.3,
+    )
+    return LoadedScreeningBundle(
+        classifiers=(mm_entry, vis_entry),
+        gradcam_entry=mm_entry,
+        metadata_preprocessor=prep,
+        temperature=0.974349,
+        tau_star=0.323234,
+        min_sensitivity_target=0.90,
+        model_id="synthetic_ensemble",
+        default_use_tta=True,
+        device=torch.device("cpu"),
+        ood_detector=ood_det,
+        ood_encoder=ood_enc,
+        ood_backbone_name="convnext_tiny",
+        mini_unet=_TinyUNet().eval() if with_unet else None,
+    )
+
+
+def test_predict_single_image_covers_all_five_components_and_missing_metadata() -> None:
+    # Bias strongly toward MEL (index 0) -> p_refer > tau_star.
+    bundle = _build_synthetic_bundle(bias_vector=[3.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0])
+    rgb = np.full((224, 224, 3), 120, dtype=np.uint8)
+
+    pred = predict_single_image(
+        bundle,
+        rgb,
+        age_approx=None,
+        sex=None,
+        anatom_site_general=None,
+        use_tta=True,
+        use_mini_unet_roi=True,
+        use_amp=False,
+    )
+
+    assert pred.metadata_missing_all is True
+    assert pred.calibrated_probs.shape == (NUM_CLASSES,)
+    assert np.isfinite(pred.calibrated_probs).all()
+    assert float(pred.calibrated_probs.sum()) == pytest.approx(1.0, abs=1e-5)
+
+    # Top-3 descending and MEL is Top-1.
+    assert len(pred.top3) == 3
+    assert pred.top3[0][0] == "MEL"
+    assert pred.top3[0][1] >= pred.top3[1][1] >= pred.top3[2][1]
+
+    # Referral probability equals exact sum of MEL + BCC + SCC + AK.
+    expected_p_refer = float(sum(pred.calibrated_probs[idx] for idx in REFERRAL_CLASS_INDICES))
+    assert pred.p_refer == pytest.approx(expected_p_refer, abs=1e-6)
+    assert pred.refer_recommended is True
+
+    # Grad-CAM overlay and Mini U-Net ROI output verified.
+    assert pred.gradcam.overlay_rgb.shape == (224, 224, 3)
+    assert pred.gradcam.overlay_rgb.dtype == np.uint8
+    assert pred.used_mini_unet is True
+    assert pred.roi_result is not None
+    assert 0.0 <= pred.roi_result.raw_area_ratio <= 1.0
+    assert pred.roi_mask is not None
+    contour_rgb = draw_mask_contour_overlay(rgb, pred.roi_mask)
+    assert contour_rgb.shape == rgb.shape and contour_rgb.dtype == np.uint8
+
+    # Bar chart builds cleanly and can be closed.
+    fig = build_probability_bar_figure(
+        pred.calibrated_probs,
+        temperature=pred.temperature,
+        tau_star=pred.tau_star,
+        p_refer=pred.p_refer,
+    )
+    try:
+        assert len(fig.axes) == 1
+    finally:
+        plt.close(fig)
+
+
+def test_predict_single_image_triggers_ood_warning_and_benign_below_threshold() -> None:
+    # Bias strongly toward NV (index 1) -> benign below tau_star.
+    bundle = _build_synthetic_bundle(bias_vector=[-2.5, 4.0, -2.5, -2.5, -2.0, -2.5, -2.5, -2.5], with_unet=False)
+    # Extreme bright image yields embedding far outside training distribution -> triggers OOD warning.
+    ood_rgb = np.full((224, 224, 3), 255, dtype=np.uint8)
+
+    pred = predict_single_image(
+        bundle,
+        ood_rgb,
+        age_approx=55.0,
+        sex="female",
+        anatom_site_general="anterior torso",
+        use_tta=False,
+        use_mini_unet_roi=True,  # mini_unet is None -> safe fallback to full image
+        use_amp=False,
+    )
+
+    assert pred.predicted_class == "NV"
+    assert pred.refer_recommended is False
+    assert pred.used_mini_unet is False
+    assert pred.ood is not None
+    assert pred.ood.is_ood is True
+    assert pred.ood.warning_message == OOD_WARNING_MESSAGE
+
+
+def test_streamlit_app_safety_contracts_paths_assets_and_isolation() -> None:
+    app_path = APP_DIR / "streamlit_app.py"
+    infer_path = PROJECT_ROOT / "src" / "app_inference.py"
+    assert app_path.is_file()
+    assert infer_path.is_file()
+
+    # Syntax compilation check.
+    py_compile.compile(str(app_path), doraise=True)
+
+    app_src = app_path.read_text(encoding="utf-8")
+    infer_src = infer_path.read_text(encoding="utf-8")
+
+    # Mandatory clinical disclaimer verbatim (AGENTS.md Section 6.1).
+    expected_disclaimer = (
+        "Công cụ hỗ trợ sàng lọc trên ảnh soi da, chưa kiểm định cho da châu Á, "
+        "không thay thế chẩn đoán của bác sĩ chuyên khoa."
+    )
+    assert expected_disclaimer == CLINICAL_DISCLAIMER_VI
+    assert "CLINICAL_DISCLAIMER_VI" in app_src
+    assert "OOD_WARNING_MESSAGE" in app_src
+
+    # Anti-leakage: app/ and app_inference.py must never import leaky_control.
+    for path, src_text in ((app_path, app_src), (infer_path, infer_src)):
+        tree = ast.parse(src_text, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert "leaky_control" not in alias.name
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert "leaky_control" not in node.module
+
+        # No hardcoded local or Colab absolute paths.
+        assert not re.search(r"([A-Za-z]:\\\\|C:/Users|D:/Môn|/content/drive/)", src_text)
+
+    # Bundled non-dermoscopic OOD sample image exists and loads cleanly.
+    assert DEFAULT_OOD_SAMPLE_IMAGE_PATH.is_file()
+    ood_img = load_rgb_image(DEFAULT_OOD_SAMPLE_IMAGE_PATH)
+    assert ood_img.ndim == 3 and ood_img.shape[2] == 3 and ood_img.dtype == np.uint8
+
+    # H5 curated 10 sample cases JSON validates cleanly when present.
+    sample_cases_path = APP_DIR / "sample_cases.json"
+    if sample_cases_path.is_file():
+        payload = load_sample_cases(sample_cases_path)
+        assert payload["n_cases"] == 10
+        assert len(payload["cases"]) == 10
+        assert set(payload["class_names"]) == set(CLASS_NAMES)
