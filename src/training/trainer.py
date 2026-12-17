@@ -281,8 +281,8 @@ def _forward_batch_logits(model: nn.Module, batch: dict[str, Any], device: torch
         metadata: Tensor = batch["metadata"].to(device, non_blocking=True)
         logits: Tensor = model(images, metadata)
         return logits
-    logits = model(images)
-    return logits
+    visual_logits: Tensor = model(images)
+    return visual_logits
 
 
 def _train_one_epoch(
