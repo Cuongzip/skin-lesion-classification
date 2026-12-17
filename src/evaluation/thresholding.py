@@ -490,6 +490,12 @@ def plot_referral_tradeoff_curve(
         )
 
         marker_styles = ["o", "*", "s", "D"]
+        annotation_layouts: list[tuple[tuple[float, float], str, str]] = [
+            ((-18.0, 0.0), "right", "center"),
+            ((-18.0, 12.0), "right", "bottom"),
+            ((16.0, -24.0), "left", "top"),
+            ((16.0, 10.0), "left", "bottom"),
+        ]
         for idx, (target_sens, sel) in enumerate(sorted(operating_points.items())):
             is_selected = math.isclose(target_sens, selected_min_sensitivity, rel_tol=0.0, abs_tol=1e-6)
             m_style = "*" if is_selected else marker_styles[idx % len(marker_styles)]
@@ -511,20 +517,24 @@ def plot_referral_tradeoff_curve(
                     f"(Ref={x_pt:.1f}%, Spec={sel.val_metrics.specificity * 100.0:.1f}%)"
                 ),
             )
-            offset_y = -11 if idx % 2 == 0 else 7
+            xy_offset, ha_align, va_align = annotation_layouts[idx % len(annotation_layouts)]
             ax1.annotate(
                 f"{target_sens:.2f}\n(tau={sel.tau_star:.3f})",
                 xy=(x_pt, y_pt),
-                xytext=(6, offset_y),
+                xytext=xy_offset,
                 textcoords="offset points",
+                ha=ha_align,
+                va=va_align,
                 fontsize=7.8,
                 fontweight="bold" if is_selected else "normal",
                 color=m_color,
-                bbox={"facecolor": "white", "edgecolor": "#CBD5E1", "pad": 1.6, "alpha": 0.9},
+                zorder=6,
+                arrowprops={"arrowstyle": "-", "color": m_color, "lw": 0.9, "alpha": 0.85},
+                bbox={"facecolor": "white", "edgecolor": "#CBD5E1", "pad": 1.8, "alpha": 0.95},
             )
 
         ax1.set_xlim(0.0, 102.0)
-        ax1.set_ylim(0.0, 103.0)
+        ax1.set_ylim(0.0, 104.0)
         ax1.set_xlabel("Referral rate (%)", fontsize=9.8)
         ax1.set_ylabel("Sensitivity (%)", fontsize=9.8)
         ax1.set_title("A. Sensitivity vs referral rate on val", fontsize=10.8, fontweight="bold")
@@ -568,7 +578,7 @@ def plot_referral_tradeoff_curve(
             )
 
         ax2.set_xlim(0.0, 1.0)
-        ax2.set_ylim(0.0, 103.0)
+        ax2.set_ylim(0.0, 104.0)
         ax2.set_xlabel("Referral probability threshold tau", fontsize=9.8)
         ax2.set_ylabel("Metric (%)", fontsize=9.8)
         ax2.set_title("B. Operating profile across thresholds", fontsize=10.8, fontweight="bold")
