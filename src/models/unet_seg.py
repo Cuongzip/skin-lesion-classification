@@ -951,7 +951,13 @@ def evaluate_roi_three_modes_val(
     x_val_meta: NDArray[np.float32] | None = None
     if is_multimodal:
         # Fit clinical preprocessor strictly on train rows to prevent validation leakage.
-        prep_h3 = MetadataPreprocessor(include_interactions=True).fit(train_df)
+        cfg_meta = payload.get("config")
+        include_interactions = (
+            bool(cfg_meta.get("include_metadata_interactions", cfg_meta.get("include_interactions", True)))
+            if isinstance(cfg_meta, dict)
+            else True
+        )
+        prep_h3 = MetadataPreprocessor(include_interactions=include_interactions).fit(train_df)
         x_val_meta = prep_h3.transform(val_df)
 
     y_val = val_df["label_idx"].to_numpy(dtype=np.int64) if "label_idx" in val_df.columns else None
