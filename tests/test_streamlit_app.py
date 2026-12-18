@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import ast
+import json
 import py_compile
 import re
+from pathlib import Path
+from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -22,6 +25,7 @@ from src.app_inference import (
     draw_mask_contour_overlay,
     load_rgb_image,
     load_sample_cases,
+    load_screening_bundle,
     predict_single_image,
 )
 from src.config import APP_DIR, CLASS_NAMES, NUM_CLASSES, PROJECT_ROOT, REFERRAL_CLASS_INDICES
@@ -237,7 +241,7 @@ def test_streamlit_app_safety_contracts_paths_assets_and_isolation() -> None:
     app_src = app_path.read_text(encoding="utf-8")
     infer_src = infer_path.read_text(encoding="utf-8")
 
-    # Mandatory clinical disclaimer verbatim (AGENTS.md Section 6.1).
+    # Mandatory clinical disclaimer text must remain verbatim.
     expected_disclaimer = (
         "Công cụ hỗ trợ sàng lọc trên ảnh soi da, chưa kiểm định cho da châu Á, "
         "không thay thế chẩn đoán của bác sĩ chuyên khoa."
@@ -271,3 +275,117 @@ def test_streamlit_app_safety_contracts_paths_assets_and_isolation() -> None:
         assert payload["n_cases"] == 10
         assert len(payload["cases"]) == 10
         assert set(payload["class_names"]) == set(CLASS_NAMES)
+
+
+def _write_bundle_fixtures(
+    tmp_path: Path,
+    *,
+    cal_temp: float = 0.974349,
+    ref_temp: float = 0.974349,
+    weights: list[float] | None = None,
+    checkpoints: list[str] | None = None,
+) -> dict[str, Path]:
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+
+    train_meta_df = pd.DataFrame(
+        {
+            "split": ["train"] * 4,
+            "age_approx": [40.0, 50.0, 60.0, 55.0],
+            "sex": ["male", "female", "male", "female"],
+            "anatom_site_general": ["anterior torso", "posterior torso", "head/neck", "upper extremity"],
+        }
+    )
+    prep_path = models_dir / "metadata_preprocessor.joblib"
+    MetadataPreprocessor(include_interactions=True).fit(train_meta_df).save(prep_path)
+
+    cal_path = models_dir / "calibration_temp.json"
+    cal_payload: dict[str, Any] = {
+        "temperature": cal_temp,
+        "model_id": "ensemble_2models_tta4x",
+        "checkpoints": checkpoints or ["models/ckpt_a.pt", "models/ckpt_b.pt"],
+        "weights": weights if weights is not None else [0.6, 0.4],
+        "use_tta": True,
+        "split_fitted": "val",
+    }
+    cal_path.write_text(json.dumps(cal_payload), encoding="utf-8")
+
+    ref_path = models_dir / "referral_config.json"
+    ref_payload: dict[str, Any] = {
+        "tau_star": 0.323234,
+        "min_sensitivity": 0.90,
+        "split": "val",
+        "temperature": ref_temp,
+        "class_names": list(CLASS_NAMES),
+        "referral_classes": ["MEL", "BCC", "SCC", "AK"],
+    }
+    ref_path.write_text(json.dumps(ref_payload), encoding="utf-8")
+    return {"cal": cal_path, "ref": ref_path, "prep": prep_path, "models": models_dir}
+
+
+def test_load_screening_bundle_guards_missing_ckpt_temp_mismatch_and_weights(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Temperature mismatch between calibration_temp.json and referral_config.json -> ValueError.
+    fx_mismatch = _write_bundle_fixtures(tmp_path / "mismatch", cal_temp=0.974, ref_temp=1.150)
+    with pytest.raises(ValueError, match="Lệch nhiệt độ"):
+        load_screening_bundle(
+            calibration_temp_path=fx_mismatch["cal"],
+            referral_config_path=fx_mismatch["ref"],
+            metadata_preprocessor_path=fx_mismatch["prep"],
+            load_ood=False,
+            load_unet=False,
+            device="cpu",
+            project_root=tmp_path / "mismatch",
+        )
+
+    # 2. Non-positive or non-finite weights -> ValueError.
+    for bad_weights in ([0.6, 0.0], [0.6, -0.4], [0.6, float("nan")]):
+        fx_bad_w = _write_bundle_fixtures(tmp_path / f"bad_w_{bad_weights[1]}", weights=bad_weights)
+        with pytest.raises(ValueError, match="hữu hạn và dương"):
+            load_screening_bundle(
+                calibration_temp_path=fx_bad_w["cal"],
+                referral_config_path=fx_bad_w["ref"],
+                metadata_preprocessor_path=fx_bad_w["prep"],
+                load_ood=False,
+                load_unet=False,
+                device="cpu",
+                project_root=tmp_path / f"bad_w_{bad_weights[1]}",
+            )
+
+    # 3. Missing 1 of 2 checkpoints -> FileNotFoundError by default, explicit partial mode warns & renames model_id.
+    fx_partial = _write_bundle_fixtures(tmp_path / "partial")
+    (fx_partial["models"] / "ckpt_a.pt").write_bytes(b"stub")
+
+    def _fake_load_ckpt(_path: Path, *, device: torch.device | str | None = None) -> tuple[nn.Module, dict[str, Any]]:
+        _ = device
+        return _TinyConvClassifier(meta_dim=0).eval(), {"backbone_name": "efficientnet_b0", "is_multimodal": False}
+
+    monkeypatch.setattr("src.app_inference.load_model_from_checkpoint", _fake_load_ckpt)
+
+    with pytest.raises(FileNotFoundError, match="Thiếu checkpoint"):
+        load_screening_bundle(
+            calibration_temp_path=fx_partial["cal"],
+            referral_config_path=fx_partial["ref"],
+            metadata_preprocessor_path=fx_partial["prep"],
+            load_ood=False,
+            load_unet=False,
+            device="cpu",
+            project_root=tmp_path / "partial",
+        )
+
+    partial_bundle = load_screening_bundle(
+        calibration_temp_path=fx_partial["cal"],
+        referral_config_path=fx_partial["ref"],
+        metadata_preprocessor_path=fx_partial["prep"],
+        load_ood=False,
+        load_unet=False,
+        allow_partial_ensemble=True,
+        device="cpu",
+        project_root=tmp_path / "partial",
+    )
+    assert len(partial_bundle.classifiers) == 1
+    assert partial_bundle.classifiers[0].weight == pytest.approx(1.0)
+    assert "partial 1/2" in partial_bundle.model_id
+    assert any("không còn khớp" in w for w in partial_bundle.warnings)
