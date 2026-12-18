@@ -58,7 +58,7 @@ from src.notebook_style import OKABE_ITO_PALETTE
 from src.training.trainer import load_model_from_checkpoint
 from src.utils import format_display_path, resolve_relative_path, seed_everything
 
-# Mandatory clinical safety banner required verbatim across all demo views (AGENTS.md Section 6.1).
+# Mandatory clinical safety banner required verbatim across all demo views.
 CLINICAL_DISCLAIMER_VI: Final[str] = (
     "Công cụ hỗ trợ sàng lọc trên ảnh soi da, chưa kiểm định cho da châu Á, "
     "không thay thế chẩn đoán của bác sĩ chuyên khoa."
@@ -234,6 +234,7 @@ def load_screening_bundle(
     load_ood: bool = True,
     load_unet: bool = True,
     ood_pretrained: bool = True,
+    allow_partial_ensemble: bool = False,
     project_root: Path = PROJECT_ROOT,
 ) -> LoadedScreeningBundle:
     """Load locked H4/H5 model weights, temperature T*, referral threshold tau*, OOD detector, and Mini U-Net."""
@@ -263,13 +264,16 @@ def load_screening_bundle(
     raw_weights = [float(w) for w in cal_cfg.get("weights", [])]
     if not raw_ckpts or len(raw_ckpts) != len(raw_weights):
         raise ValueError("calibration_temp.json phải chứa danh sách checkpoints và weights khớp độ dài.")
+    if any((not math.isfinite(w)) or w <= 0.0 for w in raw_weights):
+        raise ValueError("Mọi trọng số trong calibration_temp.json phải hữu hạn và dương (> 0).")
 
     warnings_list: list[str] = []
+    missing_ckpts: list[Path] = []
     entries: list[LoadedClassifierEntry] = []
     for rel_ckpt, weight in zip(raw_ckpts, raw_weights, strict=True):
         ckpt_path = resolve_relative_path(str(rel_ckpt), root=project_root)
         if not ckpt_path.is_file():
-            warnings_list.append(f"Thiếu checkpoint {format_display_path(ckpt_path)}; đã bỏ qua trong tổ hợp.")
+            missing_ckpts.append(ckpt_path)
             continue
         model, payload = load_model_from_checkpoint(ckpt_path, device=run_device)
         model.eval()
@@ -283,13 +287,31 @@ def load_screening_bundle(
             )
         )
 
+    if missing_ckpts and not allow_partial_ensemble:
+        missing_str = ", ".join(format_display_path(p) for p in missing_ckpts)
+        raise FileNotFoundError(
+            f"Thiếu checkpoint trong tổ hợp đã khóa ({len(missing_ckpts)}/{len(raw_ckpts)}): {missing_str}. "
+            "Cần tải đủ toàn bộ checkpoint để bảo toàn hiệu chỉnh T* và ngưỡng tau*."
+        )
+
     if not entries:
         expected_list = ", ".join(str(p) for p in raw_ckpts)
         raise FileNotFoundError(
             f"Không tìm thấy trọng số mô hình nào trong models/. Cần tải các checkpoint: {expected_list}."
         )
 
+    if missing_ckpts:
+        missing_str = ", ".join(format_display_path(p) for p in missing_ckpts)
+        model_id = f"{model_id} (partial {len(entries)}/{len(raw_ckpts)})"
+        warnings_list.append(
+            f"Đang chạy tập con {len(entries)}/{len(raw_ckpts)} mô hình do thiếu checkpoint: {missing_str}. "
+            f"Lưu ý: nhiệt độ T* = {temperature:.6f}, ngưỡng tau* = {tau_star:.6f} và mục tiêu độ nhạy >= "
+            f"{min_sens * 100.0:.0f}% được khóa cho tổ hợp đầy đủ nên không còn khớp chính xác trên tập con này."
+        )
+
     total_weight = sum(entry.weight for entry in entries)
+    if not math.isfinite(total_weight) or total_weight <= 0.0:
+        raise ValueError(f"Tổng trọng số tổ hợp phải hữu hạn và dương, nhận được {total_weight}.")
     normalized_entries = tuple(
         LoadedClassifierEntry(
             name=entry.name,
@@ -320,7 +342,7 @@ def load_screening_bundle(
             except Exception as exc:
                 warnings_list.append(
                     f"Không nạp được backbone OOD đóng băng ({ood_backbone_name}): {exc}. "
-                    "Tạm tắt cảnh báo OOD khoảng cách đặc trưng."
+                    "Tạm tắt cả cảnh báo OOD khoảng cách đặc trưng và cảnh báo entropy dự đoán."
                 )
                 ood_detector = None
                 ood_encoder = None
@@ -429,7 +451,7 @@ def predict_single_image(
     clean_site = _clean_optional_text(anatom_site_general)
     metadata_missing_all = clean_age is None and clean_sex is None and clean_site is None
 
-    # Optional metadata safety (AGENTS.md Section 2.4): missing fields map cleanly to train median & 'unknown'.
+    # Optional metadata safety: missing fields map cleanly to train median & 'unknown'.
     meta_record: dict[str, Any] = {
         "age_approx": clean_age,
         "sex": clean_sex,

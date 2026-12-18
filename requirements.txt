@@ -39,7 +39,7 @@ jupyter>=1.0.0
 ipykernel>=6.29.0
 
 # Demo web app
-streamlit>=1.35.0
+streamlit>=1.51.0
 
 # Automated testing and static quality checks
 pytest>=8.0.0

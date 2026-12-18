@@ -13,9 +13,9 @@ from typing import Any
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
-# Anchor imports to repository root using relative path resolution only (AGENTS.md Section 6.2).
+# Anchor imports to repository root using relative path resolution only.
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -86,25 +86,25 @@ def _render_ood_section(prediction: ScreeningPrediction) -> None:
         st.info("Bộ phát hiện ảnh ngoài phân phối (OOD) chưa được nạp trên máy này.")
         return
 
+    ent_txt = f"{ood.normalized_entropy:.3f}" if ood.normalized_entropy is not None else "N/A"
     if ood.is_ood:
         st.warning(
             f"**{OOD_WARNING_MESSAGE}**\n\n"
-            f"- Khoảng cách Cosine tới tâm lớp gần nhất (`{ood.nearest_class_name}`): "
-            f"`{ood.cosine_distance:.4f}` (ngưỡng train 99%: `{ood.cosine_threshold:.4f}`)\n"
-            f"- Khoảng cách Mahalanobis: `{ood.maha_distance:.2f}` (ngưỡng train 99%: `{ood.maha_threshold:.2f}`)\n"
-            f"- Entropy chuẩn hóa H(p)/log(8): `{ood.normalized_entropy:.3f}` "
+            f"- Khoảng cách Cosine: `{ood.cosine_distance:.4f}` (ngưỡng train 99%: `{ood.cosine_threshold:.4f}`)\n"
+            f"- Khoảng cách Mahalanobis tới tâm lớp gần nhất (`{ood.nearest_class_name}`): "
+            f"`{ood.maha_distance:.2f}` (ngưỡng train 99%: `{ood.maha_threshold:.2f}`)\n"
+            f"- Entropy chuẩn hóa H(p)/log(8): `{ent_txt}` "
             f"(ngưỡng cảnh báo: `{ood.entropy_threshold:.2f}`)\n\n"
             "Vui lòng không sử dụng kết quả xác suất bên dưới cho ảnh không phải ảnh soi da chuẩn."
         )
     elif ood.is_high_uncertainty:
         st.warning(
             f"**{UNCERTAINTY_WARNING_MESSAGE}**\n\n"
-            f"- Entropy chuẩn hóa H(p)/log(8) = `{ood.normalized_entropy:.3f}` vượt ngưỡng `{ood.entropy_threshold:.2f}`.\n"
+            f"- Entropy chuẩn hóa H(p)/log(8) = `{ent_txt}` vượt ngưỡng `{ood.entropy_threshold:.2f}`.\n"
             f"- Khoảng cách Cosine: `{ood.cosine_distance:.4f}` <= `{ood.cosine_threshold:.4f}`; "
-            f"Mahalanobis: `{ood.maha_distance:.2f}` <= `{ood.maha_threshold:.2f}`."
+            f"Mahalanobis (`{ood.nearest_class_name}`): `{ood.maha_distance:.2f}` <= `{ood.maha_threshold:.2f}`."
         )
     else:
-        ent_txt = f"{ood.normalized_entropy:.3f}" if ood.normalized_entropy is not None else "N/A"
         st.success(
             f"Kiểm định OOD & độ bất định: **Hợp lệ trong phân phối soi da** "
             f"(Cosine `{ood.cosine_distance:.4f}` <= `{ood.cosine_threshold:.4f}`, "
@@ -127,12 +127,12 @@ def _render_referral_flag(prediction: ScreeningPrediction) -> None:
                 margin-bottom: 14px;
             ">
                 <div style="color: #9A3412; font-size: 1.12rem; font-weight: 700;">
-                    KHUYẾN NGHỊ CHUYỂN KHÁM CHUYÊN KHOA DA LIỄU
+                    Khuyến nghị chuyển khám chuyên khoa da liễu
                 </div>
                 <div style="color: #7C2D12; margin-top: 4px; font-size: 0.95rem;">
                     Tổng xác suất nhóm ác tính / tiền ung thư
                     <b>s_refer = P(MEL) + P(BCC) + P(SCC) + P(AK) = {p_ref_pct:.2f}%</b>
-                    vượt ngưỡng đã khóa trên tập validation <b>tau* = {tau_pct:.2f}%</b>
+                    đạt hoặc vượt ngưỡng đã khóa trên tập validation <b>tau* = {tau_pct:.2f}%</b>
                     (mục tiêu độ nhạy >= 90%).
                 </div>
             </div>
@@ -150,7 +150,7 @@ def _render_referral_flag(prediction: ScreeningPrediction) -> None:
                 margin-bottom: 14px;
             ">
                 <div style="color: #065F46; font-size: 1.12rem; font-weight: 700;">
-                    XÁC SUẤT NHÓM CHUYỂN KHÁM DƯỚI NGƯỠNG SÀNG LỌC
+                    Xác suất nhóm chuyển khám dưới ngưỡng sàng lọc
                 </div>
                 <div style="color: #064E3B; margin-top: 4px; font-size: 0.95rem;">
                     Tổng xác suất nhóm chuyển khám <b>s_refer = {p_ref_pct:.2f}%</b>
@@ -365,7 +365,12 @@ def main() -> None:
         else:
             uploaded = st.file_uploader("Chọn ảnh soi da (.jpg, .jpeg, .png)", type=["jpg", "jpeg", "png"])
             if uploaded is not None:
-                selected_rgb = load_rgb_image(Image.open(uploaded))
+                try:
+                    with Image.open(uploaded) as handle:
+                        selected_rgb = load_rgb_image(handle)
+                except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
+                    st.error(f"Không thể đọc tệp ảnh đã tải lên (tệp hỏng, cắt cụt hoặc sai định dạng ảnh): {exc}")
+                    selected_rgb = None
 
         st.divider()
         st.subheader("Siêu dữ liệu lâm sàng (tùy chọn)")
@@ -436,7 +441,7 @@ def main() -> None:
         st.subheader("Tùy chọn suy luận & giải thích")
         use_tta = st.toggle("Bật TTA 4x đối xứng", value=bundle.default_use_tta)
         use_mini_unet_roi = st.toggle(
-            "Bật cắt ROI tự động bằng Mini U-Net (+5đ mở rộng)",
+            "Bật cắt ROI tự động bằng Mini U-Net",
             value=False,
             disabled=bundle.mini_unet is None,
             help="Phân đoạn tổn thương tự động bằng Mini U-Net (MobileNetV2) và cắt vùng biên +15%.",
