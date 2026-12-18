@@ -39,13 +39,13 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run Ruff lint
-        run: ruff check src tests
+        run: ruff check src tests app/streamlit_app.py
 
       - name: Check Ruff formatting
-        run: ruff format --check src tests
+        run: ruff format --check src tests app/streamlit_app.py
 
       - name: Run Mypy type checks
-        run: mypy src
+        run: mypy src app/streamlit_app.py
 
       - name: Run fast pytest suite
         run: pytest -m "not slow"
