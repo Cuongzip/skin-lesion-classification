@@ -1,0 +1,7 @@
+model_or_condition,intervention_site,display_label,n_images,n_mel,n_nv,mean_p_mel,mean_delta_p_mel,median_delta_p_mel,mean_delta_p_mel_nv,mean_delta_p_mel_mel,wilcoxon_p_mel,mean_s_refer,mean_delta_s_refer,wilcoxon_p_refer,mel_sensitivity,malignant_sensitivity,nv_referral_fpr_all,nv_referral_fpr_bcn,nv_referral_fpr_ham,nv_argmax_mel_fpr_all,max_baseline_logit_diff
+Ensemble 4 models (Multimodal),palms/soles,palms/soles (Gốc),92,45,38,0.444538,0.0,0.0,0.0,0.0,,0.615474,0.0,,0.888889,0.903846,0.447368,0.5,0.0,0.368421,0.012483
+Ensemble 4 models (Multimodal),anterior torso,anterior torso,92,45,38,0.339748,-0.104789,-0.082727,-0.084134,-0.126048,8.149781597324954e-17,0.573079,-0.042394,3.815729992126418e-10,0.8,0.826923,0.394737,0.441176,0.0,0.289474,0.012483
+Ensemble 4 models (Multimodal),lower extremity,lower extremity,92,45,38,0.338442,-0.106096,-0.084095,-0.080396,-0.131371,1.1901682669881407e-13,0.592385,-0.023089,7.53524425179969e-06,0.822222,0.846154,0.421053,0.470588,0.0,0.289474,0.012483
+Ensemble 4 models (Multimodal),unknown,unknown,92,45,38,0.293182,-0.151355,-0.123931,-0.139761,-0.174292,8.149781597324954e-17,0.509659,-0.105815,8.149781597324954e-17,0.755556,0.788462,0.315789,0.352941,0.0,0.184211,0.012483
+ConvNeXt-Tiny (Image-only),image_only,ConvNeXt-Tiny (Image-only),92,45,38,0.288018,,,,,,0.578968,,,0.822222,0.846154,0.631579,0.705882,0.0,0.184211,0.012483
+EffNet-B0 (Image-only),image_only,EffNet-B0 (Image-only),92,45,38,0.408242,,,,,,0.618985,,,0.866667,0.884615,0.552632,0.617647,0.0,0.263158,0.012483

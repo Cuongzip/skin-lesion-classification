@@ -1,5 +1,6 @@
 # Raw data, processed images, masks, and cached embeddings
 data/raw/*
+data/raw_unprocessed_test
 data/processed/*
 data/embeddings/*
 *.jpg

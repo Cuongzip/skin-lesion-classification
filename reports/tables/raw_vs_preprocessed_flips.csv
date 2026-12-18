@@ -1,0 +1,6 @@
+image,cluster_id,hospital_source,true_label,pre_pred,raw_pred,pre_p_pred,raw_p_pred,pre_s_refer,raw_s_refer,pre_refer,raw_refer,pre_hair_score,raw_hair_score,hair_gain,max_prob_shift,flip_theme,pre_gradcam_overlap,raw_gradcam_overlap
+ISIC_0026074,HAM_0000968,HAM,BCC,BCC,NV,0.8705,0.9095,0.8886,0.0849,True,False,0.0,0.002053,0.002053,0.8306,Ác tính bị tụt xuống dưới tau* trên ảnh thô,0.00178,0.000948
+ISIC_0014108_downsampled,MSK4_0011121,MSK,MEL,MEL,NV,0.8822,0.8823,0.8899,0.1135,True,False,0.001096,0.013194,0.012098,0.7988,Đảo nhãn MEL giữa ảnh tiền xử lý và ảnh thô,0.671452,0.652052
+ISIC_0073110,BCN_0000811,BCN,VASC,MEL,NV,0.5056,0.5556,0.6187,0.2566,True,False,0.046815,0.182557,0.135742,0.4991,Lông/nhiễu ảnh thô chưa xóa DullRazor,0.365271,0.235557
+ISIC_0030574,HAM_0000195,HAM,BCC,DF,NV,0.899,0.6501,0.0565,0.2955,False,False,0.001256,0.006657,0.005401,0.8968,Dịch chuyển sắc độ mạch máu / sắc tố (BCC/VASC/AK),0.721547,0.575836
+ISIC_0069327,BCN_0001583,BCN,BKL,BKL,MEL,0.6769,0.704,0.2331,0.7174,False,True,0.032984,0.034937,0.001953,0.5341,Lành tính vượt ngưỡng tau* trên ảnh thô,0.851234,0.799732
