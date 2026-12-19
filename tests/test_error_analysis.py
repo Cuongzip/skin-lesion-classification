@@ -9,16 +9,24 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+from numpy.typing import NDArray
 
 from src.config import CLASS_NAMES, CLASS_TO_IDX, MODEL_CARD_DIR, TABLES_DIR
 from src.evaluation.error_analysis import (
     ImageArtifactCues,
+    _plot_artifact_roi_comparison_grid,
+    _plot_group_a_gradcam_grid,
+    _resolve_raw_asset_path,
     build_test_prediction_frame,
     classify_error_taxonomy,
     compute_gradcam_lesion_overlap,
     compute_image_artifact_cues,
     extract_multimodal_tta_visual_features,
+    format_artifact_roi_panel_labels,
+    sanitize_evaluation_lesion_mask,
     score_multimodal_from_cached_features,
+    select_artifact_roi_grid_cases,
+    select_group_a_grid_cases,
     select_stratified_error_cases,
     summarize_test_error_breakdown,
 )
@@ -31,7 +39,7 @@ from src.evaluation.raw_audit import (
 from src.models.multimodal import MultimodalLesionClassifier
 
 
-def _make_synthetic_test_frame(n_rows: int = 80) -> tuple[pd.DataFrame, np.ndarray]:
+def _make_synthetic_test_frame(n_rows: int = 80) -> tuple[pd.DataFrame, NDArray[np.float32]]:
     """Build deterministic synthetic test metadata and logits covering all 8 classes and error modes."""
     rows: list[dict[str, object]] = []
     logits = np.zeros((n_rows, len(CLASS_NAMES)), dtype=np.float32)
@@ -292,3 +300,301 @@ def test_generated_w71_artifacts_if_present() -> None:
             "Công cụ hỗ trợ sàng lọc trên ảnh soi da, chưa kiểm định cho da châu Á, không thay thế chẩn đoán của bác sĩ chuyên khoa."
             in text
         )
+
+
+def test_sanitize_evaluation_lesion_mask_vignette_recovery_and_clean_preservation() -> None:
+    skin_rgb = np.full((224, 224, 3), (190, 160, 145), dtype=np.uint8)
+    vignette_img = skin_rgb.copy()
+    vignette_img[:40, :40] = 5
+    vignette_img[:40, -40:] = 5
+    vignette_img[-40:, :40] = 5
+    vignette_img[-40:, -40:] = 5
+    vignette_img[82:142, 82:142] = (70, 42, 34)
+
+    true_center = np.zeros((224, 224), dtype=np.uint8)
+    true_center[82:142, 82:142] = 1
+
+    # Case (a): mask stuck strictly on dark corners with zero central coverage.
+    corrupted_mask = np.zeros((224, 224), dtype=np.uint8)
+    corrupted_mask[:36, :36] = 1
+    corrupted_mask[:36, -36:] = 1
+    corrupted_mask[-36:, :36] = 1
+    corrupted_mask[-36:, -36:] = 1
+
+    sanitized = sanitize_evaluation_lesion_mask(vignette_img, corrupted_mask)
+    assert int(sanitized[:40, :40].sum()) == 0
+    assert int(sanitized[-40:, -40:].sum()) == 0
+    center_iou = float((sanitized & true_center).sum()) / float((sanitized | true_center).sum())
+    assert center_iou > 0.75
+
+    center_hm = np.zeros((224, 224), dtype=np.float32)
+    center_hm[86:138, 86:138] = 1.0
+    assert compute_gradcam_lesion_overlap(center_hm, corrupted_mask) == pytest.approx(0.0)
+    assert compute_gradcam_lesion_overlap(center_hm, sanitized) >= 0.85
+    assert compute_gradcam_lesion_overlap(center_hm, corrupted_mask, image_rgb=vignette_img) >= 0.85
+    assert np.array_equal(sanitize_evaluation_lesion_mask(vignette_img, sanitized), sanitized)
+
+    # Case (b): clean dark central melanoma mask must remain completely intact.
+    dark_mel_img = skin_rgb.copy()
+    dark_mel_img[72:152, 72:152] = (15, 10, 10)
+    clean_mask = np.zeros((224, 224), dtype=np.uint8)
+    clean_mask[72:152, 72:152] = 1
+    assert np.array_equal(sanitize_evaluation_lesion_mask(dark_mel_img, clean_mask), clean_mask)
+
+    dark_mel_with_corners = dark_mel_img.copy()
+    dark_mel_with_corners[:36, :36] = 5
+    dark_mel_with_corners[-36:, -36:] = 5
+    assert np.array_equal(sanitize_evaluation_lesion_mask(dark_mel_with_corners, clean_mask), clean_mask)
+
+    # Case (c): mixed mask containing both dark corners and central lesion strips corners only.
+    mixed_mask = np.maximum(corrupted_mask, true_center)
+    stripped = sanitize_evaluation_lesion_mask(vignette_img, mixed_mask)
+    assert int(stripped[:40, :40].sum()) == 0
+    assert float(stripped[82:142, 82:142].mean()) >= 0.95
+
+
+def test_stratified_group_a_grid_selection_includes_missed_and_rescued(tmp_path: Path) -> None:
+    rows: list[dict[str, object]] = []
+    for idx in range(16):
+        is_rescued = 8 <= idx < 12
+        is_non_mel = idx >= 12
+        rows.append(
+            {
+                "case_rank": idx + 1,
+                "clinical_priority_group": "Group_A",
+                "subgroup_detail": (
+                    "MEL_argmax_benign_rescued"
+                    if is_rescued
+                    else ("NonMEL_malignant_FN" if is_non_mel else "MEL_true_FN")
+                ),
+                "image": f"ISIC_{1000 + idx:07d}",
+                "hospital_source": ["HAM", "BCN", "MSK", "Unknown_Source"][idx % 4],
+                "true_label": "BCC" if is_non_mel else "MEL",
+                "pred_label": "NV",
+                "p_pred": 0.90 - idx * 0.02,
+                "s_refer": 0.34 if is_rescued else 0.05 + idx * 0.01,
+                "rescued_by_referral": is_rescued,
+                "gradcam_lesion_overlap": 0.72,
+                "gradcam_border_focus_ratio": 0.03,
+            }
+        )
+    rows.append(
+        {
+            "case_rank": 17,
+            "clinical_priority_group": "Group_B",
+            "subgroup_detail": "Benign_high_conf_malignant_FP",
+            "image": "ISIC_9999999",
+            "hospital_source": "BCN",
+            "true_label": "NV",
+            "pred_label": "MEL",
+            "p_pred": 0.95,
+            "s_refer": 0.96,
+            "rescued_by_referral": False,
+            "gradcam_lesion_overlap": 0.80,
+            "gradcam_border_focus_ratio": 0.04,
+        }
+    )
+    audit_df = pd.DataFrame(rows)
+
+    selected = select_group_a_grid_cases(audit_df, max_cases=8)
+    assert len(selected) == 8
+    assert (selected["clinical_priority_group"] == "Group_A").all()
+    assert int((~selected["rescued_by_referral"]).sum()) == 4
+    assert int(selected["rescued_by_referral"].sum()) == 4
+    assert selected["image"].nunique() == 8
+
+    dummy_tile = np.full((64, 64, 3), 150, dtype=np.uint8)
+    overlays = {str(img): (dummy_tile, dummy_tile) for img in selected["image"]}
+    out_fig = _plot_group_a_gradcam_grid(audit_df, overlays, tmp_path / "group_a.png", dpi=72)
+    assert out_fig.is_file() and out_fig.stat().st_size > 0
+
+
+def test_artifact_roi_grid_selection_and_vietnamese_labels(tmp_path: Path) -> None:
+    audit_df = pd.DataFrame(
+        [
+            {
+                "case_rank": 1,
+                "clinical_priority_group": "Group_A",
+                "subgroup_detail": "MEL_true_FN",
+                "image": "ISIC_0000001",
+                "true_label": "MEL",
+                "full_pred": "NV",
+                "roi_pred": "NV",
+                "gradcam_lesion_overlap": 0.55,
+                "roi_gradcam_lesion_overlap": 0.65,
+                "roi_used_fallback": True,
+                "dark_corner_ratio": 0.01,
+                "border_touch_ratio": 0.10,
+                "hair_score": 0.001,
+                "ruler_score": 0.0,
+                "ink_marker_score": 0.014,
+                "glare_score": 0.0,
+                "primary_taxonomy_category": "extrinsic_artifact",
+            },
+            {
+                "case_rank": 2,
+                "clinical_priority_group": "Group_B",
+                "subgroup_detail": "Benign_high_conf_malignant_FP",
+                "image": "ISIC_0000002",
+                "true_label": "NV",
+                "full_pred": "MEL",
+                "roi_pred": "MEL",
+                "gradcam_lesion_overlap": 0.20,
+                "roi_gradcam_lesion_overlap": 0.37,
+                "roi_used_fallback": False,
+                "dark_corner_ratio": 0.0,
+                "border_touch_ratio": 0.15,
+                "hair_score": 0.004,
+                "ruler_score": 0.0,
+                "ink_marker_score": 0.092,
+                "glare_score": 0.0,
+                "primary_taxonomy_category": "extrinsic_artifact",
+            },
+            {
+                "case_rank": 3,
+                "clinical_priority_group": "Group_B",
+                "subgroup_detail": "Benign_high_conf_malignant_FP",
+                "image": "ISIC_0000003",
+                "true_label": "BKL",
+                "full_pred": "MEL",
+                "roi_pred": "MEL",
+                "gradcam_lesion_overlap": 0.60,
+                "roi_gradcam_lesion_overlap": 0.62,
+                "roi_used_fallback": False,
+                "dark_corner_ratio": 0.95,
+                "border_touch_ratio": 0.50,
+                "hair_score": 0.001,
+                "ruler_score": 0.0,
+                "ink_marker_score": 0.0,
+                "glare_score": 0.0,
+                "primary_taxonomy_category": "small_or_border_lesion",
+            },
+            {
+                "case_rank": 4,
+                "clinical_priority_group": "Group_C",
+                "subgroup_detail": "Intra_malignant_confusion",
+                "image": "ISIC_0000004",
+                "true_label": "MEL",
+                "full_pred": "BCC",
+                "roi_pred": "BCC",
+                "gradcam_lesion_overlap": 0.91,
+                "roi_gradcam_lesion_overlap": 0.92,
+                "roi_used_fallback": False,
+                "dark_corner_ratio": 0.0,
+                "border_touch_ratio": 0.0,
+                "hair_score": 0.030,
+                "ruler_score": 0.023,
+                "ink_marker_score": 0.0,
+                "glare_score": 0.0,
+                "primary_taxonomy_category": "blur_glare_or_hair",
+            },
+            {
+                "case_rank": 5,
+                "clinical_priority_group": "Correct_artifact_control",
+                "subgroup_detail": "Correct_border_or_dark_corner",
+                "image": "ISIC_0000005",
+                "true_label": "MEL",
+                "full_pred": "MEL",
+                "roi_pred": "MEL",
+                "gradcam_lesion_overlap": 0.68,
+                "roi_gradcam_lesion_overlap": 0.68,
+                "roi_used_fallback": False,
+                "dark_corner_ratio": 0.99,
+                "border_touch_ratio": 0.45,
+                "hair_score": 0.012,
+                "ruler_score": 0.0,
+                "ink_marker_score": 0.005,
+                "glare_score": 0.04,
+                "primary_taxonomy_category": "small_or_border_lesion",
+            },
+            {
+                "case_rank": 6,
+                "clinical_priority_group": "Correct_artifact_control",
+                "subgroup_detail": "Correct_hair_or_ruler",
+                "image": "ISIC_0000006",
+                "true_label": "MEL",
+                "full_pred": "MEL",
+                "roi_pred": "MEL",
+                "gradcam_lesion_overlap": 0.95,
+                "roi_gradcam_lesion_overlap": 0.95,
+                "roi_used_fallback": False,
+                "dark_corner_ratio": 0.0,
+                "border_touch_ratio": 0.19,
+                "hair_score": 0.056,
+                "ruler_score": 0.161,
+                "ink_marker_score": 0.001,
+                "glare_score": 0.10,
+                "primary_taxonomy_category": "extrinsic_artifact",
+            },
+            {
+                "case_rank": 7,
+                "clinical_priority_group": "Correct_artifact_control",
+                "subgroup_detail": "Correct_ink_or_glare",
+                "image": "ISIC_0000007",
+                "true_label": "NV",
+                "full_pred": "NV",
+                "roi_pred": "NV",
+                "gradcam_lesion_overlap": 0.74,
+                "roi_gradcam_lesion_overlap": 0.79,
+                "roi_used_fallback": False,
+                "dark_corner_ratio": 0.0,
+                "border_touch_ratio": 0.0,
+                "hair_score": 0.003,
+                "ruler_score": 0.0,
+                "ink_marker_score": 0.073,
+                "glare_score": 0.0,
+                "primary_taxonomy_category": "extrinsic_artifact",
+            },
+        ]
+    )
+
+    chosen = select_artifact_roi_grid_cases(audit_df, max_rows=6)
+    assert len(chosen) == 6
+    assert chosen["image"].nunique() == 6
+    err_sub = chosen.loc[chosen["clinical_priority_group"] != "Correct_artifact_control"]
+    ctrl_sub = chosen.loc[chosen["clinical_priority_group"] == "Correct_artifact_control"]
+    assert len(err_sub) == 3 and len(ctrl_sub) == 3
+    expected_buckets = {"dark_border", "hair_or_ruler", "surgical_ink"}
+    assert set(err_sub["artifact_display_bucket"]) == expected_buckets
+    assert set(ctrl_sub["artifact_display_bucket"]) == expected_buckets
+
+    rendered_all: list[str] = []
+    for _, row in chosen.iterrows():
+        rendered_all.extend(format_artifact_roi_panel_labels(row.to_dict()))
+    combined_text = "\n".join(rendered_all)
+
+    for banned in (
+        "extrinsic_artifact",
+        "small_or_border_lesion",
+        "blur_glare_or_hair",
+        "atypical_morphology",
+        "Correct_",
+        "Fallback full",
+    ):
+        assert banned not in combined_text
+
+    assert "Sai: viền đen ống kính" in combined_text
+    assert "Sai: lông dày / thước đo" in combined_text
+    assert "Sai: vết mực phẫu thuật" in combined_text
+    assert "Đúng: vết mực phẫu thuật" in combined_text
+    assert "Cắt ROI Mini U-Net" in combined_text
+    assert "Giữ toàn ảnh" in format_artifact_roi_panel_labels(audit_df.iloc[0].to_dict())
+
+    dummy_tile = np.full((64, 64, 3), 150, dtype=np.uint8)
+    tiles = {str(img): (dummy_tile, dummy_tile, dummy_tile, dummy_tile) for img in chosen["image"]}
+    out_fig = _plot_artifact_roi_comparison_grid(audit_df, tiles, tmp_path / "artifact_roi.png", dpi=72)
+    assert out_fig.is_file() and out_fig.stat().st_size > 0
+
+
+def test_resolve_raw_asset_path_accepts_relative_and_blocks_traversal(tmp_path: Path) -> None:
+    img_file = tmp_path / "images" / "test" / "MEL" / "x.jpg"
+    img_file.parent.mkdir(parents=True, exist_ok=True)
+    img_file.write_bytes(b"img")
+
+    assert _resolve_raw_asset_path("images/test/MEL/x.jpg", raw_dir=tmp_path) == img_file.resolve()
+
+    with pytest.raises(ValueError):
+        _resolve_raw_asset_path("../escape.jpg", raw_dir=tmp_path)
+
+    with pytest.raises(ValueError):
+        _resolve_raw_asset_path(img_file.resolve(), raw_dir=tmp_path)

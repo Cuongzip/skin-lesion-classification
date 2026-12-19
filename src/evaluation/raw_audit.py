@@ -53,7 +53,12 @@ from src.evaluation.calibration import (
     load_calibration_temp_json,
     load_h4_logits_npz,
 )
-from src.evaluation.error_analysis import compute_gradcam_lesion_overlap, compute_image_artifact_cues
+from src.evaluation.error_analysis import (
+    _resolve_raw_asset_path,
+    compute_gradcam_lesion_overlap,
+    compute_image_artifact_cues,
+    sanitize_evaluation_lesion_mask,
+)
 from src.evaluation.evaluate_test import DEFAULT_TEST_LOGITS_PATH
 from src.evaluation.gradcam import compute_gradcam_for_rgb
 from src.evaluation.metrics import (
@@ -544,9 +549,12 @@ def _select_five_flip_pairs(
 
     candidates: list[dict[str, Any]] = []
     for idx in flip_indices:
-        row = paired_df.iloc[int(idx)]
-        pre_cues = compute_image_artifact_cues(pre_imgs[int(idx)], gt_masks[int(idx)])
-        raw_cues = compute_image_artifact_cues(raw_imgs[int(idx)], gt_masks[int(idx)])
+        pos = int(idx)
+        row = paired_df.iloc[pos]
+        pre_mask = sanitize_evaluation_lesion_mask(pre_imgs[pos], gt_masks[pos])
+        raw_mask = sanitize_evaluation_lesion_mask(raw_imgs[pos], pre_mask)
+        pre_cues = compute_image_artifact_cues(pre_imgs[pos], pre_mask, sanitize_mask=False)
+        raw_cues = compute_image_artifact_cues(raw_imgs[pos], raw_mask, sanitize_mask=False)
         true_lbl = str(row["label"])
         pre_lbl = CLASS_NAMES[int(pre_pred[int(idx)])]
         raw_lbl = CLASS_NAMES[int(raw_pred[int(idx)])]
@@ -847,9 +855,9 @@ def run_paired_raw_vs_preprocessed_audit(
 
     unproc_root = Path(raw_unprocessed_dir)
     for idx, row in enumerate(paired_df.itertuples(index=False)):
-        with Image.open(resolve_relative_path(str(row.image_path), root=raw_dir)) as im_pre:
+        with Image.open(_resolve_raw_asset_path(str(row.image_path), raw_dir=raw_dir)) as im_pre:
             pre_imgs.append(np.ascontiguousarray(np.asarray(im_pre.convert("RGB"), dtype=np.uint8)))
-        with Image.open(resolve_relative_path(str(row.mask_path), root=raw_dir)) as mk_h:
+        with Image.open(_resolve_raw_asset_path(str(row.mask_path), raw_dir=raw_dir)) as mk_h:
             gt_masks.append(np.ascontiguousarray((np.asarray(mk_h.convert("L"), dtype=np.uint8) > 0).astype(np.uint8)))
         raw_file = unproc_root / str(manifest_df.iloc[idx]["raw_filename"])
         with Image.open(raw_file) as im_raw:
@@ -944,8 +952,10 @@ def run_paired_raw_vs_preprocessed_audit(
                 temperature=temperature,
                 device=run_device,
             )
-            pre_ov = compute_gradcam_lesion_overlap(pre_cam.heatmap, gt_masks[pos])
-            raw_ov = compute_gradcam_lesion_overlap(raw_cam.heatmap, gt_masks[pos])
+            pre_eval_mask = sanitize_evaluation_lesion_mask(pre_imgs[pos], gt_masks[pos])
+            raw_eval_mask = sanitize_evaluation_lesion_mask(raw_imgs[pos], pre_eval_mask)
+            pre_ov = compute_gradcam_lesion_overlap(pre_cam.heatmap, pre_eval_mask)
+            raw_ov = compute_gradcam_lesion_overlap(raw_cam.heatmap, raw_eval_mask)
             pre_overlaps.append(round(pre_ov, 6))
             raw_overlaps.append(round(raw_ov, 6))
             flip_tiles.append((pre_imgs[pos], pre_cam.overlay_rgb, raw_imgs[pos], raw_cam.overlay_rgb))

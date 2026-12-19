@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, cast
@@ -93,6 +93,23 @@ PALMS_SOLES_INTERVENTIONS: Final[tuple[tuple[str, str], ...]] = (
     ("lower extremity", "lower extremity"),
     ("unknown", "unknown"),
 )
+ARTIFACT_BUCKET_LABELS_VI: Final[dict[str, str]] = {
+    "dark_border": "viền đen ống kính",
+    "hair_or_ruler": "lông dày / thước đo",
+    "surgical_ink": "vết mực phẫu thuật",
+}
+SHORT_TAXONOMY_LABELS_VI: Final[dict[str, str]] = {
+    "small_or_border_lesion": "tổn thương nhỏ / viền đen",
+    "blur_glare_or_hair": "mờ / lóa gel / lông dày",
+    "atypical_morphology": "hình thái không điển hình",
+    "extrinsic_artifact": "nhiễu ngoại lai",
+}
+CONTROL_SUBGROUP_LABELS_VI: Final[dict[str, str]] = {
+    "Correct_border_or_dark_corner": "viền đen ống kính",
+    "Correct_hair_or_ruler": "lông dày / thước đo",
+    "Correct_ink_or_glare": "vết mực phẫu thuật / lóa gel",
+    "Correct_artifact_extra": "nhiễu ngoại lai",
+}
 
 
 @dataclass(frozen=True)
@@ -405,9 +422,200 @@ def select_stratified_error_cases(
     return out_df
 
 
+def _detect_dark_vignette_mask(image_rgb: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    """Detect border-connected circular dark lens vignette without touching dark central lesions."""
+    h, w = image_rgb.shape[:2]
+    max_ch = np.max(image_rgb, axis=2)
+    dark_seed = (max_ch < 45).astype(np.uint8)
+    _num_labels, lbls = cv2.connectedComponents(dark_seed, connectivity=8)
+    border_labels = (
+        set(np.unique(lbls[0, :]))
+        | set(np.unique(lbls[-1, :]))
+        | set(np.unique(lbls[:, 0]))
+        | set(np.unique(lbls[:, -1]))
+    )
+    border_labels.discard(0)
+    if not border_labels:
+        return np.zeros((h, w), dtype=np.uint8)
+
+    vignette = np.isin(lbls, list(border_labels)).astype(np.uint8)
+    # Include the narrow anti-aliased lens-rim transition touching the border-connected dark frame.
+    k_rim = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    near_vig = cv2.dilate(vignette, k_rim, iterations=1)
+    vignette = np.where((near_vig > 0) & (max_ch < 85), 1, vignette).astype(np.uint8)
+    k_pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    return np.asarray(cv2.dilate(vignette, k_pad, iterations=1), dtype=np.uint8)
+
+
+def _fast_masked_blur(
+    field: NDArray[np.float32],
+    weight: NDArray[np.float32],
+    *,
+    sigma: float = 32.0,
+) -> NDArray[np.float32]:
+    """Normalized Gaussian convolution at 1/4 scale for fast radial illumination detrending."""
+    h, w = field.shape
+    sh, sw = max(16, h // 4), max(16, w // 4)
+    f_small = cv2.resize(field * weight, (sw, sh), interpolation=cv2.INTER_AREA)
+    w_small = cv2.resize(weight, (sw, sh), interpolation=cv2.INTER_AREA)
+    s_sig = max(2.0, sigma / 4.0)
+    num = cv2.GaussianBlur(f_small, (0, 0), s_sig)
+    den = np.maximum(cv2.GaussianBlur(w_small, (0, 0), s_sig), 1e-4)
+    return np.asarray(cv2.resize(num / den, (w, h), interpolation=cv2.INTER_LINEAR), dtype=np.float32)
+
+
+def _resegment_interior_lesion(
+    image_rgb: NDArray[np.uint8],
+    valid_aperture: NDArray[np.uint8],
+) -> NDArray[np.uint8]:
+    """Recover the primary interior lesion mask inside the bright non-vignette aperture."""
+    h, w = image_rgb.shape[:2]
+    total = float(h * w)
+    dist_ap = cv2.distanceTransform(valid_aperture, cv2.DIST_L2, 5)
+    max_d = float(dist_ap.max())
+    if max_d < 5.0:
+        return np.zeros((h, w), dtype=np.uint8)
+
+    rim_margin = min(9.0, max(3.0, 0.09 * max_d))
+    inner_ap = (dist_ap >= rim_margin).astype(np.uint8)
+    if int(inner_ap.sum()) < int(0.05 * total):
+        inner_ap = valid_aperture
+
+    hsv = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2HSV)
+    ink_px = (hsv[:, :, 0] >= 105) & (hsv[:, :, 0] <= 165) & (hsv[:, :, 1] >= 65) & (hsv[:, :, 2] >= 35)
+    glare_px = (hsv[:, :, 2] > 235) & (hsv[:, :, 1] < 35)
+    valid_bool = (inner_ap > 0) & (~ink_px) & (~glare_px)
+    if int(valid_bool.sum()) < int(0.03 * total):
+        valid_bool = inner_ap > 0
+
+    lab = cv2.cvtColor(cv2.GaussianBlur(image_rgb, (5, 5), 0), cv2.COLOR_RGB2LAB).astype(np.float32)
+    w_ap = valid_bool.astype(np.float32)
+    bg_l = _fast_masked_blur(lab[:, :, 0], w_ap, sigma=32.0)
+    bg_a = _fast_masked_blur(lab[:, :, 1], w_ap, sigma=32.0)
+    bg_b = _fast_masked_blur(lab[:, :, 2], w_ap, sigma=32.0)
+
+    l_vals = lab[:, :, 0][valid_bool]
+    bright_skin = valid_bool & (lab[:, :, 0] >= float(np.percentile(l_vals, 55)))
+    if int(bright_skin.sum()) < 25:
+        bright_skin = valid_bool
+    g_l = float(np.median(lab[:, :, 0][bright_skin]))
+    g_a = float(np.median(lab[:, :, 1][bright_skin]))
+    g_b = float(np.median(lab[:, :, 2][bright_skin]))
+
+    local_score = np.hypot(
+        np.maximum(bg_l - lab[:, :, 0], 0.0),
+        1.2 * np.hypot(lab[:, :, 1] - bg_a, lab[:, :, 2] - bg_b),
+    )
+    global_score = np.hypot(
+        np.maximum(g_l - lab[:, :, 0], 0.0),
+        1.2 * np.hypot(lab[:, :, 1] - g_a, lab[:, :, 2] - g_b),
+    )
+
+    bh, bw = max(2, int(round(h * 0.06))), max(2, int(round(w * 0.06)))
+    frame_in = np.zeros((h, w), dtype=bool)
+    frame_in[bh : h - bh, bw : w - bw] = True
+    cand_bool = valid_bool & frame_in
+    if int(cand_bool.sum()) < int(0.03 * total):
+        cand_bool = valid_bool
+
+    score = np.where(cand_bool, 0.65 * local_score + 0.35 * global_score, 0.0)
+    vals = score[cand_bool]
+    if vals.size == 0 or float(vals.max() - vals.min()) < 1e-4:
+        return np.zeros((h, w), dtype=np.uint8)
+
+    lo, hi = float(np.percentile(vals, 8)), float(np.percentile(vals, 93))
+    if hi - lo < 1e-4:
+        lo, hi = float(vals.min()), float(vals.max())
+    u8 = np.clip((score - lo) / max(hi - lo, 1e-4) * 255.0, 0, 255).astype(np.uint8)
+    otsu_thr, _ = cv2.threshold(u8[cand_bool], 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    thr = max(int(round(otsu_thr * 0.80)), 25)
+    seg = ((u8 >= thr) & cand_bool).astype(np.uint8)
+
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    seg = np.asarray(cv2.morphologyEx(seg, cv2.MORPH_OPEN, k5), dtype=np.uint8)
+    # Close slightly wider gaps to bridge specular glare holes inside pigmented lesions.
+    seg = np.asarray(cv2.morphologyEx(seg, cv2.MORPH_CLOSE, k9), dtype=np.uint8)
+
+    nl, lbls, stats, centroids = cv2.connectedComponentsWithStats(seg, connectivity=8)
+    if nl <= 1:
+        return seg
+    ys, xs = np.where(inner_ap > 0)
+    acx, acy = float(xs.mean()), float(ys.mean())
+    best_lbl = 0
+    best_val = -1.0
+    for k in range(1, nl):
+        area = float(stats[k, cv2.CC_STAT_AREA])
+        if area < 0.008 * total:
+            continue
+        dr = np.hypot(float(centroids[k, 0]) - acx, float(centroids[k, 1]) - acy) / max(max_d, 1.0)
+        val = area * np.exp(-2.0 * dr)
+        if val > best_val:
+            best_val = val
+            best_lbl = k
+    if best_lbl == 0:
+        best_lbl = int(np.argmax(stats[1:, cv2.CC_STAT_AREA])) + 1
+
+    out = np.asarray(lbls == best_lbl, dtype=np.uint8)
+    cnts, _ = cv2.findContours(out, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros_like(out, dtype=np.uint8)
+    cv2.drawContours(filled, cnts, -1, 1, thickness=cv2.FILLED)
+    return np.asarray(filled, dtype=np.uint8)
+
+
+def sanitize_evaluation_lesion_mask(
+    image_rgb: NDArray[np.uint8],
+    raw_mask: NDArray[np.uint8],
+) -> NDArray[np.uint8]:
+    """Strip dark lens-vignette artifacts from evaluation masks and recover degenerate interior lesions."""
+    if image_rgb.ndim != 3 or image_rgb.shape[2] != 3 or image_rgb.dtype != np.uint8:
+        raise ValueError(f"Expected (H, W, 3) uint8 RGB image, got shape={image_rgb.shape}, dtype={image_rgb.dtype}.")
+    mask_u8 = (np.asarray(raw_mask) > 0).astype(np.uint8)
+    if mask_u8.shape != image_rgb.shape[:2]:
+        raise ValueError(f"mask shape {mask_u8.shape} does not match image shape {image_rgb.shape[:2]}.")
+
+    h, w = image_rgb.shape[:2]
+    total = float(h * w)
+    vignette = _detect_dark_vignette_mask(image_rgb)
+    valid_ap = (1 - vignette).astype(np.uint8)
+    vig_ratio = float(vignette.sum()) / total
+    raw_sum = float(mask_u8.sum())
+    raw_ratio = raw_sum / total
+
+    # Keep valid non-vignette masks untouched so clean dark central lesions retain exact IoU = 1.0.
+    if vig_ratio < 0.005:
+        if 0.01 <= raw_ratio <= 0.92:
+            return mask_u8
+        reseg = _resegment_interior_lesion(image_rgb, np.ones((h, w), dtype=np.uint8))
+        return reseg if float(reseg.sum()) / total >= 0.01 else mask_u8
+
+    cleaned = (mask_u8 & valid_ap).astype(np.uint8)
+    clean_sum = float(cleaned.sum())
+    removed_frac = (raw_sum - clean_sum) / max(raw_sum, 1.0)
+    clean_ratio = clean_sum / total
+    ap_area = max(float(valid_ap.sum()), 1.0)
+    ap_fill = clean_sum / ap_area
+
+    if clean_ratio < 0.01 or ap_fill > 0.90 or (removed_frac >= 0.45 and clean_ratio < 0.04):
+        reseg = _resegment_interior_lesion(image_rgb, valid_ap)
+        if float(reseg.sum()) / total >= 0.01:
+            return reseg
+    if removed_frac > 0.05:
+        k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        opened = np.asarray(cv2.morphologyEx(cleaned, cv2.MORPH_OPEN, k5), dtype=np.uint8)
+        if float(opened.sum()) / total >= 0.01 and float(opened.sum()) / ap_area <= 0.90:
+            return opened
+        reseg = _resegment_interior_lesion(image_rgb, valid_ap)
+        if float(reseg.sum()) / total >= 0.01:
+            return reseg
+    return mask_u8
+
+
 def compute_image_artifact_cues(
     image_rgb: NDArray[np.uint8],
     binary_mask: NDArray[np.uint8],
+    *,
+    sanitize_mask: bool = True,
 ) -> ImageArtifactCues:
     """Measure quantitative lesion-size, border, dark-corner, hair, ruler, glare, blur, and ink cues."""
     if image_rgb.ndim != 3 or image_rgb.shape[2] != 3 or image_rgb.dtype != np.uint8:
@@ -415,6 +623,8 @@ def compute_image_artifact_cues(
     mask_u8 = (np.asarray(binary_mask) > 0).astype(np.uint8)
     if mask_u8.shape != image_rgb.shape[:2]:
         raise ValueError(f"mask shape {mask_u8.shape} does not match image shape {image_rgb.shape[:2]}.")
+    if sanitize_mask:
+        mask_u8 = sanitize_evaluation_lesion_mask(image_rgb, mask_u8)
 
     h, w = image_rgb.shape[:2]
     total_px = float(h * w)
@@ -476,10 +686,13 @@ def compute_gradcam_lesion_overlap(
     binary_mask: NDArray[np.uint8],
     *,
     dilation_px: int = 11,
+    image_rgb: NDArray[np.uint8] | None = None,
 ) -> float:
     """Measure fraction of positive Grad-CAM attribution inside lesion + perilesional border."""
     hm = np.maximum(np.asarray(heatmap, dtype=np.float64), 0.0)
     mask_u8 = (np.asarray(binary_mask) > 0).astype(np.uint8)
+    if image_rgb is not None:
+        mask_u8 = sanitize_evaluation_lesion_mask(image_rgb, mask_u8)
     if hm.shape != mask_u8.shape:
         mask_u8 = np.asarray(
             cv2.resize(mask_u8, (hm.shape[1], hm.shape[0]), interpolation=cv2.INTER_NEAREST),
@@ -578,6 +791,23 @@ def classify_error_taxonomy(
     return category, TAXONOMY_LABELS_VI[category], note_vi
 
 
+def _resolve_raw_asset_path(relative_path: str | Path, *, raw_dir: Path) -> Path:
+    """Resolve raw image/mask paths strictly inside raw_dir or its linked images/masks subdir."""
+    if isinstance(relative_path, str) and not relative_path.strip():
+        raise ValueError("Expected a non-empty relative path.")
+    candidate = Path(relative_path)
+    if candidate.is_absolute() or candidate.drive or candidate.root or ".." in candidate.parts:
+        raise ValueError(f"Expected a safe path relative to {raw_dir}, got: {candidate}")
+    try:
+        return resolve_relative_path(candidate, root=raw_dir)
+    except ValueError:
+        if len(candidate.parts) >= 2 and candidate.parts[0] in {"images", "masks"}:
+            subdir = raw_dir / candidate.parts[0]
+            if subdir.exists():
+                return resolve_relative_path(Path(*candidate.parts[1:]), root=subdir)
+        raise
+
+
 def _select_correct_artifact_cases(
     pred_df: pd.DataFrame,
     *,
@@ -593,13 +823,14 @@ def _select_correct_artifact_cases(
     sampled = correct_df.sort_values(["p_pred", "image"], ascending=[False, True]).head(240).copy()
     cue_rows: list[dict[str, Any]] = []
     for row in sampled.itertuples(index=False):
-        img_path = resolve_relative_path(str(row.image_path), root=raw_dir)
-        mask_path = resolve_relative_path(str(row.mask_path), root=raw_dir)
+        img_path = _resolve_raw_asset_path(str(row.image_path), raw_dir=raw_dir)
+        mask_path = _resolve_raw_asset_path(str(row.mask_path), raw_dir=raw_dir)
         with Image.open(img_path) as im_h:
-            rgb = np.asarray(im_h.convert("RGB"), dtype=np.uint8)
+            rgb = np.ascontiguousarray(np.asarray(im_h.convert("RGB"), dtype=np.uint8))
         with Image.open(mask_path) as mk_h:
-            mask = (np.asarray(mk_h.convert("L"), dtype=np.uint8) > 0).astype(np.uint8)
-        cues = compute_image_artifact_cues(rgb, mask)
+            raw_mask = np.ascontiguousarray((np.asarray(mk_h.convert("L"), dtype=np.uint8) > 0).astype(np.uint8))
+        eval_mask = sanitize_evaluation_lesion_mask(rgb, raw_mask)
+        cues = compute_image_artifact_cues(rgb, eval_mask, sanitize_mask=False)
         row_dict = cast(dict[str, Any], row._asdict())
         row_dict.update(
             {
@@ -777,6 +1008,41 @@ def _plot_taxonomy_summary(
     return target
 
 
+def select_group_a_grid_cases(
+    audit_df: pd.DataFrame,
+    *,
+    max_cases: int = 8,
+) -> pd.DataFrame:
+    """Select stratified Group A rows balancing missed referral FNs and tau*-rescued MEL cases."""
+    if max_cases < 1:
+        raise ValueError(f"max_cases must be >= 1, got {max_cases}.")
+
+    group_a = audit_df.loc[audit_df["clinical_priority_group"] == "Group_A"].copy()
+    if "case_rank" in group_a.columns:
+        group_a = group_a.sort_values("case_rank", ascending=True)
+    if group_a.empty or len(group_a) <= max_cases:
+        return group_a.reset_index(drop=True)
+
+    rescued_mask = group_a["rescued_by_referral"].astype(bool)
+    rescued_df = group_a.loc[rescued_mask]
+    mel_fn_df = group_a.loc[(~rescued_mask) & (group_a["true_label"].astype(str) == "MEL")]
+    other_fn_df = group_a.loc[(~rescued_mask) & (group_a["true_label"].astype(str) != "MEL")]
+
+    n_rescued = min(len(rescued_df), max_cases // 2)
+    n_fn = max_cases - n_rescued
+
+    fn_parts: list[pd.DataFrame] = [mel_fn_df.head(n_fn)]
+    fn_taken = len(fn_parts[0])
+    if fn_taken < n_fn:
+        fn_parts.append(other_fn_df.head(n_fn - fn_taken))
+
+    selected = pd.concat([*fn_parts, rescued_df.head(n_rescued)], ignore_index=False)
+    if len(selected) < min(max_cases, len(group_a)):
+        remaining = group_a.loc[~group_a.index.isin(selected.index)]
+        selected = pd.concat([selected, remaining.head(max_cases - len(selected))], ignore_index=False)
+    return selected.reset_index(drop=True)
+
+
 def _plot_group_a_gradcam_grid(
     audit_df: pd.DataFrame,
     overlays: dict[str, tuple[NDArray[np.uint8], NDArray[np.uint8]]],
@@ -789,7 +1055,7 @@ def _plot_group_a_gradcam_grid(
     target = Path(output_path)
     ensure_dir(target.parent)
 
-    group_a = audit_df.loc[audit_df["clinical_priority_group"] == "Group_A"].head(max_cases)
+    group_a = select_group_a_grid_cases(audit_df, max_cases=max_cases)
     n_items = len(group_a)
     ncols_pairs = 2
     nrows = max(1, int(np.ceil(n_items / ncols_pairs)))
@@ -836,16 +1102,166 @@ def _plot_group_a_gradcam_grid(
         ax_cam.set_xticks([])
         ax_cam.set_yticks([])
 
-    fig.suptitle(
-        "Kiểm định Grad-CAM nhóm ưu tiên A: ca MEL lọt ngưỡng và ca được cứu bởi tau*",
-        fontsize=11.4,
-        fontweight="bold",
-        y=0.995,
+    all_mel = bool(group_a.empty or (group_a["true_label"].astype(str) == "MEL").all())
+    title_str = (
+        "Kiểm định Grad-CAM nhóm ưu tiên A: ca MEL lọt ngưỡng và ca được cứu bởi tau*"
+        if all_mel
+        else "Kiểm định Grad-CAM nhóm ưu tiên A: ca ác tính lọt ngưỡng và ca MEL được cứu bởi tau*"
     )
+    fig.suptitle(title_str, fontsize=11.4, fontweight="bold", y=0.995)
     plt.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))
     fig.savefig(target, dpi=dpi, bbox_inches="tight", facecolor="white")
     plt.close(fig)
     return target
+
+
+def _pick_artifact_cohort_rows(
+    cohort_df: pd.DataFrame,
+    *,
+    is_control: bool,
+    limit: int,
+    used_images: set[str],
+) -> list[dict[str, Any]]:
+    """Select stratified rows covering dark border, hair/ruler, and surgical ink within one cohort."""
+    if limit <= 0 or cohort_df.empty:
+        return []
+
+    work = cohort_df.copy()
+    if "case_rank" not in work.columns:
+        work["case_rank"] = np.arange(1, len(work) + 1)
+    work = work.sort_values("case_rank", ascending=True)
+    work["_hr"] = work["hair_score"].astype(float) + 0.5 * work["ruler_score"].astype(float)
+
+    if is_control:
+        bucket_specs: tuple[tuple[str, pd.DataFrame, pd.DataFrame], ...] = (
+            (
+                "dark_border",
+                work.loc[work["subgroup_detail"] == "Correct_border_or_dark_corner"].sort_values(
+                    ["dark_corner_ratio", "border_touch_ratio", "case_rank"], ascending=[False, False, True]
+                ),
+                work.sort_values(["dark_corner_ratio", "case_rank"], ascending=[False, True]),
+            ),
+            (
+                "hair_or_ruler",
+                work.loc[work["subgroup_detail"] == "Correct_hair_or_ruler"].sort_values(
+                    ["_hr", "case_rank"], ascending=[False, True]
+                ),
+                work.sort_values(["_hr", "case_rank"], ascending=[False, True]),
+            ),
+            (
+                "surgical_ink",
+                work.loc[work["subgroup_detail"] == "Correct_ink_or_glare"].sort_values(
+                    ["ink_marker_score", "glare_score", "case_rank"], ascending=[False, False, True]
+                ),
+                work.sort_values(["ink_marker_score", "case_rank"], ascending=[False, True]),
+            ),
+        )
+    else:
+        bucket_specs = (
+            (
+                "dark_border",
+                work.loc[work["dark_corner_ratio"] >= 0.12].sort_values(
+                    ["dark_corner_ratio", "border_touch_ratio", "case_rank"], ascending=[False, False, True]
+                ),
+                work.sort_values(
+                    ["dark_corner_ratio", "border_touch_ratio", "case_rank"], ascending=[False, False, True]
+                ),
+            ),
+            (
+                "hair_or_ruler",
+                work.loc[(work["hair_score"] >= 0.015) | (work["ruler_score"] >= 0.02)].sort_values(
+                    ["_hr", "case_rank"], ascending=[False, True]
+                ),
+                work.sort_values(["_hr", "case_rank"], ascending=[False, True]),
+            ),
+            (
+                "surgical_ink",
+                work.loc[work["ink_marker_score"] >= 0.008].sort_values(
+                    ["ink_marker_score", "glare_score", "case_rank"], ascending=[False, False, True]
+                ),
+                work.sort_values(["ink_marker_score", "case_rank"], ascending=[False, True]),
+            ),
+        )
+
+    chosen: list[dict[str, Any]] = []
+    for bucket_name, primary_df, fallback_df in bucket_specs:
+        if len(chosen) >= limit:
+            break
+        picked_row: dict[str, Any] | None = None
+        for cand_df in (primary_df, fallback_df):
+            for row in cand_df.drop(columns=["_hr"]).itertuples(index=False):
+                img_id = str(row.image)
+                if img_id in used_images:
+                    continue
+                used_images.add(img_id)
+                picked_row = cast(dict[str, Any], row._asdict())
+                picked_row["artifact_display_bucket"] = bucket_name
+                break
+            if picked_row is not None:
+                break
+        if picked_row is not None:
+            chosen.append(picked_row)
+
+    if len(chosen) < limit:
+        for row in work.drop(columns=["_hr"]).itertuples(index=False):
+            if len(chosen) >= limit:
+                break
+            img_id = str(row.image)
+            if img_id in used_images:
+                continue
+            used_images.add(img_id)
+            extra = cast(dict[str, Any], row._asdict())
+            extra["artifact_display_bucket"] = ""
+            chosen.append(extra)
+    return chosen
+
+
+def select_artifact_roi_grid_cases(
+    audit_df: pd.DataFrame,
+    *,
+    max_rows: int = 6,
+) -> pd.DataFrame:
+    """Select stratified error and control rows spanning dark border, hair/ruler, and surgical ink."""
+    if max_rows < 1:
+        raise ValueError(f"max_rows must be >= 1, got {max_rows}.")
+
+    errors_df = audit_df.loc[audit_df["clinical_priority_group"] != "Correct_artifact_control"]
+    controls_df = audit_df.loc[audit_df["clinical_priority_group"] == "Correct_artifact_control"]
+
+    n_err = max_rows // 2
+    n_ctrl = max_rows - n_err
+    used_images: set[str] = set()
+    err_rows = _pick_artifact_cohort_rows(errors_df, is_control=False, limit=n_err, used_images=used_images)
+    ctrl_rows = _pick_artifact_cohort_rows(controls_df, is_control=True, limit=n_ctrl, used_images=used_images)
+
+    combined = [*err_rows, *ctrl_rows]
+    if len(combined) < max_rows:
+        rem = _pick_artifact_cohort_rows(
+            audit_df, is_control=False, limit=max_rows - len(combined), used_images=used_images
+        )
+        combined.extend(rem)
+    return pd.DataFrame(combined).head(max_rows).reset_index(drop=True)
+
+
+def format_artifact_roi_panel_labels(row: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """Format 4 natural Vietnamese panel footers without raw code identifiers or fallback jargon."""
+    is_ctrl = str(row["clinical_priority_group"]) == "Correct_artifact_control"
+    bucket = str(row.get("artifact_display_bucket", "")).strip()
+    if bucket in ARTIFACT_BUCKET_LABELS_VI:
+        artifact_vi = ARTIFACT_BUCKET_LABELS_VI[bucket]
+    elif is_ctrl:
+        artifact_vi = CONTROL_SUBGROUP_LABELS_VI.get(str(row.get("subgroup_detail", "")), "nhiễu ngoại lai")
+    else:
+        artifact_vi = SHORT_TAXONOMY_LABELS_VI.get(str(row.get("primary_taxonomy_category", "")), "nhiễu ngoại lai")
+
+    status = f"{'Đúng' if is_ctrl else 'Sai'}: {artifact_vi}"
+    roi_status = "Giữ toàn ảnh" if bool(row["roi_used_fallback"]) else "Cắt ROI Mini U-Net"
+    return (
+        f"{row['image']} | Nhãn: {row['true_label']} | {status}",
+        f"Ảnh đầy đủ: {row['full_pred']} | Phủ tổn thương: {float(row['gradcam_lesion_overlap']):.1%}",
+        roi_status,
+        f"ROI: {row['roi_pred']} | Phủ tổn thương: {float(row['roi_gradcam_lesion_overlap']):.1%}",
+    )
 
 
 def _plot_artifact_roi_comparison_grid(
@@ -860,28 +1276,16 @@ def _plot_artifact_roi_comparison_grid(
     target = Path(output_path)
     ensure_dir(target.parent)
 
-    artifact_errors = audit_df.loc[
-        (audit_df["clinical_priority_group"] != "Correct_artifact_control")
-        & (
-            audit_df["primary_taxonomy_category"].isin(
-                ["extrinsic_artifact", "small_or_border_lesion", "blur_glare_or_hair"]
-            )
-        )
-    ].head(max_rows // 2)
-    correct_ctrl = audit_df.loc[audit_df["clinical_priority_group"] == "Correct_artifact_control"].head(
-        max_rows - len(artifact_errors)
-    )
-    chosen = pd.concat([artifact_errors, correct_ctrl], ignore_index=True).head(max_rows)
-
+    chosen = select_artifact_roi_grid_cases(audit_df, max_rows=max_rows)
     nrows = max(1, len(chosen))
     fig, axes = plt.subplots(nrows, 4, figsize=(13.2, 3.05 * nrows), dpi=dpi)
     axes_2d = np.atleast_2d(axes).reshape(nrows, 4)
 
     col_headers = [
-        "Ảnh gốc (Full 224x224)",
+        "Ảnh gốc (224x224)",
         "Grad-CAM ảnh đầy đủ",
-        "ROI Mini U-Net (+15% biên)",
-        "Grad-CAM trên ROI",
+        "Vùng cắt ROI Mini U-Net (+15% biên)",
+        "Grad-CAM trên vùng ROI",
     ]
     for c_idx, h_title in enumerate(col_headers):
         axes_2d[0, c_idx].set_title(h_title, fontsize=9.8, fontweight="bold", pad=8)
@@ -892,14 +1296,7 @@ def _plot_artifact_roi_comparison_grid(
         orig_rgb, full_cam, roi_rgb, roi_cam = tiles[img_id]
         imgs = (orig_rgb, full_cam, roi_rgb, roi_cam)
 
-        is_ctrl = str(row["clinical_priority_group"]) == "Correct_artifact_control"
-        status = "Đúng + nhiễu" if is_ctrl else f"Sai ({row['primary_taxonomy_category']})"
-        footers = [
-            f"{img_id} | True={row['true_label']} | {status}",
-            f"Pred={row['full_pred']} | Phủ tổn thương={row['gradcam_lesion_overlap']:.1%}",
-            "Fallback full" if bool(row["roi_used_fallback"]) else "Đã cắt ROI",
-            f"ROI Pred={row['roi_pred']} | Phủ tổn thương={row['roi_gradcam_lesion_overlap']:.1%}",
-        ]
+        footers = format_artifact_roi_panel_labels(row.to_dict())
         for c_idx in range(4):
             ax = axes_2d[r_idx, c_idx]
             ax.imshow(imgs[c_idx])
@@ -908,7 +1305,7 @@ def _plot_artifact_roi_comparison_grid(
             ax.set_yticks([])
 
     fig.suptitle(
-        "So sánh Grad-CAM ảnh đầy đủ và cắt ROI Mini U-Net trên ca có thước đo, viền đen, lông và mực",
+        "So sánh Grad-CAM ảnh đầy đủ và cắt ROI Mini U-Net trên ca có viền đen, lông/thước đo và vết mực",
         fontsize=11.4,
         fontweight="bold",
         y=0.995,
@@ -966,15 +1363,16 @@ def run_gradcam_and_roi_audit(
     for idx in range(len(combined)):
         row = combined.iloc[idx]
         img_id = str(row["image"])
-        img_path = resolve_relative_path(str(row["image_path"]), root=raw_dir)
-        mask_path = resolve_relative_path(str(row["mask_path"]), root=raw_dir)
+        img_path = _resolve_raw_asset_path(str(row["image_path"]), raw_dir=raw_dir)
+        mask_path = _resolve_raw_asset_path(str(row["mask_path"]), raw_dir=raw_dir)
 
         with Image.open(img_path) as im_h:
             rgb = np.ascontiguousarray(np.asarray(im_h.convert("RGB"), dtype=np.uint8))
         with Image.open(mask_path) as mk_h:
-            gt_mask = np.ascontiguousarray((np.asarray(mk_h.convert("L"), dtype=np.uint8) > 0).astype(np.uint8))
+            raw_gt_mask = np.ascontiguousarray((np.asarray(mk_h.convert("L"), dtype=np.uint8) > 0).astype(np.uint8))
 
-        cues = compute_image_artifact_cues(rgb, gt_mask)
+        gt_mask = sanitize_evaluation_lesion_mask(rgb, raw_gt_mask)
+        cues = compute_image_artifact_cues(rgb, gt_mask, sanitize_mask=False)
         meta_vec = np.ascontiguousarray(meta_matrix[idx], dtype=np.float32) if is_multimodal else None
 
         full_cam = compute_gradcam_for_rgb(
@@ -1019,8 +1417,9 @@ def run_gradcam_and_roi_audit(
             tau_star=float(row["tau_star"]),
         )
         if not is_error_case:
+            ctrl_label = CONTROL_SUBGROUP_LABELS_VI.get(str(row["subgroup_detail"]), "nhiễu ngoại lai")
             note_vi = (
-                f"Ca đúng {row['true_label']} có nhiễu ({row['subgroup_detail']}); "
+                f"Ca đúng {row['true_label']} có {ctrl_label}; "
                 f"Grad-CAM đầy đủ phủ tổn thương {full_overlap:.1%}, ROI phủ {roi_overlap:.1%}."
             )
 
@@ -1229,10 +1628,12 @@ def run_palms_soles_counterfactual_audit(
     images_rgb: list[NDArray[np.uint8]] = []
     gt_masks: list[NDArray[np.uint8]] = []
     for row in ps_df.itertuples(index=False):
-        with Image.open(resolve_relative_path(str(row.image_path), root=raw_dir)) as im_h:
-            images_rgb.append(np.ascontiguousarray(np.asarray(im_h.convert("RGB"), dtype=np.uint8)))
-        with Image.open(resolve_relative_path(str(row.mask_path), root=raw_dir)) as mk_h:
-            gt_masks.append(np.ascontiguousarray((np.asarray(mk_h.convert("L"), dtype=np.uint8) > 0).astype(np.uint8)))
+        with Image.open(_resolve_raw_asset_path(str(row.image_path), raw_dir=raw_dir)) as im_h:
+            img_rgb = np.ascontiguousarray(np.asarray(im_h.convert("RGB"), dtype=np.uint8))
+        with Image.open(_resolve_raw_asset_path(str(row.mask_path), raw_dir=raw_dir)) as mk_h:
+            raw_mk = np.ascontiguousarray((np.asarray(mk_h.convert("L"), dtype=np.uint8) > 0).astype(np.uint8))
+        images_rgb.append(img_rgb)
+        gt_masks.append(sanitize_evaluation_lesion_mask(img_rgb, raw_mk))
 
     raw_ckpts = [str(p) for p in cal_cfg["checkpoints"]]
     raw_weights = [float(w) for w in cal_cfg["weights"]]
@@ -1489,6 +1890,14 @@ def run_palms_soles_counterfactual_audit(
                 device=run_device,
             )
             overlap = compute_gradcam_lesion_overlap(cam_res.heatmap, gt_masks[pos])
+            logger.info(
+                "Palms/soles Grad-CAM tile (%s): %s | orig P(MEL)=%.4f | torso P(MEL)=%.4f | overlap=%.4f",
+                tag,
+                ps_df.iloc[pos]["image"],
+                base_p_mel[pos],
+                probs_by_site["anterior torso"][pos, mel_idx],
+                overlap,
+            )
             ax_img.imshow(cam_res.overlay_rgb)
             ax_img.set_title(
                 f"{ps_df.iloc[pos]['image']} | {tag} ({ps_sources[pos]})",
