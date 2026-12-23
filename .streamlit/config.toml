@@ -1,0 +1,50 @@
+[theme]
+base = "light"
+primaryColor = "#18181B"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#FAFAFA"
+textColor = "#18181B"
+linkColor = "#18181B"
+borderColor = "#E4E4E7"
+codeBackgroundColor = "#F4F4F5"
+codeTextColor = "#18181B"
+redColor = "#B91C1C"
+orangeColor = "#B91C1C"
+yellowColor = "#52525B"
+greenColor = "#3F3F46"
+blueColor = "#18181B"
+grayColor = "#52525B"
+chartCategoricalColors = ["#B91C1C", "#71717A", "#3F3F46", "#52525B", "#A1A1AA", "#18181B"]
+dataframeHeaderBackgroundColor = "#F4F4F5"
+dataframeHeaderTextColor = "#18181B"
+dataframeBorderColor = "#E4E4E7"
+font = "'IBM Plex Sans':https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
+headingFont = "'IBM Plex Sans':https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@500;600;700&display=swap"
+codeFont = "'IBM Plex Mono':https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&display=swap"
+baseFontSize = 14
+baseRadius = "4px"
+buttonRadius = "4px"
+headingFontSizes = ["1.375rem", "1.05rem", "0.95rem", "0.9rem", "0.85rem", "0.8rem"]
+headingFontWeights = [600, 600, 600, 500, 500, 500]
+metricValueFontSize = "1.25rem"
+metricValueFontWeight = 600
+linkUnderline = false
+paddingTop = "1rem"
+paddingBottom = "2rem"
+showSidebarBorder = true
+showWidgetBorder = true
+
+[theme.sidebar]
+backgroundColor = "#F4F4F5"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#18181B"
+borderColor = "#E4E4E7"
+primaryColor = "#18181B"
+linkColor = "#18181B"
+codeBackgroundColor = "#E4E4E7"
+codeTextColor = "#18181B"
+paddingTop = "1rem"
+paddingBottom = "1.25rem"
+
+[client]
+toolbarMode = "minimal"

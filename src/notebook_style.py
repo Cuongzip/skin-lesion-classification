@@ -420,6 +420,7 @@ def style_table(
     if not hide_index:
         styler = styler.format_index(escape="html", axis=0)
 
+    # Lock light surface and dark ink on every selector so dark-mode notebook themes keep readable contrast.
     styles: list[dict[str, Any]] = [
         {
             "selector": "",
@@ -429,6 +430,8 @@ def style_table(
                 ("font-size", "13px"),
                 ("line-height", "1.45"),
                 ("margin", "0.5em 0 1.0em 0"),
+                ("background-color", "#FFFFFF"),
+                ("color", "#0F172A"),
             ],
         },
         {
@@ -438,8 +441,9 @@ def style_table(
                 ("text-align", "left"),
                 ("font-weight", "600"),
                 ("font-size", "13.5px"),
+                ("background-color", "#FFFFFF"),
                 ("color", "#0F172A"),
-                ("padding", "0 0 6px 0"),
+                ("padding", "6px 10px"),
             ],
         },
         {
@@ -454,8 +458,28 @@ def style_table(
             ],
         },
         {
+            "selector": "tbody tr",
+            "props": [
+                ("background-color", "#FFFFFF"),
+                ("color", "#0F172A"),
+            ],
+        },
+        {
+            "selector": "tbody th",
+            "props": [
+                ("background-color", "inherit"),
+                ("color", "#0F172A"),
+                ("font-weight", "600"),
+                ("padding", "6px 10px"),
+                ("border-bottom", "1px solid #E2E8F0"),
+                ("vertical-align", "top"),
+            ],
+        },
+        {
             "selector": "tbody td",
             "props": [
+                ("background-color", "inherit"),
+                ("color", "#0F172A"),
                 ("padding", "6px 10px"),
                 ("border-bottom", "1px solid #E2E8F0"),
                 ("vertical-align", "top"),
@@ -463,10 +487,17 @@ def style_table(
         },
         {
             "selector": "tbody tr:nth-child(even)",
-            "props": [("background-color", "#F8FAFC")],
+            "props": [
+                ("background-color", "#F8FAFC"),
+                ("color", "#0F172A"),
+            ],
         },
         {
             "selector": "tbody tr:last-child td",
+            "props": [("border-bottom", "1.5px solid #334155")],
+        },
+        {
+            "selector": "tbody tr:last-child th",
             "props": [("border-bottom", "1.5px solid #334155")],
         },
     ]
