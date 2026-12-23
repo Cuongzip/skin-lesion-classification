@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import html
+import inspect
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 from PIL import Image, UnidentifiedImageError
@@ -25,6 +28,7 @@ from src.app_inference import (  # noqa: E402
     SITE_DISPLAY_TO_VALUE,
     LoadedScreeningBundle,
     ScreeningPrediction,
+    build_probability_bar_figure,
     draw_mask_contour_overlay,
     load_rgb_image,
     load_sample_cases,
@@ -128,6 +132,73 @@ def _get_cached_sample_cases() -> dict[str, Any] | None:
         return load_sample_cases()
     except FileNotFoundError:
         return None
+
+
+def _supports_kwarg(func: Any, name: str) -> bool:
+    try:
+        return name in inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _open_expander(label: str, *, expanded: bool = False) -> Any:
+    kwargs: dict[str, Any] = {"expanded": expanded}
+    if _supports_kwarg(st.expander, "type"):
+        kwargs["type"] = "compact"
+    return st.expander(label, **kwargs)
+
+
+def _render_image(image: Any, *, alt: str, width: str = "stretch") -> None:
+    kwargs: dict[str, Any] = {"width": width}
+    if _supports_kwarg(st.image, "alt"):
+        kwargs["alt"] = alt
+    st.image(image, **kwargs)
+
+
+def _render_table(df: pd.DataFrame, *, alt: str) -> None:
+    try:
+        params = inspect.signature(st.table).parameters
+    except (TypeError, ValueError):
+        params = {}  # type: ignore[assignment]
+    kwargs: dict[str, Any] = {"border": "horizontal"}
+    if "hide_index" in params:
+        kwargs["hide_index"] = True
+    if "width" in params:
+        kwargs["width"] = "stretch"
+    if "alt" in params:
+        kwargs["alt"] = alt
+    st.table(df, **kwargs)
+
+
+def _open_loading_slot(*, height: int) -> Any:
+    skeleton_fn = getattr(st, "skeleton", None)
+    if callable(skeleton_fn):
+        return skeleton_fn(height=height)
+    return contextlib.nullcontext()
+
+
+def _render_two_column_pair(render_left: Callable[[], None], render_right: Callable[[], None]) -> None:
+    grid_fn = getattr(st, "grid", None)
+    if callable(grid_fn):
+        layout = grid_fn(2, min_column_width=340, gap="large")
+        with layout.cell():
+            render_left()
+        with layout.cell():
+            render_right()
+        return
+    col_left, col_right = st.columns(2, gap="large")
+    with col_left:
+        render_left()
+    with col_right:
+        render_right()
+
+
+def _has_gradcam_signal(heatmap: Any) -> bool:
+    """Match src/evaluation/gradcam.py positive attribution mass check before quoting border ratio."""
+    hm = np.asarray(heatmap, dtype=np.float64)
+    if hm.ndim != 2 or hm.size == 0 or not np.isfinite(hm).all():
+        return False
+    return float(np.maximum(hm, 0.0).sum()) > 1e-12
 
 
 def _inject_scoped_optical_styles() -> None:
@@ -297,7 +368,7 @@ def _render_context_strip(
             color: {_MUTED};
             padding-bottom: 12px;
             border-bottom: 1px solid {_BORDER};
-            margin: -6px 0 16px 0;
+            margin: 0 0 16px 0;
         ">
             {joined}
         </div>
@@ -309,14 +380,15 @@ def _render_clinical_disclaimer() -> None:
     escaped = html.escape(CLINICAL_DISCLAIMER_VI)
     st.html(
         f"""
-        <footer role="note" style="
-            border-top: 1px solid {_BORDER};
-            margin-top: 24px;
-            padding-top: 10px;
+        <aside role="note" style="
+            border-left: 3px solid {_BORDER_STRONG};
+            border-bottom: 1px solid {_BORDER};
+            padding: 6px 0 10px 12px;
+            margin: -6px 0 16px 0;
             color: {_MUTED};
-            font-size: 0.78rem;
-            line-height: 1.5;
-        ">{escaped}</footer>
+            font-size: 0.8rem;
+            line-height: 1.45;
+        ">{escaped}</aside>
         """
     )
 
@@ -633,54 +705,47 @@ def _render_visual_panel(
                     roi_cap = "Ảnh đầy đủ" if prediction.roi_result.used_fallback else "ROI (+15% biên)"
                     col1, col2, col3 = st.columns(3, gap="small")
                     with col1:
-                        st.image(
+                        _render_image(
                             contour_img,
                             alt="Ảnh soi da gốc có phủ đường viền phân đoạn tổn thương từ Mini U-Net",
-                            width="stretch",
                         )
                         _render_optical_image_label("Viền tổn thương")
                     with col2:
-                        st.image(
+                        _render_image(
                             prediction.effective_rgb,
                             alt=f"Ảnh đầu vào sau bước xử lý Mini U-Net: {roi_cap.lower()}",
-                            width="stretch",
                         )
                         _render_optical_image_label(roi_cap)
                     with col3:
-                        st.image(
+                        _render_image(
                             prediction.gradcam.overlay_rgb,
                             alt=f"Bản đồ nhiệt Grad-CAM lớp {target_cls} chồng trên ảnh vùng tổn thương",
-                            width="stretch",
                         )
                         _render_optical_image_label(f"Grad-CAM {target_cls}")
                 else:
                     col1, col2 = st.columns(2, gap="small")
                     with col1:
-                        st.image(
+                        _render_image(
                             prediction.input_rgb,
                             alt="Ảnh soi da đầu vào dùng cho phân tích sàng lọc",
-                            width="stretch",
                         )
                         _render_optical_image_label("Ảnh soi da đầu vào")
                     with col2:
-                        st.image(
+                        _render_image(
                             prediction.gradcam.overlay_rgb,
                             alt=f"Bản đồ nhiệt Grad-CAM làm nổi bật vùng ảnh hưởng đến dự đoán lớp {target_cls}",
-                            width="stretch",
                         )
                         _render_optical_image_label(f"Grad-CAM lớp {target_cls}")
             elif active_view == "Ảnh gốc":
-                st.image(
+                _render_image(
                     prediction.input_rgb,
                     alt="Ảnh soi da gốc phóng lớn để kiểm tra chi tiết tổn thương",
-                    width="stretch",
                 )
                 _render_optical_image_label("Ảnh soi da gốc")
             elif active_view == "Grad-CAM":
-                st.image(
+                _render_image(
                     prediction.gradcam.overlay_rgb,
                     alt=f"Bản đồ nhiệt Grad-CAM lớp {target_cls} phóng lớn",
-                    width="stretch",
                 )
                 _render_optical_image_label(f"Grad-CAM lớp {target_cls}")
             elif has_roi and prediction.roi_result is not None and prediction.roi_mask is not None:
@@ -688,23 +753,30 @@ def _render_visual_panel(
                 roi_cap = "Ảnh đầy đủ" if prediction.roi_result.used_fallback else "ROI (+15% biên)"
                 col1, col2 = st.columns(2, gap="small")
                 with col1:
-                    st.image(
+                    _render_image(
                         contour_img,
                         alt="Ảnh soi da gốc có đường viền mặt nạ phân đoạn tổn thương",
-                        width="stretch",
                     )
                     _render_optical_image_label("Viền phân đoạn Mini U-Net")
                 with col2:
-                    st.image(
+                    _render_image(
                         prediction.effective_rgb,
                         alt=f"Ảnh cắt theo vùng tổn thương: {roi_cap.lower()}",
-                        width="stretch",
                     )
                     _render_optical_image_label(roi_cap)
 
             _render_gradcam_scale_legend()
 
-    if border_pct >= _BORDER_FOCUS_WARN_PCT:
+    has_signal = _has_gradcam_signal(prediction.gradcam.heatmap)
+    if not has_signal:
+        st.html(
+            f"""
+            <div style="font-size: 0.8rem; color: {_MUTED}; margin-top: 10px;">
+                Bản đồ Grad-CAM không có tín hiệu dương; không tính tỷ lệ chú ý vùng viền.
+            </div>
+            """
+        )
+    elif border_pct >= _BORDER_FOCUS_WARN_PCT:
         st.html(
             f"""
             <div role="alert" style="
@@ -719,7 +791,7 @@ def _render_visual_panel(
                 <strong style="color: {_DANGER_TEXT};">Cảnh báo chú ý vùng viền</strong>
                 <span style="font-family: {_MONO_FONT}; font-variant-numeric: tabular-nums; color: {_INK}; font-weight: 600;">
                     ({border_pct:.1f}%)</span>:
-                vùng chú ý Grad-CAM tập trung cao ở mép ảnh, cần kiểm tra nhiễu viền tối, thước đo hoặc tóc.
+                tỷ lệ tín hiệu Grad-CAM ở dải viền 15% cao, cần kiểm tra nhiễu viền tối, thước đo hoặc tóc.
             </div>
             """
         )
@@ -727,10 +799,9 @@ def _render_visual_panel(
         st.html(
             f"""
             <div style="font-size: 0.8rem; color: {_MUTED}; margin-top: 10px;">
-                Chú ý vùng viền:
+                Tỷ lệ tín hiệu Grad-CAM ở dải viền 15%:
                 <span style="font-family: {_MONO_FONT}; font-variant-numeric: tabular-nums; color: {_INK}; font-weight: 500;">
-                    {border_pct:.1f}%</span>
-                (tập trung trong vùng tổn thương).
+                    {border_pct:.1f}%</span>.
             </div>
             """
         )
@@ -754,7 +825,12 @@ def _render_visual_panel(
         )
 
 
-def _render_probability_echarts(prediction: ScreeningPrediction, *, key_suffix: str) -> None:
+def _render_probability_echarts(
+    prediction: ScreeningPrediction,
+    *,
+    echarts_fn: Any,
+    key_suffix: str,
+) -> None:
     order = sorted(range(len(CLASS_NAMES)), key=lambda i: float(prediction.calibrated_probs[i]))
     y_labels = [_COMPACT_CLASS_NAMES_VI[CLASS_NAMES[i]] for i in order]
     bar_items: list[dict[str, Any]] = []
@@ -852,15 +928,44 @@ def _render_probability_echarts(prediction: ScreeningPrediction, *, key_suffix: 
             }
         ],
     }
-    st.echarts_chart(
-        option,
-        height=264,
-        key=f"prob_chart_{key_suffix}",
-        alt=(
+    echarts_kwargs: dict[str, Any] = {
+        "height": 264,
+        "key": f"prob_chart_{key_suffix}",
+    }
+    if _supports_kwarg(echarts_fn, "alt"):
+        echarts_kwargs["alt"] = (
             f"Xác suất hiệu chỉnh 8 lớp tổn thương da, cao nhất là {top1_cls} ({top1_prob * 100.0:.2f}%), "
             f"tổng xác suất nhóm chuyển khám {prediction.p_refer * 100.0:.2f}% so với ngưỡng khóa {prediction.tau_star * 100.0:.2f}%"
-        ),
+        )
+    echarts_fn(option, **echarts_kwargs)
+
+
+def _render_probability_chart(prediction: ScreeningPrediction, *, key_suffix: str) -> None:
+    echarts_fn = getattr(st, "echarts_chart", None)
+    if callable(echarts_fn):
+        _render_probability_echarts(prediction, echarts_fn=echarts_fn, key_suffix=key_suffix)
+        return
+
+    # Matplotlib fallback keeps calibrated 8-class bars functional on Streamlit 1.51-1.63.
+    import matplotlib.pyplot as plt
+
+    top1_cls, top1_prob = prediction.top3[0]
+    fig = build_probability_bar_figure(
+        prediction.calibrated_probs,
+        temperature=prediction.temperature,
+        tau_star=prediction.tau_star,
+        p_refer=prediction.p_refer,
     )
+    pyplot_kwargs: dict[str, Any] = {"width": "stretch"}
+    if _supports_kwarg(st.pyplot, "alt"):
+        pyplot_kwargs["alt"] = (
+            f"Xác suất hiệu chỉnh 8 lớp tổn thương da, cao nhất là {top1_cls} ({top1_prob * 100.0:.2f}%), "
+            f"tổng xác suất nhóm chuyển khám {prediction.p_refer * 100.0:.2f}% so với ngưỡng khóa {prediction.tau_star * 100.0:.2f}%"
+        )
+    try:
+        st.pyplot(fig, **pyplot_kwargs)
+    finally:
+        plt.close(fig)
 
 
 def _render_probability_panel(prediction: ScreeningPrediction, *, key_suffix: str) -> None:
@@ -942,7 +1047,7 @@ def _render_probability_panel(prediction: ScreeningPrediction, *, key_suffix: st
         )
 
     st.html(f"<div>{''.join(rows_html)}</div>")
-    _render_probability_echarts(prediction, key_suffix=key_suffix)
+    _render_probability_chart(prediction, key_suffix=key_suffix)
 
 
 def _mono_span(text: str) -> str:
@@ -962,11 +1067,8 @@ def _render_audit_content(bundle: LoadedScreeningBundle, prediction: ScreeningPr
             for idx in order
         ]
     )
-    st.table(
+    _render_table(
         prob_df,
-        border="horizontal",
-        hide_index=True,
-        width="stretch",
         alt="Bảng xác suất hiệu chỉnh nhiệt độ đầy đủ cho 8 lớp tổn thương da",
     )
 
@@ -1038,11 +1140,11 @@ def _render_audit_and_reference_expanders(
 ) -> None:
     st.html(f'<div style="border-top: 1px solid {_BORDER}; margin: 18px 0 10px 0;"></div>')
 
-    with st.expander("Bảng xác suất chi tiết 8 lớp và thông số kỹ thuật", expanded=False, type="compact"):
+    with _open_expander("Bảng xác suất chi tiết 8 lớp và thông số kỹ thuật", expanded=False):
         _render_audit_content(bundle, prediction)
 
     if selected_case is not None:
-        with st.expander("Thông tin tham chiếu ca kiểm chứng (tập test)", expanded=False, type="compact"):
+        with _open_expander("Thông tin tham chiếu ca kiểm chứng (tập test)", expanded=False):
             _render_reference_content(selected_case)
 
 
@@ -1062,15 +1164,14 @@ def _render_results(
         _render_ood_hold_card(prediction)
         col_img, _ = st.columns([1.0, 1.4], gap="large")
         with col_img, st.container(key="optical_stage_ood", border=False):
-            st.image(
+            _render_image(
                 prediction.input_rgb,
                 alt="Ảnh đầu vào không giống ảnh soi da chuẩn và đã bị bộ kiểm định OOD gắn cờ",
-                width="stretch",
             )
             _render_optical_image_label("Ảnh đầu vào bị gắn cờ OOD")
 
         st.html(f'<div style="border-top: 1px solid {_BORDER}; margin: 18px 0 10px 0;"></div>')
-        with st.expander("Xem đầu ra thô (chỉ kiểm chứng OOD, không dùng lâm sàng)", expanded=False, type="compact"):
+        with _open_expander("Xem đầu ra thô (chỉ kiểm chứng OOD, không dùng lâm sàng)", expanded=False):
             st.html(
                 f"""
                 <div style="font-size: 0.8rem; color: {_MUTED}; margin-bottom: 10px;">
@@ -1083,16 +1184,15 @@ def _render_results(
                 </div>
                 """
             )
-            raw_grid = st.grid(2, min_column_width=340, gap="large")
-            with raw_grid.cell():
-                _render_visual_panel(
+            _render_two_column_pair(
+                lambda: _render_visual_panel(
                     prediction,
                     toolbar_key="optical_toolbar_ood_raw",
                     stage_key="optical_stage_ood_raw",
                     view_mode_key="optical_view_mode_ood_raw",
-                )
-            with raw_grid.cell():
-                _render_probability_panel(prediction, key_suffix=f"ood_{key_suffix}")
+                ),
+                lambda: _render_probability_panel(prediction, key_suffix=f"ood_{key_suffix}"),
+            )
             st.html(f'<div style="border-top: 1px solid {_BORDER}; margin: 16px 0 8px 0;"></div>')
             _render_audit_content(bundle, prediction)
             if selected_case is not None:
@@ -1102,16 +1202,15 @@ def _render_results(
 
     _render_verdict_hero(prediction, min_sensitivity_target=bundle.min_sensitivity_target)
 
-    main_grid = st.grid(2, min_column_width=340, gap="large")
-    with main_grid.cell():
-        _render_visual_panel(
+    _render_two_column_pair(
+        lambda: _render_visual_panel(
             prediction,
             toolbar_key="optical_toolbar_main",
             stage_key="optical_stage_main",
             view_mode_key="optical_view_mode_main",
-        )
-    with main_grid.cell():
-        _render_probability_panel(prediction, key_suffix=key_suffix)
+        ),
+        lambda: _render_probability_panel(prediction, key_suffix=key_suffix),
+    )
 
     _render_audit_and_reference_expanders(bundle, prediction, selected_case=selected_case)
 
@@ -1127,6 +1226,8 @@ def main() -> None:
     _inject_scoped_optical_styles()
 
     st.title("Sàng lọc tổn thương da từ ảnh soi da", anchor=False)
+    # Render the mandatory disclaimer once above model loading, inputs, and inference outputs.
+    _render_clinical_disclaimer()
 
     try:
         bundle = _get_cached_bundle()
@@ -1137,7 +1238,6 @@ def main() -> None:
             "`convnext_multimodal_best.pt`, `effb0_multimodal_best.pt`, `w3_3_effb0_weighted_sampler.pt`, "
             "`resnet50_multimodal_best.pt`, `ood_detector.npz` và `mini_unet.pt` theo hướng dẫn trong `README.md`."
         )
-        _render_clinical_disclaimer()
         return
 
     for warn_msg in bundle.warnings:
@@ -1254,7 +1354,7 @@ def main() -> None:
             site_input = _validate_canonical_meta(_SITE_CLEAN_LABELS[chosen_site_lbl], SITE_DISPLAY_TO_VALUE)
 
         st.space("small")
-        with st.expander("Tùy chọn phân tích nâng cao", expanded=False, type="compact"):
+        with _open_expander("Tùy chọn phân tích nâng cao", expanded=False):
             use_tta = st.toggle("Bật TTA 4x đối xứng", value=bundle.default_use_tta, key="opt_use_tta")
             use_mini_unet_roi = st.toggle(
                 "Cắt ROI (Mini U-Net)",
@@ -1278,7 +1378,7 @@ def main() -> None:
         _render_sidebar_footer(bundle)
 
     if input_mode == "Tải ảnh":
-        st.html(f'<div style="border-top: 1px solid {_BORDER}; margin: -4px 0 18px 0;"></div>')
+        st.html(f'<div style="border-top: 1px solid {_BORDER}; margin: 0 0 18px 0;"></div>')
         # Keep the uploader in a fixed column slot so uploading does not unmount and reset state.
         col_up, _ = st.columns([1.2, 1.0], gap="large")
         with col_up:
@@ -1306,7 +1406,7 @@ def main() -> None:
         )
 
     if selected_rgb is not None:
-        with st.skeleton(height=480):
+        with _open_loading_slot(height=480):
             with st.spinner("Đang phân tích ảnh soi da, tính Grad-CAM và kiểm định OOD..."):
                 prediction = predict_single_image(
                     bundle,
@@ -1325,8 +1425,6 @@ def main() -> None:
                 source_label=source_label,
                 key_suffix=case_key_suffix,
             )
-
-    _render_clinical_disclaimer()
 
 
 if __name__ == "__main__":
