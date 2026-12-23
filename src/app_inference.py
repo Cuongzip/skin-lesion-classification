@@ -54,7 +54,6 @@ from src.evaluation.thresholding import DEFAULT_REFERRAL_CONFIG_PATH, load_refer
 from src.features.metadata import MetadataPreprocessor
 from src.features.roi_crop import RoiCropConfig, RoiCropResult
 from src.models.unet_seg import DEFAULT_UNET_CHECKPOINT_PATH, crop_roi_with_mini_unet, load_mini_unet
-from src.notebook_style import OKABE_ITO_PALETTE
 from src.training.trainer import load_model_from_checkpoint
 from src.utils import format_display_path, resolve_relative_path, seed_everything
 
@@ -603,16 +602,20 @@ def build_probability_bar_figure(
     order = np.argsort(probs)
     labels = [f"{CLASS_NAMES[int(i)]}{'*' if CLASS_NAMES[int(i)] in referral_set else ''}" for i in order]
     values_pct = [float(probs[int(i)]) * 100.0 for i in order]
-    colors = [
-        OKABE_ITO_PALETTE["vermillion"] if CLASS_NAMES[int(i)] in referral_set else OKABE_ITO_PALETTE["blue"]
-        for i in order
-    ]
+    referral_color = "#C2410C"
+    benign_color = "#1E5F74"
+    colors = [referral_color if CLASS_NAMES[int(i)] in referral_set else benign_color for i in order]
 
-    fig, ax = plt.subplots(figsize=(6.8, 3.7), dpi=150, layout="constrained")
+    fig, ax = plt.subplots(figsize=(6.8, 3.7), dpi=150, layout="constrained", facecolor="#FAFBF9")
+    ax.set_facecolor("#FAFBF9")
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_color("#CBD5E1")
+    ax.spines["bottom"].set_color("#CBD5E1")
+    ax.tick_params(colors="#475569", length=0)
+
     y_pos = np.arange(NUM_CLASSES)
-    bars = ax.barh(y_pos, values_pct, height=0.66, color=colors, edgecolor="#0F172A", linewidth=0.5, alpha=0.90)
+    bars = ax.barh(y_pos, values_pct, height=0.62, color=colors, edgecolor="none")
 
     for bar, pct in zip(bars, values_pct, strict=True):
         ax.text(
@@ -627,33 +630,33 @@ def build_probability_bar_figure(
         )
 
     ax.set_yticks(y_pos)
-    ax.set_yticklabels(labels, fontsize=9.2, fontweight="bold")
+    ax.set_yticklabels(labels, fontsize=9.2, fontweight="bold", color="#0F172A")
     ax.set_xlim(0.0, 114.0)
-    ax.set_xlabel(f"Xác suất đã hiệu chỉnh nhiệt độ T* = {temperature:.4f} (%)")
+    ax.set_xlabel(f"Xác suất đã hiệu chỉnh nhiệt độ T* = {temperature:.4f} (%)", color="#334155")
     ax.set_title(
-        f"Phân bố xác suất 8 lớp (* thuộc nhóm chuyển khám; s_refer = {p_refer * 100.0:.2f}% vs tau* = {tau_star * 100.0:.2f}%)",
-        fontsize=9.6,
+        f"Phân bố xác suất 8 lớp (* nhóm chuyển khám; s_refer = {p_refer * 100.0:.2f}% vs τ* = {tau_star * 100.0:.2f}%)",
+        fontsize=9.4,
         fontweight="bold",
+        color="#0F172A",
         pad=8,
     )
-    ax.grid(axis="x", alpha=0.28, linestyle="--")
+    ax.grid(axis="x", color="#CBD5E1", alpha=0.55, linestyle="--")
+    ax.set_axisbelow(True)
 
     # Compact color legend distinguishing referral vs benign groups.
     from matplotlib.patches import Patch
 
     ax.legend(
         handles=[
-            Patch(
-                facecolor=OKABE_ITO_PALETTE["vermillion"],
-                edgecolor="#0F172A",
-                label="Nhóm ác tính / chuyển khám (MEL, BCC, SCC, AK)",
-            ),
-            Patch(facecolor=OKABE_ITO_PALETTE["blue"], edgecolor="#0F172A", label="Nhóm lành tính (NV, BKL, DF, VASC)"),
+            Patch(facecolor=referral_color, edgecolor="none", label="Nhóm ác tính / chuyển khám (MEL, BCC, SCC, AK)"),
+            Patch(facecolor=benign_color, edgecolor="none", label="Nhóm lành tính (NV, BKL, DF, VASC)"),
         ],
         loc="lower right",
         fontsize=7.8,
         frameon=True,
-        framealpha=0.94,
+        facecolor="#FFFFFF",
+        edgecolor="#D5DDD9",
+        framealpha=0.96,
     )
     return fig
 

@@ -155,3 +155,44 @@ def test_style_table_int_cols_handles_non_finite_values() -> None:
 
     assert ">1,234<" in html_out
     assert html_out.count(">-<") == 3
+
+
+def test_style_table_locks_light_surface_and_dark_text_for_dark_mode() -> None:
+    df = pd.DataFrame({"metric": ["A", "B"], "value": [1, 2]})
+    html_out = style_table(df, caption="Dark mode contrast").to_html()
+
+    table_match = re.search(r"#T_[0-9a-f]+\s*\{([^}]*)\}", html_out)
+    caption_match = re.search(r"#T_[0-9a-f]+\s+caption\s*\{([^}]*)\}", html_out)
+    thead_match = re.search(r"#T_[0-9a-f]+\s+thead th\s*\{([^}]*)\}", html_out)
+    tbody_tr_match = re.search(r"#T_[0-9a-f]+\s+tbody tr\s*\{([^}]*)\}", html_out)
+    tbody_th_match = re.search(r"#T_[0-9a-f]+\s+tbody th\s*\{([^}]*)\}", html_out)
+    tbody_td_match = re.search(r"#T_[0-9a-f]+\s+tbody td\s*\{([^}]*)\}", html_out)
+    even_row_match = re.search(r"#T_[0-9a-f]+\s+tbody tr:nth-child\(even\)\s*\{([^}]*)\}", html_out)
+
+    assert table_match is not None
+    assert "background-color: #FFFFFF" in table_match.group(1)
+    assert "color: #0F172A" in table_match.group(1)
+
+    assert caption_match is not None
+    assert "background-color: #FFFFFF" in caption_match.group(1)
+    assert "color: #0F172A" in caption_match.group(1)
+
+    assert thead_match is not None
+    assert "background-color: #F1F5F9" in thead_match.group(1)
+    assert "color: #0F172A" in thead_match.group(1)
+
+    assert tbody_tr_match is not None
+    assert "background-color: #FFFFFF" in tbody_tr_match.group(1)
+    assert "color: #0F172A" in tbody_tr_match.group(1)
+
+    assert tbody_th_match is not None
+    assert "background-color: inherit" in tbody_th_match.group(1)
+    assert "color: #0F172A" in tbody_th_match.group(1)
+
+    assert tbody_td_match is not None
+    assert "background-color: inherit" in tbody_td_match.group(1)
+    assert "color: #0F172A" in tbody_td_match.group(1)
+
+    assert even_row_match is not None
+    assert "background-color: #F8FAFC" in even_row_match.group(1)
+    assert "color: #0F172A" in even_row_match.group(1)
