@@ -1236,6 +1236,11 @@ def evaluate_roi_three_modes_locked_test(
         expected_image_ids=expected_test_ids,
         expected_labels=y_test,
     )
+    if not np.isclose(float(test_npz["temperature"]), temperature, rtol=1e-4, atol=1e-5):
+        raise ValueError(
+            f"Temperature mismatch between {calibration_temp_path} ({temperature}) "
+            f"and {test_logits_path} ({test_npz['temperature']})."
+        )
     full_logits = np.asarray(test_npz["logits"], dtype=np.float32)
 
     run_device = (
