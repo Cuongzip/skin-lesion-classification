@@ -947,8 +947,6 @@ def _render_probability_chart(prediction: ScreeningPrediction, *, key_suffix: st
         return
 
     # Matplotlib fallback keeps calibrated 8-class bars functional on Streamlit 1.51-1.63.
-    import matplotlib.pyplot as plt
-
     top1_cls, top1_prob = prediction.top3[0]
     fig = build_probability_bar_figure(
         prediction.calibrated_probs,
@@ -965,7 +963,7 @@ def _render_probability_chart(prediction: ScreeningPrediction, *, key_suffix: st
     try:
         st.pyplot(fig, **pyplot_kwargs)
     finally:
-        plt.close(fig)
+        fig.clear()
 
 
 def _render_probability_panel(prediction: ScreeningPrediction, *, key_suffix: str) -> None:

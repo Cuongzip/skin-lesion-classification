@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 import py_compile
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -389,3 +391,40 @@ def test_load_screening_bundle_guards_missing_ckpt_temp_mismatch_and_weights(
     assert partial_bundle.classifiers[0].weight == pytest.approx(1.0)
     assert "partial 1/2" in partial_bundle.model_id
     assert any("không còn khớp" in w for w in partial_bundle.warnings)
+
+
+def test_build_probability_bar_figure_is_thread_safe_without_pyplot_state() -> None:
+    """Verify OO figure rendering works inside a worker thread without registering pyplot state."""
+    probs = np.array([0.42, 0.25, 0.12, 0.08, 0.06, 0.03, 0.02, 0.02], dtype=np.float64)
+    p_refer = float(sum(probs[idx] for idx in REFERRAL_CLASS_INDICES))
+    before_fignums = list(plt.get_fignums())
+
+    png_bytes: list[bytes] = []
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            fig = build_probability_bar_figure(
+                probs,
+                temperature=0.974349,
+                tau_star=0.323234,
+                p_refer=p_refer,
+            )
+            try:
+                buf = io.BytesIO()
+                fig.savefig(buf, format="png")
+                png_bytes.append(buf.getvalue())
+            finally:
+                fig.clear()
+        except BaseException as exc:  # pragma: no cover - captured for assertion
+            errors.append(exc)
+
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    thread.join(timeout=15.0)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert len(png_bytes) == 1
+    assert png_bytes[0].startswith(b"\x89PNG\r\n\x1a\n")
+    assert list(plt.get_fignums()) == before_fignums

@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import matplotlib
 
-import pandas as pd
-import pytest
-from PIL import Image
+# Force non-interactive Agg backend before any test imports pyplot on Windows.
+matplotlib.use("Agg")
 
-from src import config
+from pathlib import Path  # noqa: E402
+
+import pandas as pd  # noqa: E402
+import pytest  # noqa: E402
+from PIL import Image  # noqa: E402
+
+from src import config  # noqa: E402
 
 
 def build_synthetic_raw_dir(

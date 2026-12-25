@@ -59,6 +59,7 @@ from src.evaluation.error_analysis import (
     summarize_test_error_breakdown,
 )
 from src.evaluation.evaluate_test import (
+    DEFAULT_MISSING_AUDIT_SUMMARY_PATH,
     DEFAULT_TEST_BOOTSTRAP_CSV_NAME,
     DEFAULT_TEST_BOOTSTRAP_FIG_NAME,
     DEFAULT_TEST_CM_COUNTS_CSV_NAME,
@@ -66,8 +67,10 @@ from src.evaluation.evaluate_test import (
     DEFAULT_TEST_CM_NORM_CSV_NAME,
     DEFAULT_TEST_LOGITS_PATH,
     DEFAULT_TEST_PER_CLASS_CSV_NAME,
+    DEFAULT_TEST_SENSITIVITY_CSV_NAME,
     DEFAULT_TEST_SUMMARY_JSON_NAME,
     TestEvaluationReport,
+    compute_duplicate_sensitivity_comparison,
     evaluate_locked_test,
     plot_bootstrap_ci_forest,
 )
@@ -150,6 +153,7 @@ __all__ = [
     "DEFAULT_ERROR_TAXONOMY_FIG_PATH",
     "DEFAULT_GRADCAM_ROI_AUDIT_CSV_PATH",
     "DEFAULT_GROUP_A_GRADCAM_FIG_PATH",
+    "DEFAULT_MISSING_AUDIT_SUMMARY_PATH",
     "DEFAULT_N_BOOTSTRAP",
     "DEFAULT_PALMS_SOLES_CF_CSV_PATH",
     "DEFAULT_PALMS_SOLES_FIG_PATH",
@@ -170,6 +174,7 @@ __all__ = [
     "DEFAULT_TEST_CM_NORM_CSV_NAME",
     "DEFAULT_TEST_LOGITS_PATH",
     "DEFAULT_TEST_PER_CLASS_CSV_NAME",
+    "DEFAULT_TEST_SENSITIVITY_CSV_NAME",
     "DEFAULT_TEST_SUMMARY_JSON_NAME",
     "DEFAULT_TRADEOFF_CSV_PATH",
     "DEFAULT_TRADEOFF_FIG_PATH",
@@ -200,6 +205,7 @@ __all__ = [
     "combine_model_logits",
     "compute_calibration_metrics",
     "compute_confusion_matrices",
+    "compute_duplicate_sensitivity_comparison",
     "compute_gradcam_lesion_overlap",
     "compute_image_artifact_cues",
     "compute_multiclass_summary",

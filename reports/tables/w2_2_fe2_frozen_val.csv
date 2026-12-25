@@ -1,4 +1,4 @@
 tier,backbone,best_C,cv_bal_acc,val_bal_acc,val_macro_f1,val_mel_recall,val_malignant_auc,delta_vs_meta_fe1
-FE-2,mobilenetv3_large_100,1.0,0.4766,0.4933,0.3772,0.4275,0.834,0.1956
-FE-2,efficientnet_b0,1.0,0.4796,0.486,0.3741,0.4016,0.8325,0.1883
-FE-2,convnext_tiny,1.0,0.4864,0.4898,0.3782,0.3912,0.8274,0.1921
+FE-2,mobilenetv3_large_100,1.0,0.4749,0.4902,0.376,0.4197,0.8342,0.1925
+FE-2,efficientnet_b0,1.0,0.4835,0.4822,0.3735,0.4067,0.8324,0.1845
+FE-2,convnext_tiny,1.0,0.4847,0.4833,0.3733,0.3938,0.8238,0.1856

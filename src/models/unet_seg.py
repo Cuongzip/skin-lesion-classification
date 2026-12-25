@@ -44,6 +44,7 @@ DEFAULT_UNET_ENCODER: Final[str] = "mobilenet_v2"
 DEFAULT_UNET_CHECKPOINT_PATH: Final[Path] = MODELS_DIR / "mini_unet.pt"
 DEFAULT_UNET_HISTORY_PATH: Final[Path] = TABLES_DIR / "w5_1_unet_history.csv"
 DEFAULT_UNET_METRICS_PATH: Final[Path] = TABLES_DIR / "w5_1_unet_metrics.csv"
+DEFAULT_ROI_THREE_MODES_TEST_PATH: Final[Path] = TABLES_DIR / "w5_1_roi_3modes_test.csv"
 DEFAULT_SEG_THRESHOLD: Final[float] = 0.5
 IMAGENET_MEAN: Final[tuple[float, float, float]] = (0.485, 0.456, 0.406)
 IMAGENET_STD: Final[tuple[float, float, float]] = (0.229, 0.224, 0.225)
@@ -147,6 +148,20 @@ class RoiThreeModesResult:
     gt_fallback_count: int
     pred_fallback_count: int
     n_val_samples: int
+
+
+@dataclass(frozen=True)
+class RoiThreeModesTestResult:
+    """Locked test comparison across full-image, GT-mask ROI, and Mini U-Net ROI modes."""
+
+    summary_df: pd.DataFrame
+    mean_bbox_iou: float
+    median_bbox_iou: float
+    gt_fallback_count: int
+    pred_fallback_count: int
+    n_test_samples: int
+    full_logits_max_diff: float
+    output_csv: Path | None
 
 
 class SoftDiceLoss(nn.Module):
@@ -1148,6 +1163,282 @@ def evaluate_roi_three_modes_val(
     )
 
 
+def evaluate_roi_three_modes_locked_test(
+    unet_model: nn.Module,
+    labels_df: pd.DataFrame,
+    *,
+    allow_test_eval: bool = False,
+    raw_dir: Path = RAW_DATA_DIR,
+    test_logits_path: Path = MODELS_DIR / "test_logits.npz",
+    calibration_temp_path: Path = MODELS_DIR / "calibration_temp.json",
+    referral_config_path: Path = MODELS_DIR / "referral_config.json",
+    metadata_preprocessor_path: Path = MODELS_DIR / "metadata_preprocessor.joblib",
+    roi_config: RoiCropConfig | None = None,
+    batch_size: int = 32,
+    num_workers: int = 0,
+    threshold: float = DEFAULT_SEG_THRESHOLD,
+    parity_check_samples: int = 8,
+    # Allow ~1e-2 drift when comparing CPU fp32 live inference against CUDA AMP fp16 test_logits.npz.
+    parity_atol: float = 2e-2,
+    device: torch.device | str | None = None,
+    use_amp: bool = True,
+    output_csv: Path | None = DEFAULT_ROI_THREE_MODES_TEST_PATH,
+    seed: int = DEFAULT_SEED,
+) -> RoiThreeModesTestResult:
+    """Compare full-image, GT-mask ROI, and Mini U-Net ROI modes on the locked test split."""
+    if not allow_test_eval:
+        raise ValueError(
+            "Evaluating 3-mode ROI on split == 'test' requires explicit allow_test_eval=True "
+            "after freezing Mini U-Net and the locked ensemble."
+        )
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+    if not (0.0 < threshold < 1.0):
+        raise ValueError(f"threshold must lie in (0, 1), got {threshold}.")
+
+    from sklearn.metrics import roc_auc_score
+
+    from src.config import CLASS_TO_IDX
+    from src.evaluation.calibration import (
+        apply_temperature_scaling,
+        compute_calibration_metrics,
+        load_calibration_temp_json,
+        load_h4_logits_npz,
+    )
+    from src.evaluation.metrics import (
+        build_malignant_targets,
+        compute_multiclass_summary,
+        compute_referral_metrics,
+        compute_referral_probabilities,
+    )
+    from src.evaluation.raw_audit import predict_locked_ensemble_on_rgb_list
+    from src.evaluation.thresholding import load_referral_config
+
+    seed_everything(seed)
+    test_df = labels_df.loc[labels_df["split"] == "test"].reset_index(drop=True)
+    if test_df.empty:
+        raise ValueError("labels_df must contain a non-empty 'test' split.")
+
+    ref_cfg = load_referral_config(referral_config_path)
+    tau_star = float(ref_cfg["tau_star"])
+    cal_cfg = load_calibration_temp_json(calibration_temp_path)
+    temperature = float(cal_cfg["temperature"])
+    if not np.isclose(temperature, float(ref_cfg["temperature"]), rtol=1e-4, atol=1e-5):
+        raise ValueError(
+            f"Temperature mismatch between {calibration_temp_path} ({temperature}) "
+            f"and {referral_config_path} ({ref_cfg['temperature']})."
+        )
+
+    expected_test_ids = test_df["image"].astype(str).str.strip().to_numpy(dtype=str)
+    y_test = test_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
+    test_npz = load_h4_logits_npz(
+        test_logits_path,
+        expected_image_ids=expected_test_ids,
+        expected_labels=y_test,
+    )
+    full_logits = np.asarray(test_npz["logits"], dtype=np.float32)
+
+    run_device = (
+        torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    amp_on = use_amp and run_device.type == "cuda"
+    cfg = roi_config or RoiCropConfig()
+
+    seg_test_ds = LesionSegmentationDataset(test_df, split="test", raw_dir=raw_dir, seed=seed)
+    seg_test_loader = _build_seg_dataloader(
+        seg_test_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        seed=seed,
+    )
+
+    was_training = unet_model.training
+    unet_model = unet_model.to(run_device)
+    unet_model.eval()
+    pred_masks_test: dict[str, NDArray[np.uint8]] = {}
+    seg_sec = 0.0
+    try:
+        with torch.inference_mode():
+            for batch in seg_test_loader:
+                imgs_b = batch["image"].to(run_device, non_blocking=True)
+                if run_device.type == "cuda":
+                    torch.cuda.synchronize()
+                t_s = time.perf_counter()
+                with torch.amp.autocast(device_type=run_device.type, dtype=torch.float16, enabled=amp_on):
+                    seg_logits: Tensor = unet_model(imgs_b)
+                if run_device.type == "cuda":
+                    torch.cuda.synchronize()
+                seg_sec += time.perf_counter() - t_s
+
+                probs_b = torch.sigmoid(seg_logits.float()).squeeze(1).cpu().numpy()
+                masks_b = (probs_b >= threshold).astype(np.uint8)
+                for img_id, mask_arr in zip(batch["image_id"], masks_b, strict=True):
+                    pred_masks_test[str(img_id)] = mask_arr
+    finally:
+        if was_training:
+            unet_model.train()
+
+    seg_ms_per_img = (seg_sec * 1000.0) / len(test_df)
+
+    test_rgb_cache: list[NDArray[np.uint8]] = []
+    gt_roi_images: list[NDArray[np.uint8]] = []
+    unet_roi_images: list[NDArray[np.uint8]] = []
+    bbox_ious: list[float] = []
+    gt_fb_count = 0
+    pred_fb_count = 0
+    gt_crop_sec = 0.0
+    unet_crop_sec = 0.0
+
+    for row in test_df.itertuples(index=False):
+        rgb_path = resolve_relative_path(str(row.image_path), root=raw_dir)
+        mask_path = resolve_relative_path(str(row.mask_path), root=raw_dir)
+        with Image.open(rgb_path) as im_rgb, Image.open(mask_path) as im_mask:
+            rgb = np.ascontiguousarray(np.asarray(im_rgb.convert("RGB"), dtype=np.uint8))
+            gt_bin = _normalize_binary_mask(np.asarray(im_mask.convert("L")))
+        test_rgb_cache.append(rgb)
+
+        t_gc = time.perf_counter()
+        gt_roi = crop_lesion_roi_with_info(rgb, gt_bin, config=cfg)
+        gt_crop_sec += time.perf_counter() - t_gc
+
+        t_uc = time.perf_counter()
+        pred_roi = crop_lesion_roi_with_info(rgb, pred_masks_test[str(row.image)], config=cfg)
+        unet_crop_sec += time.perf_counter() - t_uc
+
+        gt_roi_images.append(gt_roi.image)
+        unet_roi_images.append(pred_roi.image)
+        gt_fb_count += int(gt_roi.used_fallback)
+        pred_fb_count += int(pred_roi.used_fallback)
+        bbox_ious.append(compute_bbox_iou(gt_roi.bbox, pred_roi.bbox))
+
+    # Verify live ensemble parity against locked test_logits.npz on the first N test images.
+    k_parity = min(max(int(parity_check_samples), 0), len(test_df))
+    full_logits_max_diff = 0.0
+    if k_parity > 0:
+        parity_logits = predict_locked_ensemble_on_rgb_list(
+            test_rgb_cache[:k_parity],
+            test_df.iloc[:k_parity].reset_index(drop=True),
+            calibration_temp_path=calibration_temp_path,
+            metadata_preprocessor_path=metadata_preprocessor_path,
+            batch_size=min(batch_size, k_parity),
+            device=run_device,
+        )
+        full_logits_max_diff = float(np.max(np.abs(parity_logits - full_logits[:k_parity])))
+        if full_logits_max_diff >= parity_atol:
+            raise ValueError(
+                f"Live full-image ensemble logits diverged from {test_logits_path.name} on first {k_parity} "
+                f"test images (max_diff={full_logits_max_diff:.6f} >= {parity_atol})."
+            )
+        print(
+            f"[MiniUNet][3-mode ROI test] Parity verified on {k_parity} images (max_diff={full_logits_max_diff:.6f}).",
+            flush=True,
+        )
+
+    print(f"[MiniUNet][3-mode ROI test] Running Mode 2 (GT Mask ROI) on {len(test_df)} images...", flush=True)
+    t_gt = time.perf_counter()
+    gt_logits = predict_locked_ensemble_on_rgb_list(
+        gt_roi_images,
+        test_df,
+        calibration_temp_path=calibration_temp_path,
+        metadata_preprocessor_path=metadata_preprocessor_path,
+        batch_size=batch_size,
+        device=run_device,
+    )
+    ms_gt = ((time.perf_counter() - t_gt) + gt_crop_sec) * 1000.0 / len(test_df)
+    print(f"[MiniUNet][3-mode ROI test] Mode 2 complete ({ms_gt:.1f} ms/img).", flush=True)
+
+    print(f"[MiniUNet][3-mode ROI test] Running Mode 3 (Mini U-Net ROI) on {len(test_df)} images...", flush=True)
+    t_un = time.perf_counter()
+    unet_logits = predict_locked_ensemble_on_rgb_list(
+        unet_roi_images,
+        test_df,
+        calibration_temp_path=calibration_temp_path,
+        metadata_preprocessor_path=metadata_preprocessor_path,
+        batch_size=batch_size,
+        device=run_device,
+    )
+    ms_unet = seg_ms_per_img + ((time.perf_counter() - t_un) + unet_crop_sec) * 1000.0 / len(test_df)
+    print(f"[MiniUNet][3-mode ROI test] Mode 3 complete ({ms_unet:.1f} ms/img).", flush=True)
+
+    mel_idx = CLASS_TO_IDX["MEL"]
+
+    def _summarize_mode_logits(logits_arr: NDArray[np.float32]) -> dict[str, float]:
+        probs = apply_temperature_scaling(logits_arr, temperature)
+        y_pred = probs.argmax(axis=1).astype(np.int64)
+        ms = compute_multiclass_summary(y_test, probs)
+        rm = compute_referral_metrics(y_test, probs, tau_star)
+        cm = compute_calibration_metrics(y_test, probs)
+        mel_mask = y_test == mel_idx
+        mel_recall = float(np.mean(y_pred[mel_mask] == mel_idx)) if mel_mask.any() else float("nan")
+        y_mal = build_malignant_targets(y_test)
+        p_mal = compute_referral_probabilities(probs)
+        mal_auc = float(roc_auc_score(y_mal, p_mal)) if np.unique(y_mal).size == 2 else float("nan")
+        return {
+            "test_bal_acc": round(ms.balanced_accuracy, 6),
+            "test_macro_f1": round(ms.macro_f1, 6),
+            "test_mel_recall": round(mel_recall, 6),
+            "test_malignant_auc": round(mal_auc, 6),
+            "test_accuracy": round(ms.accuracy, 6),
+            "test_mal_sens": round(rm.malignant_sensitivity, 6),
+            "test_mel_sens": round(rm.mel_sensitivity, 6),
+            "test_specificity": round(rm.specificity, 6),
+            "test_referral_rate_pct": round(rm.referral_rate_pct, 4),
+            "test_ece": round(cm.ece, 6),
+        }
+
+    m_full = _summarize_mode_logits(full_logits)
+    m_gt = _summarize_mode_logits(gt_logits)
+    m_unet = _summarize_mode_logits(unet_logits)
+
+    mean_bbox_iou = float(np.mean(bbox_ious))
+    median_bbox_iou = float(np.median(bbox_ious))
+    summary_df = pd.DataFrame(
+        [
+            {
+                "mode": "1. Không cắt (Full Image 224x224)",
+                "requires_gt_mask": False,
+                "fallback_rate_pct": 0.0,
+                "roi_bbox_iou_vs_gt": np.nan,
+                **m_full,
+                # Mode 1 reuses locked test_logits.npz instead of timing a full 2,575-image pass.
+                "infer_ms_per_img": np.nan,
+            },
+            {
+                "mode": "2. Cắt ROI từ mặt nạ gốc (GT Mask)",
+                "requires_gt_mask": True,
+                "fallback_rate_pct": round(100.0 * gt_fb_count / len(test_df), 2),
+                "roi_bbox_iou_vs_gt": 1.0000,
+                **m_gt,
+                "infer_ms_per_img": round(ms_gt, 2),
+            },
+            {
+                "mode": "3. Cắt ROI tự động Mini U-Net (+15% biên)",
+                "requires_gt_mask": False,
+                "fallback_rate_pct": round(100.0 * pred_fb_count / len(test_df), 2),
+                "roi_bbox_iou_vs_gt": round(mean_bbox_iou, 4),
+                **m_unet,
+                "infer_ms_per_img": round(ms_unet, 2),
+            },
+        ]
+    )
+
+    saved_csv: Path | None = None
+    if output_csv is not None:
+        saved_csv = _save_csv_atomically(summary_df, output_csv)
+
+    return RoiThreeModesTestResult(
+        summary_df=summary_df,
+        mean_bbox_iou=mean_bbox_iou,
+        median_bbox_iou=median_bbox_iou,
+        gt_fallback_count=gt_fb_count,
+        pred_fallback_count=pred_fb_count,
+        n_test_samples=len(test_df),
+        full_logits_max_diff=full_logits_max_diff,
+        output_csv=saved_csv,
+    )
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for Mini U-Net training and frozen segmentation audit."""
     parser = argparse.ArgumentParser(description="Train Mini U-Net (MobileNetV2) on train masks and evaluate on val.")
@@ -1167,6 +1458,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="After freezing best_val_dice checkpoint, run a single frozen segmentation Dice/IoU audit on test masks.",
     )
+    parser.add_argument(
+        "--eval-roi-three-modes-test",
+        action="store_true",
+        help="Run a single read-only 3-mode ROI comparison on the locked test split using the saved Mini U-Net.",
+    )
+    parser.add_argument("--roi-three-modes-test-csv", type=Path, default=DEFAULT_ROI_THREE_MODES_TEST_PATH)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     return parser.parse_args(argv)
 
@@ -1175,6 +1472,28 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for training Mini U-Net and saving segmentation metrics."""
     args = parse_args(argv)
     labels_df = load_verified_labels(labels_path=LABELS_CSV_PATH, expected_splits=EXPECTED_SPLIT_COUNTS)
+
+    if args.eval_roi_three_modes_test:
+        best_model, _payload = load_mini_unet(args.checkpoint)
+        roi_test_res = evaluate_roi_three_modes_locked_test(
+            best_model,
+            labels_df,
+            allow_test_eval=True,
+            raw_dir=RAW_DATA_DIR,
+            batch_size=max(args.batch_size, 32),
+            num_workers=args.num_workers,
+            use_amp=not args.no_amp,
+            output_csv=args.roi_three_modes_test_csv,
+            seed=args.seed,
+        )
+        print(
+            f"[MiniUNet][3-mode ROI test] N={roi_test_res.n_test_samples} | "
+            f"bbox_IoU={roi_test_res.mean_bbox_iou:.4f} (median {roi_test_res.median_bbox_iou:.4f}) | "
+            f"parity_max_diff={roi_test_res.full_logits_max_diff:.2e}",
+            flush=True,
+        )
+        print(roi_test_res.summary_df.to_string(index=False), flush=True)
+        return 0
 
     cfg = MiniUNetConfig(
         encoder_name=args.encoder,
