@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 import cv2
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from numpy.typing import NDArray
 from PIL import Image, ImageOps
@@ -606,7 +606,10 @@ def build_probability_bar_figure(
     benign_color = "#1E5F74"
     colors = [referral_color if CLASS_NAMES[int(i)] in referral_set else benign_color for i in order]
 
-    fig, ax = plt.subplots(figsize=(6.8, 3.7), dpi=150, layout="constrained", facecolor="#FAFBF9")
+    # Use the thread-safe OO Figure API so background worker threads never touch pyplot/TkAgg.
+    fig = Figure(figsize=(6.8, 3.7), dpi=150, layout="constrained", facecolor="#FAFBF9")
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot(111)
     ax.set_facecolor("#FAFBF9")
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)

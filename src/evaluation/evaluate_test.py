@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -12,6 +13,8 @@ from typing import Any, Final
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from numpy.typing import NDArray
+from sklearn.metrics import roc_auc_score
 
 from src.config import (
     CLASS_NAMES,
@@ -43,10 +46,12 @@ from src.evaluation.metrics import (
     ConfusionMatrices,
     MulticlassSummary,
     ReferralMetrics,
+    build_malignant_targets,
     compute_confusion_matrices,
     compute_multiclass_summary,
     compute_per_class_metrics,
     compute_referral_metrics,
+    compute_referral_probabilities,
     plot_confusion_matrices,
 )
 from src.evaluation.thresholding import (
@@ -60,13 +65,31 @@ from src.utils import ensure_dir, format_display_path, get_logger, seed_everythi
 logger = get_logger("src.evaluation.evaluate_test")
 
 DEFAULT_TEST_LOGITS_PATH: Final[Path] = MODELS_DIR / "test_logits.npz"
+DEFAULT_MISSING_AUDIT_SUMMARY_PATH: Final[Path] = TABLES_DIR / "missing_lesion_audit_summary.json"
 DEFAULT_TEST_SUMMARY_JSON_NAME: Final[str] = "test_evaluation_summary.json"
 DEFAULT_TEST_PER_CLASS_CSV_NAME: Final[str] = "test_per_class_metrics.csv"
 DEFAULT_TEST_BOOTSTRAP_CSV_NAME: Final[str] = "test_bootstrap_ci.csv"
+DEFAULT_TEST_SENSITIVITY_CSV_NAME: Final[str] = "test_duplicate_sensitivity.csv"
 DEFAULT_TEST_CM_COUNTS_CSV_NAME: Final[str] = "test_confusion_matrix_counts.csv"
 DEFAULT_TEST_CM_NORM_CSV_NAME: Final[str] = "test_confusion_matrix_normalized.csv"
 DEFAULT_TEST_CM_FIG_NAME: Final[str] = "test_confusion_matrix.png"
 DEFAULT_TEST_BOOTSTRAP_FIG_NAME: Final[str] = "test_bootstrap_ci_forest.png"
+
+_DUPLICATE_SENSITIVITY_DELTA_METRICS: Final[tuple[str, ...]] = (
+    "balanced_accuracy",
+    "macro_f1",
+    "accuracy",
+    "mel_recall",
+    "malignant_sensitivity",
+    "mel_sensitivity",
+    "specificity",
+    "referral_rate",
+    "referral_rate_pct",
+    "ppv",
+    "npv",
+    "ece",
+    "malignant_roc_auc",
+)
 
 
 @dataclass(frozen=True)
@@ -85,6 +108,85 @@ class TestEvaluationReport:
     bootstrap_ci: BootstrapCIResult
     output_paths: dict[str, Path]
     runtime_sec: float
+    duplicate_sensitivity: pd.DataFrame | None = None
+
+
+def _load_suspected_test_image_ids(audit_summary_path: Path) -> list[str]:
+    payload = json.loads(Path(audit_summary_path).read_text(encoding="utf-8"))
+    raw_ids = payload.get("suspected_test_images", [])
+    if not isinstance(raw_ids, list):
+        raise ValueError(f"Expected 'suspected_test_images' list in {audit_summary_path}.")
+    return [str(item).strip() for item in raw_ids if str(item).strip()]
+
+
+def compute_duplicate_sensitivity_comparison(
+    y_true: NDArray[np.int64],
+    probs: NDArray[np.float64],
+    image_ids: Sequence[str] | NDArray[np.str_],
+    cluster_ids: Sequence[str] | NDArray[np.str_],
+    suspected_image_ids: Sequence[str],
+    *,
+    tau_star: float,
+) -> pd.DataFrame:
+    """Compare locked test metrics with vs without suspected near-duplicate test images."""
+    y_arr = np.asarray(y_true, dtype=np.int64)
+    p_arr = np.asarray(probs, dtype=np.float64)
+    img_arr = np.asarray([str(x).strip() for x in image_ids], dtype=str)
+    clu_arr = np.asarray([str(x).strip() for x in cluster_ids], dtype=str)
+    if not (len(y_arr) == len(p_arr) == len(img_arr) == len(clu_arr)):
+        raise ValueError("y_true, probs, image_ids, and cluster_ids must have identical length.")
+
+    suspected_set = {str(x).strip() for x in suspected_image_ids if str(x).strip()}
+    exclude_mask = np.isin(img_arr, list(suspected_set)) if suspected_set else np.zeros(len(y_arr), dtype=bool)
+    keep_mask = ~exclude_mask
+    if not keep_mask.any():
+        raise ValueError("Excluding suspected duplicates leaves zero test images.")
+
+    mel_idx = CLASS_TO_IDX["MEL"]
+
+    def _summarize_subset(subset_name: str, mask: NDArray[np.bool_]) -> dict[str, Any]:
+        y_sub = y_arr[mask]
+        p_sub = p_arr[mask]
+        c_sub = clu_arr[mask]
+        y_pred_sub = p_sub.argmax(axis=1).astype(np.int64)
+
+        ms = compute_multiclass_summary(y_sub, p_sub, cluster_ids=c_sub)
+        rm = compute_referral_metrics(y_sub, p_sub, tau_star)
+        cm = compute_calibration_metrics(y_sub, p_sub)
+        mel_mask = y_sub == mel_idx
+        mel_recall = float(np.mean(y_pred_sub[mel_mask] == mel_idx)) if mel_mask.any() else float("nan")
+        y_mal = build_malignant_targets(y_sub)
+        p_mal = compute_referral_probabilities(p_sub)
+        mal_auc = float(roc_auc_score(y_mal, p_mal)) if np.unique(y_mal).size == 2 else float("nan")
+
+        return {
+            "subset": subset_name,
+            "n_images": int(len(y_sub)),
+            "n_lesions": int(len(np.unique(c_sub))),
+            "n_excluded": int(len(y_arr) - len(y_sub)),
+            "balanced_accuracy": round(ms.balanced_accuracy, 6),
+            "macro_f1": round(ms.macro_f1, 6),
+            "accuracy": round(ms.accuracy, 6),
+            "mel_recall": round(mel_recall, 6),
+            "malignant_sensitivity": round(rm.malignant_sensitivity, 6),
+            "mel_sensitivity": round(rm.mel_sensitivity, 6),
+            "specificity": round(rm.specificity, 6),
+            "referral_rate": round(rm.referral_rate, 6),
+            "referral_rate_pct": round(rm.referral_rate_pct, 4),
+            "referral_fraction": rm.referral_fraction,
+            "ppv": round(rm.ppv, 6),
+            "npv": round(rm.npv, 6),
+            "ece": round(cm.ece, 6),
+            "malignant_roc_auc": round(mal_auc, 6),
+        }
+
+    all_row = _summarize_subset("all_test", np.ones(len(y_arr), dtype=bool))
+    excl_row = _summarize_subset("excluding_suspected_duplicates", keep_mask)
+    for key in _DUPLICATE_SENSITIVITY_DELTA_METRICS:
+        all_row[f"delta_vs_all_{key}"] = 0.0
+        excl_row[f"delta_vs_all_{key}"] = round(float(excl_row[key]) - float(all_row[key]), 6)
+
+    return pd.DataFrame([all_row, excl_row])
 
 
 def _save_dataframe_with_index_atomically(
@@ -243,6 +345,7 @@ def evaluate_locked_test(
     calibration_temp_path: Path = DEFAULT_CALIBRATION_TEMP_PATH,
     referral_config_path: Path = DEFAULT_REFERRAL_CONFIG_PATH,
     labels_path: Path = LABELS_CSV_PATH,
+    missing_audit_summary_path: Path | None = DEFAULT_MISSING_AUDIT_SUMMARY_PATH,
     output_tables_dir: Path = TABLES_DIR,
     output_figures_dir: Path = FIGURES_DIR,
     expected_splits: Mapping[str, int] | None = EXPECTED_SPLIT_COUNTS,
@@ -356,7 +459,39 @@ def evaluate_locked_test(
         "confusion_figure": cm_fig_path,
         "bootstrap_figure": bootstrap_fig_path,
     }
+
+    duplicate_sensitivity_df: pd.DataFrame | None = None
+    duplicate_sensitivity_payload: dict[str, Any] | None = None
+    audit_path = Path(missing_audit_summary_path) if missing_audit_summary_path is not None else None
+    if audit_path is not None and audit_path.is_file():
+        suspected_ids = _load_suspected_test_image_ids(audit_path)
+        duplicate_sensitivity_df = compute_duplicate_sensitivity_comparison(
+            y_test,
+            test_probs,
+            expected_test_ids,
+            test_clusters,
+            suspected_ids,
+            tau_star=tau_star,
+        )
+        sensitivity_csv_path = tables_dir / DEFAULT_TEST_SENSITIVITY_CSV_NAME
+        _save_csv_atomically(duplicate_sensitivity_df, sensitivity_csv_path)
+        output_paths["duplicate_sensitivity_csv"] = sensitivity_csv_path
+        duplicate_sensitivity_payload = {
+            "suspected_test_images": suspected_ids,
+            "n_suspected_in_test": int(duplicate_sensitivity_df.loc[1, "n_excluded"]),
+            "rows": duplicate_sensitivity_df.to_dict(orient="records"),
+        }
+
     runtime_sec = time.perf_counter() - t_start
+
+    source_files: dict[str, str] = {
+        "test_logits": format_display_path(test_logits_path),
+        "calibration_temp": format_display_path(calibration_temp_path),
+        "referral_config": format_display_path(referral_config_path),
+        "labels_csv": format_display_path(labels_path),
+    }
+    if audit_path is not None and audit_path.is_file():
+        source_files["missing_audit_summary"] = format_display_path(audit_path)
 
     summary_payload: dict[str, Any] = {
         "split_evaluated": "test",
@@ -372,14 +507,11 @@ def evaluate_locked_test(
         "calibration_metrics": calibration_metrics.to_scalar_dict(),
         "referral_metrics": referral_metrics.to_dict(),
         "bootstrap_ci": bootstrap_ci.to_dict(),
-        "source_files": {
-            "test_logits": format_display_path(test_logits_path),
-            "calibration_temp": format_display_path(calibration_temp_path),
-            "referral_config": format_display_path(referral_config_path),
-            "labels_csv": format_display_path(labels_path),
-        },
+        "source_files": source_files,
         "artifacts": {key: format_display_path(path) for key, path in output_paths.items()},
     }
+    if duplicate_sensitivity_payload is not None:
+        summary_payload["duplicate_sensitivity"] = duplicate_sensitivity_payload
     _save_json_atomically(summary_payload, summary_json_path)
 
     return TestEvaluationReport(
@@ -395,6 +527,7 @@ def evaluate_locked_test(
         bootstrap_ci=bootstrap_ci,
         output_paths=output_paths,
         runtime_sec=runtime_sec,
+        duplicate_sensitivity=duplicate_sensitivity_df,
     )
 
 
@@ -407,6 +540,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--calibration-temp", type=Path, default=DEFAULT_CALIBRATION_TEMP_PATH)
     parser.add_argument("--referral-config", type=Path, default=DEFAULT_REFERRAL_CONFIG_PATH)
     parser.add_argument("--labels-csv", type=Path, default=LABELS_CSV_PATH)
+    parser.add_argument("--missing-audit-summary", type=Path, default=DEFAULT_MISSING_AUDIT_SUMMARY_PATH)
     parser.add_argument("--output-tables-dir", type=Path, default=TABLES_DIR)
     parser.add_argument("--output-figures-dir", type=Path, default=FIGURES_DIR)
     parser.add_argument("--n-bootstrap", type=int, default=DEFAULT_N_BOOTSTRAP)
@@ -428,6 +562,7 @@ def main(argv: list[str] | None = None) -> int:
         calibration_temp_path=args.calibration_temp,
         referral_config_path=args.referral_config,
         labels_path=args.labels_csv,
+        missing_audit_summary_path=args.missing_audit_summary,
         output_tables_dir=args.output_tables_dir,
         output_figures_dir=args.output_figures_dir,
         expected_splits=EXPECTED_SPLIT_COUNTS,

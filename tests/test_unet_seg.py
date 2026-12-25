@@ -21,6 +21,7 @@ from src.models.unet_seg import (
     compute_bbox_iou,
     compute_sample_dice_iou,
     crop_roi_with_mini_unet,
+    evaluate_roi_three_modes_locked_test,
     evaluate_roi_three_modes_val,
     evaluate_segmentation_split,
     load_mini_unet,
@@ -299,4 +300,144 @@ def test_evaluate_roi_three_modes_val_smoke(tmp_path: Path) -> None:
     assert np.isnan(res.summary_df.loc[0, "roi_bbox_iou_vs_gt"])
     assert res.summary_df.loc[1, "roi_bbox_iou_vs_gt"] == pytest.approx(1.0)
     assert 0.0 <= float(res.mean_bbox_iou) <= 1.0
+    assert out_csv.is_file()
+
+
+def test_evaluate_roi_three_modes_locked_test_guard_and_schema(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.evaluation.raw_audit as raw_audit_mod
+    from src.config import CLASS_TO_IDX, NUM_CLASSES
+    from src.evaluation.calibration import (
+        apply_temperature_scaling,
+        fit_temperature_scaling,
+        save_calibration_temp_json,
+        save_h4_logits_npz,
+    )
+    from src.evaluation.thresholding import save_referral_config, select_referral_threshold
+
+    rng = np.random.default_rng(7)
+    rows: list[dict[str, object]] = []
+    for cls_name in CLASS_NAMES:
+        img_id = f"SYN_test_{cls_name}"
+        img_rel = f"images/test/{cls_name}/{img_id}.jpg"
+        mask_rel = f"masks/test/{cls_name}/{img_id}.png"
+        (tmp_path / img_rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / mask_rel).parent.mkdir(parents=True, exist_ok=True)
+        rgb = rng.integers(80, 180, size=(224, 224, 3), dtype=np.uint8)
+        mask = np.zeros((224, 224), dtype=np.uint8)
+        mask[64:160, 64:160] = 255
+        Image.fromarray(rgb, mode="RGB").save(tmp_path / img_rel, format="JPEG")
+        Image.fromarray(mask, mode="L").save(tmp_path / mask_rel, format="PNG")
+        rows.append(
+            {
+                "image": img_id,
+                "label": cls_name,
+                "split": "test",
+                "image_path": img_rel,
+                "mask_path": mask_rel,
+                "lesion_id": f"L_test_{cls_name}",
+                "age_approx": 55.0,
+                "sex": "male",
+                "anatom_site_general": "anterior torso",
+            }
+        )
+    df = pd.DataFrame(rows)
+    y_test = df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
+    full_logits = rng.normal(0.0, 0.5, size=(len(df), NUM_CLASSES)).astype(np.float32)
+    full_logits[np.arange(len(df)), y_test] += 1.5
+
+    cal_res = fit_temperature_scaling(full_logits, y_test, split="val")
+    probs = apply_temperature_scaling(full_logits, cal_res.temperature)
+    sel = select_referral_threshold(y_test, probs, min_sensitivity=0.90, split="val")
+
+    models_dir = tmp_path / "models"
+    cal_json = save_calibration_temp_json(
+        cal_res,
+        models_dir / "calibration_temp.json",
+        model_id="ensemble_4models_tta4x",
+        checkpoints=[models_dir / "ckpt.pt"],
+        weights=[1.0],
+        use_tta=True,
+    )
+    ref_json = save_referral_config(
+        sel,
+        models_dir / "referral_config.json",
+        temperature=cal_res.temperature,
+        model_id="ensemble_4models_tta4x",
+    )
+    test_npz = save_h4_logits_npz(
+        models_dir / "test_logits.npz",
+        logits=full_logits,
+        image_ids=df["image"].to_numpy(dtype=str),
+        labels=y_test,
+        temperature=cal_res.temperature,
+    )
+
+    unet = build_mini_unet(encoder_name="mobilenet_v2", encoder_weights=None)
+
+    # Guard must block test evaluation when allow_test_eval=False.
+    with pytest.raises(ValueError, match="allow_test_eval=True"):
+        evaluate_roi_three_modes_locked_test(
+            unet,
+            df,
+            allow_test_eval=False,
+            raw_dir=tmp_path,
+            test_logits_path=test_npz,
+            calibration_temp_path=cal_json,
+            referral_config_path=ref_json,
+            device="cpu",
+            use_amp=False,
+        )
+
+    def _fake_predict_ensemble(
+        images_rgb: list[np.ndarray],
+        meta_df: pd.DataFrame,
+        **kwargs: object,
+    ) -> np.ndarray:
+        _ = (images_rgb, kwargs)
+        return full_logits[: len(meta_df)].copy()
+
+    monkeypatch.setattr(raw_audit_mod, "predict_locked_ensemble_on_rgb_list", _fake_predict_ensemble)
+
+    out_csv = tmp_path / "tables" / "w5_1_roi_3modes_test.csv"
+    res = evaluate_roi_three_modes_locked_test(
+        unet,
+        df,
+        allow_test_eval=True,
+        raw_dir=tmp_path,
+        test_logits_path=test_npz,
+        calibration_temp_path=cal_json,
+        referral_config_path=ref_json,
+        batch_size=4,
+        parity_check_samples=4,
+        device="cpu",
+        use_amp=False,
+        output_csv=out_csv,
+    )
+    expected_cols = [
+        "mode",
+        "requires_gt_mask",
+        "fallback_rate_pct",
+        "roi_bbox_iou_vs_gt",
+        "test_bal_acc",
+        "test_macro_f1",
+        "test_mel_recall",
+        "test_malignant_auc",
+        "test_accuracy",
+        "test_mal_sens",
+        "test_mel_sens",
+        "test_specificity",
+        "test_referral_rate_pct",
+        "test_ece",
+        "infer_ms_per_img",
+    ]
+    assert list(res.summary_df.columns) == expected_cols
+    assert len(res.summary_df) == 3
+    assert np.isnan(res.summary_df.loc[0, "infer_ms_per_img"])
+    assert float(res.summary_df.loc[1, "infer_ms_per_img"]) > 0.0
+    assert float(res.summary_df.loc[2, "infer_ms_per_img"]) > 0.0
+    assert res.n_test_samples == len(df)
+    assert res.full_logits_max_diff == pytest.approx(0.0, abs=1e-6)
     assert out_csv.is_file()

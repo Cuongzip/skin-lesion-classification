@@ -23,7 +23,11 @@ from src.evaluation.calibration import (
     save_calibration_temp_json,
     save_h4_logits_npz,
 )
-from src.evaluation.evaluate_test import evaluate_locked_test
+from src.evaluation.evaluate_test import (
+    DEFAULT_TEST_SENSITIVITY_CSV_NAME,
+    compute_duplicate_sensitivity_comparison,
+    evaluate_locked_test,
+)
 from src.evaluation.evaluate_test import main as evaluate_test_main
 from src.evaluation.metrics import (
     compute_confusion_matrices,
@@ -773,6 +777,96 @@ def test_evaluation_package_exports_w32_and_w41() -> None:
         "build_cluster_ids_from_df",
         "evaluate_locked_test",
         "plot_bootstrap_ci_forest",
+        "compute_duplicate_sensitivity_comparison",
+        "DEFAULT_MISSING_AUDIT_SUMMARY_PATH",
+        "DEFAULT_TEST_SENSITIVITY_CSV_NAME",
     )
     for symbol in expected_symbols:
         assert hasattr(evaluation_pkg, symbol), f"Missing package export: {symbol}"
+
+
+def test_duplicate_sensitivity_comparison_and_locked_test_export(tmp_path: Path) -> None:
+    split_counts = {"train": 40, "val": 32, "test": 36}
+    df = _make_clustered_labels_df(split_counts, seed=101)
+    labels_csv = tmp_path / "labels.csv"
+    df.to_csv(labels_csv, index=False)
+
+    val_df = df.loc[df["split"] == "val"].reset_index(drop=True)
+    test_df = df.loc[df["split"] == "test"].reset_index(drop=True)
+    y_val = val_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
+    y_test = test_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
+
+    rng = np.random.default_rng(101)
+    val_logits = rng.normal(0.0, 0.7, size=(len(val_df), NUM_CLASSES)).astype(np.float32)
+    val_logits[np.arange(len(val_df)), y_val] += 1.8
+    test_logits = rng.normal(0.0, 0.7, size=(len(test_df), NUM_CLASSES)).astype(np.float32)
+    test_logits[np.arange(len(test_df)), y_test] += 1.8
+
+    cal_res = fit_temperature_scaling(val_logits, y_val, split="val")
+    val_probs = apply_temperature_scaling(val_logits, cal_res.temperature)
+    sel = select_referral_threshold(y_val, val_probs, min_sensitivity=0.90, split="val")
+
+    models_dir = tmp_path / "models"
+    cal_json = save_calibration_temp_json(
+        cal_res,
+        models_dir / "calibration_temp.json",
+        model_id="dup_sens_test",
+        checkpoints=[models_dir / "ckpt.pt"],
+        weights=[1.0],
+        use_tta=True,
+    )
+    ref_json = save_referral_config(
+        sel,
+        models_dir / "referral_config.json",
+        temperature=cal_res.temperature,
+        model_id="dup_sens_test",
+    )
+    test_npz = save_h4_logits_npz(
+        models_dir / "test_logits.npz",
+        logits=test_logits,
+        image_ids=test_df["image"].to_numpy(dtype=str),
+        labels=y_test,
+        temperature=cal_res.temperature,
+    )
+
+    suspected = test_df["image"].astype(str).iloc[:3].tolist()
+    audit_json = tmp_path / "missing_lesion_audit_summary.json"
+    audit_json.write_text(json.dumps({"suspected_test_images": suspected}), encoding="utf-8")
+
+    # Direct helper check.
+    test_probs = apply_temperature_scaling(test_logits, cal_res.temperature)
+    direct_df = compute_duplicate_sensitivity_comparison(
+        y_test,
+        test_probs,
+        test_df["image"].to_numpy(dtype=str),
+        build_cluster_ids_from_df(test_df),
+        suspected,
+        tau_star=sel.tau_star,
+    )
+    assert list(direct_df["subset"]) == ["all_test", "excluding_suspected_duplicates"]
+    assert list(direct_df["n_images"]) == [len(test_df), len(test_df) - 3]
+    assert list(direct_df["n_excluded"]) == [0, 3]
+    assert float(direct_df.loc[0, "delta_vs_all_balanced_accuracy"]) == 0.0
+    assert float(direct_df.loc[1, "delta_vs_all_balanced_accuracy"]) == pytest.approx(
+        float(direct_df.loc[1, "balanced_accuracy"]) - float(direct_df.loc[0, "balanced_accuracy"]),
+        abs=1e-6,
+    )
+
+    # End-to-end locked test evaluation exports CSV and JSON section.
+    report = evaluate_locked_test(
+        test_logits_path=test_npz,
+        calibration_temp_path=cal_json,
+        referral_config_path=ref_json,
+        labels_path=labels_csv,
+        missing_audit_summary_path=audit_json,
+        output_tables_dir=tmp_path / "tables",
+        output_figures_dir=tmp_path / "figures",
+        expected_splits=split_counts,
+        n_bootstrap=200,
+    )
+    assert report.duplicate_sensitivity is not None
+    sens_csv = tmp_path / "tables" / DEFAULT_TEST_SENSITIVITY_CSV_NAME
+    assert sens_csv.is_file()
+    summary_payload = json.loads((tmp_path / "tables" / "test_evaluation_summary.json").read_text(encoding="utf-8"))
+    assert summary_payload["duplicate_sensitivity"]["n_suspected_in_test"] == 3
+    assert "duplicate_sensitivity_csv" in summary_payload["artifacts"]

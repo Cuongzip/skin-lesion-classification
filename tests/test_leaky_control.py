@@ -497,3 +497,133 @@ def test_app_and_main_eval_do_not_import_leaky_control() -> None:
             content = file_path.read_text(encoding="utf-8")
             assert "leaky_control" not in content
             assert LEAKY_CONTROL_PREFIX not in content
+
+
+def test_sp9_gpu_script_builds_exact_argv_and_blocks_cpu_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+
+    script_path = PROJECT_ROOT / "scripts" / "run_sp9_leaky_efficientnet_gpu.py"
+    assert script_path.is_file()
+    spec = importlib.util.spec_from_file_location("run_sp9_leaky_efficientnet_gpu", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    argv = mod.build_sp9_efficientnet_argv(
+        labels_csv=tmp_path / "labels.csv",
+        raw_dir=tmp_path / "raw",
+        checkpoint_dir=tmp_path / "models",
+        output_csv=tmp_path / "leakage_comparison.csv",
+    )
+    expected_pairs = [
+        ("--models", "efficientnet_b0"),
+        ("--imbalance-strategy", "weighted_sampler"),
+        ("--sampler-power", "0.5"),
+        ("--aug-level", "medium"),
+        ("--stage1-epochs", "2"),
+        ("--stage2-epochs", "6"),
+        ("--batch-size", "32"),
+        ("--lr-stage1", "1e-3"),
+        ("--lr-backbone", "1e-4"),
+        ("--lr-head", "5e-4"),
+        ("--num-workers", "2"),
+        ("--device", "cuda"),
+        ("--seed", "42"),
+    ]
+    for flag, val in expected_pairs:
+        idx = argv.index(flag)
+        assert argv[idx + 1] == val
+    assert "--append" in argv
+
+    monkeypatch.setattr(mod.torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="CUDA GPU is not available"):
+        mod.main(["--output-csv", str(tmp_path / "leakage_comparison.csv")])
+
+
+def test_sp9_gpu_script_verifies_three_row_schema_and_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+
+    script_path = PROJECT_ROOT / "scripts" / "run_sp9_leaky_efficientnet_gpu.py"
+    spec = importlib.util.spec_from_file_location("run_sp9_leaky_efficientnet_gpu_schema", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    base_row: dict[str, Any] = {
+        "experiment_id": "LEAKY_CONTROL_frozen_lr_mobilenetv3_large_100",
+        "model_family": "frozen_lr",
+        "backbone": "mobilenetv3_large_100",
+        "hyperparams": "{}",
+        "seed": 42,
+        "n_total_images": 25331,
+        "n_train": 20308,
+        "n_val": 2448,
+        "n_test": 2575,
+        "clean_val_bal_acc": 0.49,
+        "clean_val_macro_f1": 0.37,
+        "clean_test_bal_acc": 0.45,
+        "clean_test_macro_f1": 0.34,
+        "clean_test_accuracy": 0.52,
+        "clean_test_mel_recall": 0.53,
+        "clean_test_malignant_roc_auc": 0.84,
+        "LEAKY_CONTROL_split_strategy": "LEAKY_CONTROL_image_stratified_split",
+        "LEAKY_CONTROL_val_bal_acc": 0.53,
+        "LEAKY_CONTROL_val_macro_f1": 0.39,
+        "LEAKY_CONTROL_test_bal_acc": 0.52,
+        "LEAKY_CONTROL_test_macro_f1": 0.38,
+        "LEAKY_CONTROL_test_accuracy": 0.54,
+        "LEAKY_CONTROL_test_mel_recall": 0.47,
+        "LEAKY_CONTROL_test_malignant_roc_auc": 0.84,
+        "LEAKY_CONTROL_bal_acc_delta": 0.07,
+        "LEAKY_CONTROL_macro_f1_delta": 0.04,
+        "LEAKY_CONTROL_accuracy_delta": 0.02,
+        "LEAKY_CONTROL_mel_recall_delta": -0.06,
+        "LEAKY_CONTROL_overlapping_lesion_count": 1342,
+        "LEAKY_CONTROL_test_sibling_count": 1568,
+        "LEAKY_CONTROL_test_non_sibling_count": 1007,
+        "LEAKY_CONTROL_test_sibling_rate": 0.608932,
+        "LEAKY_CONTROL_test_sibling_rate_pct": 60.89,
+        "LEAKY_CONTROL_test_sibling_bal_acc": 0.52,
+        "LEAKY_CONTROL_test_sibling_macro_f1": 0.38,
+        "LEAKY_CONTROL_test_non_sibling_bal_acc": 0.47,
+        "LEAKY_CONTROL_test_non_sibling_macro_f1": 0.32,
+        "LEAKY_CONTROL_sibling_vs_non_sibling_bal_acc_gap": 0.05,
+        "LEAKY_CONTROL_checkpoint": "in_memory_sklearn_pipeline",
+        "runtime_sec": 8.0,
+        "notes": "synthetic",
+    }
+    row_2 = dict(base_row, experiment_id="LEAKY_CONTROL_frozen_lr_efficientnet_b0", backbone="efficientnet_b0")
+    row_3 = dict(
+        base_row,
+        experiment_id="LEAKY_CONTROL_efficientnet_b0_efficientnet_b0",
+        model_family="efficientnet_b0",
+        backbone="efficientnet_b0",
+        LEAKY_CONTROL_checkpoint="models/LEAKY_CONTROL_leaky_image_split_efficientnet_b0.pt",
+    )
+
+    csv_path = tmp_path / "leakage_comparison.csv"
+    # Missing third row must fail verification.
+    pd.DataFrame([base_row, row_2], columns=list(LEAKY_CONTROL_COLUMNS)).to_csv(csv_path, index=False)
+    with pytest.raises(ValueError, match="Expected exactly 3 SP 9 rows"):
+        mod.verify_sp9_leakage_comparison_csv(csv_path)
+
+    # Full 3-row table passes verification and --allow-cpu invokes leaky_control_main with device=cpu.
+    captured_argv: list[list[str]] = []
+
+    def _fake_leaky_main(cli_argv: list[str]) -> int:
+        captured_argv.append(list(cli_argv))
+        pd.DataFrame([base_row, row_2, row_3], columns=list(LEAKY_CONTROL_COLUMNS)).to_csv(csv_path, index=False)
+        return 0
+
+    monkeypatch.setattr(mod.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(mod, "leaky_control_main", _fake_leaky_main)
+    rc = mod.main(["--allow-cpu", "--output-csv", str(csv_path)])
+    assert rc == 0
+    assert len(captured_argv) == 1
+    assert captured_argv[0][captured_argv[0].index("--device") + 1] == "cpu"
