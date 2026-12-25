@@ -543,19 +543,20 @@ def test_sp9_gpu_script_builds_exact_argv_and_blocks_cpu_by_default(
         mod.main(["--output-csv", str(tmp_path / "leakage_comparison.csv")])
 
 
-def test_sp9_gpu_script_verifies_three_row_schema_and_isolation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _load_sp9_gpu_script_module(module_name: str = "run_sp9_leaky_efficientnet_gpu_mod") -> Any:
     import importlib.util
 
     script_path = PROJECT_ROOT / "scripts" / "run_sp9_leaky_efficientnet_gpu.py"
-    spec = importlib.util.spec_from_file_location("run_sp9_leaky_efficientnet_gpu_schema", script_path)
+    assert script_path.is_file()
+    spec = importlib.util.spec_from_file_location(module_name, script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
 
-    base_row: dict[str, Any] = {
+
+def _make_sp9_rows() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    row_1: dict[str, Any] = {
         "experiment_id": "LEAKY_CONTROL_frozen_lr_mobilenetv3_large_100",
         "model_family": "frozen_lr",
         "backbone": "mobilenetv3_large_100",
@@ -598,14 +599,23 @@ def test_sp9_gpu_script_verifies_three_row_schema_and_isolation(
         "runtime_sec": 8.0,
         "notes": "synthetic",
     }
-    row_2 = dict(base_row, experiment_id="LEAKY_CONTROL_frozen_lr_efficientnet_b0", backbone="efficientnet_b0")
+    row_2 = dict(row_1, experiment_id="LEAKY_CONTROL_frozen_lr_efficientnet_b0", backbone="efficientnet_b0")
     row_3 = dict(
-        base_row,
+        row_1,
         experiment_id="LEAKY_CONTROL_efficientnet_b0_efficientnet_b0",
         model_family="efficientnet_b0",
         backbone="efficientnet_b0",
         LEAKY_CONTROL_checkpoint="models/LEAKY_CONTROL_leaky_image_split_efficientnet_b0.pt",
     )
+    return row_1, row_2, row_3
+
+
+def test_sp9_gpu_script_verifies_three_row_schema_and_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_sp9_gpu_script_module("run_sp9_leaky_efficientnet_gpu_schema")
+    base_row, row_2, row_3 = _make_sp9_rows()
 
     csv_path = tmp_path / "leakage_comparison.csv"
     # Missing third row must fail verification.
@@ -613,12 +623,14 @@ def test_sp9_gpu_script_verifies_three_row_schema_and_isolation(
     with pytest.raises(ValueError, match="Expected exactly 3 SP 9 rows"):
         mod.verify_sp9_leakage_comparison_csv(csv_path)
 
-    # Full 3-row table passes verification and --allow-cpu invokes leaky_control_main with device=cpu.
+    # Full 3-row write goes to the staged --output-csv temp path, then replaces csv_path atomically.
     captured_argv: list[list[str]] = []
 
     def _fake_leaky_main(cli_argv: list[str]) -> int:
         captured_argv.append(list(cli_argv))
-        pd.DataFrame([base_row, row_2, row_3], columns=list(LEAKY_CONTROL_COLUMNS)).to_csv(csv_path, index=False)
+        staged_csv = Path(cli_argv[cli_argv.index("--output-csv") + 1])
+        assert staged_csv != csv_path
+        pd.DataFrame([base_row, row_2, row_3], columns=list(LEAKY_CONTROL_COLUMNS)).to_csv(staged_csv, index=False)
         return 0
 
     monkeypatch.setattr(mod.torch.cuda, "is_available", lambda: False)
@@ -627,3 +639,191 @@ def test_sp9_gpu_script_verifies_three_row_schema_and_isolation(
     assert rc == 0
     assert len(captured_argv) == 1
     assert captured_argv[0][captured_argv[0].index("--device") + 1] == "cpu"
+    assert len(pd.read_csv(csv_path)) == 3
+    assert list(tmp_path.glob("*.tmp.csv")) == []
+
+
+def test_sp9_gpu_script_rejects_missing_baseline_csv_before_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_sp9_gpu_script_module("run_sp9_leaky_efficientnet_gpu_missing")
+    missing_csv = tmp_path / "nonexistent_leakage_comparison.csv"
+    calls: list[list[str]] = []
+
+    def _fail_if_called(cli_argv: list[str]) -> int:
+        calls.append(list(cli_argv))
+        return 0
+
+    monkeypatch.setattr(mod.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(mod, "leaky_control_main", _fail_if_called)
+    with pytest.raises(FileNotFoundError, match="Missing baseline leakage comparison CSV"):
+        mod.main(["--allow-cpu", "--output-csv", str(missing_csv)])
+    assert calls == []
+    assert not missing_csv.exists()
+
+
+@pytest.mark.parametrize(
+    ("case_name", "cli_extra", "row2_override", "error_match"),
+    [
+        ("disagreeing_seed", [], {"seed": 43}, "Column 'seed' must match"),
+        (
+            "disagreeing_splits",
+            [],
+            {"n_train": 20307, "n_val": 2449},
+            "must match across all rows",
+        ),
+        ("seed_cli_mismatch", ["--seed", "43"], {}, "Seed mismatch"),
+        (
+            "wrong_split_counts",
+            [],
+            None,
+            "Split count mismatch",
+        ),
+        ("fractional_seed", [], {"seed": 42.5}, "must be an integer"),
+    ],
+)
+def test_sp9_gpu_script_preflight_rejects_mismatched_baselines_before_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+    cli_extra: list[str],
+    row2_override: dict[str, Any] | None,
+    error_match: str,
+) -> None:
+    mod = _load_sp9_gpu_script_module(f"run_sp9_leaky_efficientnet_gpu_pre_{case_name}")
+    row_1, row_2, _ = _make_sp9_rows()
+    if row2_override is None:
+        row_1 = dict(
+            row_1,
+            n_total_images=100,
+            n_train=70,
+            n_val=15,
+            n_test=15,
+            LEAKY_CONTROL_test_sibling_count=9,
+            LEAKY_CONTROL_test_non_sibling_count=6,
+        )
+        row_2 = dict(
+            row_2,
+            n_total_images=100,
+            n_train=70,
+            n_val=15,
+            n_test=15,
+            LEAKY_CONTROL_test_sibling_count=9,
+            LEAKY_CONTROL_test_non_sibling_count=6,
+        )
+    else:
+        row_2 = dict(row_2, **row2_override)
+
+    csv_path = tmp_path / "leakage_comparison.csv"
+    pd.DataFrame([row_1, row_2], columns=list(LEAKY_CONTROL_COLUMNS)).to_csv(csv_path, index=False)
+    original_bytes = csv_path.read_bytes()
+    calls: list[list[str]] = []
+
+    def _fail_if_called(cli_argv: list[str]) -> int:
+        calls.append(list(cli_argv))
+        return 0
+
+    monkeypatch.setattr(mod.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(mod, "leaky_control_main", _fail_if_called)
+    with pytest.raises(ValueError, match=error_match):
+        mod.main(["--allow-cpu", "--output-csv", str(csv_path), *cli_extra])
+    assert calls == []
+    assert csv_path.read_bytes() == original_bytes
+    assert list(tmp_path.glob("*.tmp.csv")) == []
+
+
+@pytest.mark.parametrize(
+    ("case_name", "row3_override", "error_match"),
+    [
+        (
+            "mismatched_seed_and_siblings",
+            {
+                "seed": 43,
+                "LEAKY_CONTROL_test_sibling_count": 1549,
+                "LEAKY_CONTROL_test_non_sibling_count": 1026,
+            },
+            "Column 'seed' must match",
+        ),
+        (
+            "mismatched_siblings_same_seed",
+            {
+                "LEAKY_CONTROL_test_sibling_count": 1549,
+                "LEAKY_CONTROL_test_non_sibling_count": 1026,
+            },
+            "LEAKY_CONTROL_test_sibling_count",
+        ),
+        (
+            "mismatched_overlap_same_seed",
+            {"LEAKY_CONTROL_overlapping_lesion_count": 1300},
+            "LEAKY_CONTROL_overlapping_lesion_count",
+        ),
+        (
+            "fractional_sibling_count",
+            {"LEAKY_CONTROL_test_sibling_count": 1568.5},
+            "must be an integer",
+        ),
+    ],
+)
+def test_sp9_gpu_script_postrun_rejects_mismatched_third_row_without_mutating_csv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+    row3_override: dict[str, Any],
+    error_match: str,
+) -> None:
+    mod = _load_sp9_gpu_script_module(f"run_sp9_leaky_efficientnet_gpu_post_{case_name}")
+    row_1, row_2, row_3 = _make_sp9_rows()
+    stale_row_3 = dict(row_3, seed=43, notes="stale")
+    bad_row_3 = dict(row_3, **row3_override)
+
+    csv_path = tmp_path / "leakage_comparison.csv"
+    pd.DataFrame([row_1, row_2, stale_row_3], columns=list(LEAKY_CONTROL_COLUMNS)).to_csv(csv_path, index=False)
+    original_bytes = csv_path.read_bytes()
+
+    def _fake_leaky_main(cli_argv: list[str]) -> int:
+        staged_csv = Path(cli_argv[cli_argv.index("--output-csv") + 1])
+        pd.DataFrame([row_1, row_2, bad_row_3], columns=list(LEAKY_CONTROL_COLUMNS)).to_csv(staged_csv, index=False)
+        return 0
+
+    monkeypatch.setattr(mod.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(mod, "leaky_control_main", _fake_leaky_main)
+    with pytest.raises(ValueError, match=error_match):
+        mod.main(["--allow-cpu", "--seed", "42", "--output-csv", str(csv_path)])
+    assert csv_path.read_bytes() == original_bytes
+    assert list(tmp_path.glob("*.tmp.csv")) == []
+
+
+def test_sp9_gpu_script_replaces_stale_mismatched_efficientnet_row(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_sp9_gpu_script_module("run_sp9_leaky_efficientnet_gpu_replace_stale")
+    row_1, row_2, row_3 = _make_sp9_rows()
+    stale_row_3 = dict(
+        row_3,
+        seed=43,
+        LEAKY_CONTROL_test_sibling_count=1549,
+        LEAKY_CONTROL_test_non_sibling_count=1026,
+        notes="stale_seed_43",
+    )
+    csv_path = tmp_path / "leakage_comparison.csv"
+    pd.DataFrame([row_1, row_2, stale_row_3], columns=list(LEAKY_CONTROL_COLUMNS)).to_csv(csv_path, index=False)
+
+    def _fake_leaky_main(cli_argv: list[str]) -> int:
+        staged_csv = Path(cli_argv[cli_argv.index("--output-csv") + 1])
+        pd.DataFrame([row_1, row_2, dict(row_3, notes="fresh_seed_42")], columns=list(LEAKY_CONTROL_COLUMNS)).to_csv(
+            staged_csv, index=False
+        )
+        return 0
+
+    monkeypatch.setattr(mod.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(mod, "leaky_control_main", _fake_leaky_main)
+    rc = mod.main(["--allow-cpu", "--seed", "42", "--output-csv", str(csv_path)])
+    assert rc == 0
+    updated_df = pd.read_csv(csv_path)
+    assert len(updated_df) == 3
+    assert updated_df["seed"].astype(int).tolist() == [42, 42, 42]
+    assert updated_df["LEAKY_CONTROL_test_sibling_count"].astype(int).tolist() == [1568, 1568, 1568]
+    assert updated_df.loc[2, "notes"] == "fresh_seed_42"
+    assert list(tmp_path.glob("*.tmp.csv")) == []

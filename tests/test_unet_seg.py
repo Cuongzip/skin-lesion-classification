@@ -441,3 +441,116 @@ def test_evaluate_roi_three_modes_locked_test_guard_and_schema(
     assert res.n_test_samples == len(df)
     assert res.full_logits_max_diff == pytest.approx(0.0, abs=1e-6)
     assert out_csv.is_file()
+
+
+def test_evaluate_roi_three_modes_locked_test_rejects_npz_temperature_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    import src.evaluation.raw_audit as raw_audit_mod
+    from src.config import CLASS_TO_IDX, NUM_CLASSES
+    from src.evaluation.calibration import (
+        apply_temperature_scaling,
+        fit_temperature_scaling,
+        save_calibration_temp_json,
+        save_h4_logits_npz,
+    )
+    from src.evaluation.thresholding import save_referral_config, select_referral_threshold
+
+    rng = np.random.default_rng(11)
+    rows: list[dict[str, object]] = []
+    for cls_name in CLASS_NAMES:
+        img_id = f"SYN_test_{cls_name}"
+        img_rel = f"images/test/{cls_name}/{img_id}.jpg"
+        mask_rel = f"masks/test/{cls_name}/{img_id}.png"
+        (tmp_path / img_rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / mask_rel).parent.mkdir(parents=True, exist_ok=True)
+        rgb = rng.integers(80, 180, size=(224, 224, 3), dtype=np.uint8)
+        mask = np.zeros((224, 224), dtype=np.uint8)
+        mask[64:160, 64:160] = 255
+        Image.fromarray(rgb, mode="RGB").save(tmp_path / img_rel, format="JPEG")
+        Image.fromarray(mask, mode="L").save(tmp_path / mask_rel, format="PNG")
+        rows.append(
+            {
+                "image": img_id,
+                "label": cls_name,
+                "split": "test",
+                "image_path": img_rel,
+                "mask_path": mask_rel,
+                "lesion_id": f"L_test_{cls_name}",
+                "age_approx": 55.0,
+                "sex": "male",
+                "anatom_site_general": "anterior torso",
+            }
+        )
+    df = pd.DataFrame(rows)
+    y_test = df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
+    full_logits = rng.normal(0.0, 0.5, size=(len(df), NUM_CLASSES)).astype(np.float32)
+    full_logits[np.arange(len(df)), y_test] += 1.5
+
+    cal_res = replace(fit_temperature_scaling(full_logits, y_test, split="val"), temperature=0.05)
+    probs = apply_temperature_scaling(full_logits, 0.05)
+    sel = select_referral_threshold(y_test, probs, min_sensitivity=0.90, split="val")
+
+    models_dir = tmp_path / "models"
+    cal_json = save_calibration_temp_json(
+        cal_res,
+        models_dir / "calibration_temp.json",
+        model_id="ensemble_4models_tta4x",
+        checkpoints=[models_dir / "ckpt.pt"],
+        weights=[1.0],
+        use_tta=True,
+    )
+    ref_json = save_referral_config(
+        sel,
+        models_dir / "referral_config.json",
+        temperature=0.05,
+        model_id="ensemble_4models_tta4x",
+    )
+    test_npz = save_h4_logits_npz(
+        models_dir / "test_logits.npz",
+        logits=full_logits,
+        image_ids=df["image"].to_numpy(dtype=str),
+        labels=y_test,
+        temperature=0.10,
+    )
+
+    unet = build_mini_unet(encoder_name="mobilenet_v2", encoder_weights=None)
+    unet_calls = 0
+    ensemble_calls = 0
+
+    def _fail_unet_forward(*args: object, **kwargs: object) -> torch.Tensor:
+        nonlocal unet_calls
+        unet_calls += 1
+        raise AssertionError(f"unet.forward must not run on temperature mismatch: {args}, {kwargs}")
+
+    def _fail_ensemble(*args: object, **kwargs: object) -> np.ndarray:
+        nonlocal ensemble_calls
+        ensemble_calls += 1
+        raise AssertionError(f"predict_locked_ensemble_on_rgb_list must not run: {args}, {kwargs}")
+
+    monkeypatch.setattr(unet, "forward", _fail_unet_forward)
+    monkeypatch.setattr(raw_audit_mod, "predict_locked_ensemble_on_rgb_list", _fail_ensemble)
+
+    out_csv = tmp_path / "tables" / "w5_1_roi_3modes_test.csv"
+    with pytest.raises(ValueError, match="Temperature mismatch"):
+        evaluate_roi_three_modes_locked_test(
+            unet,
+            df,
+            allow_test_eval=True,
+            raw_dir=tmp_path,
+            test_logits_path=test_npz,
+            calibration_temp_path=cal_json,
+            referral_config_path=ref_json,
+            batch_size=4,
+            parity_check_samples=4,
+            device="cpu",
+            use_amp=False,
+            output_csv=out_csv,
+        )
+
+    assert unet_calls == 0
+    assert ensemble_calls == 0
+    assert not out_csv.exists()
