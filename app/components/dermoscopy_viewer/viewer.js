@@ -48,7 +48,6 @@ export default function (component) {
   const labelRight = shell.querySelector(".dv-label-right");
   const splitReadout = shell.querySelector(".dv-split-readout");
 
-  const oodBanner = shell.querySelector(".dv-ood-banner");
   const emptyNotice = shell.querySelector(".dv-empty-notice");
   const singleStage = shell.querySelector(".dv-stage-single");
   const dualStage = shell.querySelector(".dv-stage-dual");
@@ -253,15 +252,6 @@ export default function (component) {
       btn.setAttribute("aria-pressed", Math.abs(z - state.zoom) < 0.001 ? "true" : "false");
     }
 
-    if (oodBanner) {
-      if (d.oodHold && d.oodBannerText) {
-        oodBanner.hidden = false;
-        oodBanner.textContent = d.oodBannerText;
-      } else {
-        oodBanner.hidden = true;
-      }
-    }
-
     const showEmptyGradcam =
       !d.oodHold &&
       !d.hasGradcam &&
@@ -279,7 +269,7 @@ export default function (component) {
     if (dualStage) dualStage.hidden = !isDual;
 
     if (layerBar) {
-      layerBar.hidden = isDual;
+      layerBar.hidden = isDual || Boolean(d.oodHold);
     }
 
     if (!isDual) {
@@ -320,7 +310,7 @@ export default function (component) {
         if (splitReadout) splitReadout.hidden = true;
         if (labelLeft) {
           labelLeft.textContent = d.oodHold
-            ? labels.oodImageLabel || "Ảnh đầu vào (tạm giữ OOD)"
+            ? labels.oodImageLabel || "Ảnh đầu vào"
             : useEffective
               ? labels.compareBase || "Ảnh gốc"
               : labels.original || "Ảnh soi da gốc";

@@ -51,41 +51,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.cs-lib-btn {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  border: none;
-  background: transparent;
-  color: #0F6B66;
-  font-family: inherit;
-  font-size: 0.8125rem;
-  font-weight: 500;
-  padding: 5px 8px;
-  margin-right: -8px;
-  border-radius: 5px;
-  cursor: pointer;
-  touch-action: manipulation;
-  transition: background-color 140ms var(--cs-ease), color 140ms var(--cs-ease), transform 110ms var(--cs-ease);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .cs-lib-btn:hover {
-    background: #EFF7F6;
-    color: #0B5652;
-  }
-}
-
-.cs-lib-btn:active {
-  transform: scale(0.98);
-}
-
-.cs-lib-btn:focus-visible {
-  outline: 2px solid #0F6B66;
-  outline-offset: 2px;
-}
-
 .cs-rail {
   display: flex;
   align-items: flex-start;
@@ -246,10 +211,6 @@
 }
 
 @media (max-width: 640px), (pointer: coarse) {
-  .cs-lib-btn {
-    min-height: 40px;
-  }
-
   .cs-item {
     min-width: 58px;
   }
