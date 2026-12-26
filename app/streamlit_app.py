@@ -24,6 +24,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.components.case_library import mount_case_library  # noqa: E402
 from app.components.case_strip import (  # noqa: E402
     encode_thumbnail_data_uri,
     mount_case_strip,
@@ -121,8 +122,8 @@ _SITE_CLEAN_LABELS: Final[dict[str, str | None]] = {
     "Vùng miệng / sinh dục": "oral/genital",
 }
 
-_META_MODE_USE: Final[str] = "Dùng thông tin lâm sàng đi kèm (nếu có)"
-_META_MODE_OMIT: Final[str] = "Bỏ trống toàn bộ (dùng trung vị tuổi tập huấn luyện và nhãn không rõ)"
+_META_MODE_USE: Final[str] = "Dùng thông tin đi kèm (nếu có)"
+_META_MODE_OMIT: Final[str] = "Bỏ trống (dùng trung vị tuổi và không rõ)"
 
 
 def _fmt_vi_decimal(value: float, decimals: int = 2) -> str:
@@ -149,15 +150,35 @@ def _get_cached_bundle() -> LoadedScreeningBundle:
     return load_screening_bundle()
 
 
-@st.cache_data(max_entries=32, show_spinner=False)
-def _get_cached_thumbnail_uri(image_path_str: str, mtime_ns: int) -> str | None:
+@st.cache_data(max_entries=64, show_spinner=False)
+def _get_cached_thumbnail_uri(image_path_str: str, mtime_ns: int, size: int = 108) -> str | None:
     """Cache small square JPEG thumbnails so reruns never re-read or re-encode sample cards."""
     _ = mtime_ns
     try:
         rgb = load_rgb_image(Path(image_path_str))
     except Exception:
         return None
-    return encode_thumbnail_data_uri(rgb, size=108)
+    return encode_thumbnail_data_uri(rgb, size=size)
+
+
+def _format_short_filename(filename: str, max_len: int = 28) -> str:
+    """Middle-ellipsize long upload filenames while preserving the file extension."""
+    clean_name = Path(filename or "image.png").name
+    if len(clean_name) <= max_len:
+        return clean_name
+    suffix = Path(clean_name).suffix
+    if not suffix or len(suffix) > 10 or len(suffix) >= max_len - 4:
+        keep = max(4, max_len - 1)
+        head = (keep + 1) // 2
+        tail = keep - head
+        return f"{clean_name[:head]}…{clean_name[-tail:]}" if tail > 0 else f"{clean_name[:head]}…"
+    stem = clean_name[: len(clean_name) - len(suffix)]
+    budget = max(4, max_len - len(suffix) - 1)
+    head = max(2, (budget * 3) // 5)
+    tail = max(2, budget - head)
+    if head + tail >= len(stem):
+        return clean_name
+    return f"{stem[:head]}…{stem[-tail:]}{suffix}"
 
 
 def _load_sample_cases_safe() -> dict[str, Any] | None:
@@ -216,7 +237,7 @@ def _build_pending_workspace_html(
     """Build an aligned two-column pending view that replaces any prior case subtree before compute."""
     preview_src = _encode_pending_preview_uri(selected_rgb)
     safe_subject = html.escape(neutral_subject)
-    layer_label = "Ảnh đầu vào (đang kiểm định OOD)" if is_ood_input else "Ảnh đầu vào"
+    layer_label = "Ảnh đầu vào"
     status_title = "Đang kiểm định ảnh đầu vào..." if is_ood_input else f"Đang phân tích {neutral_subject}..."
     status_detail = (
         "Kiểm tra độ tương đồng với ảnh soi da chuẩn trước khi quyết định hiển thị kết quả."
@@ -567,7 +588,6 @@ def _inject_scoped_styles() -> None:
         .st-key-ctx_edit_meta button,
         .st-key-ctx_prev_case button,
         .st-key-ctx_next_case button,
-        .st-key-ctx_back_to_cases button,
         .st-key-ctx_replace_upload button,
         .st-key-ctx_remove_upload button,
         .st-key-upload_back_to_cases button {{
@@ -582,7 +602,6 @@ def _inject_scoped_styles() -> None:
             .st-key-ctx_edit_meta button:hover,
             .st-key-ctx_prev_case button:hover,
             .st-key-ctx_next_case button:hover,
-            .st-key-ctx_back_to_cases button:hover,
             .st-key-ctx_replace_upload button:hover,
             .st-key-ctx_remove_upload button:hover,
             .st-key-upload_back_to_cases button:hover {{
@@ -692,6 +711,7 @@ def _format_inline_metadata(
     sex: Any,
     site: Any,
     omitted: bool = False,
+    include_empty_placeholder: bool = True,
 ) -> str:
     if omitted:
         return "Bỏ trống thông tin lâm sàng"
@@ -705,7 +725,9 @@ def _format_inline_metadata(
     site_vi = _format_metadata_value_vi(site, _SITE_CLEAN_LABELS)
     if site_vi != "Không rõ":
         parts.append(site_vi)
-    return ", ".join(parts) if parts else "Chưa nhập thông tin lâm sàng"
+    if parts:
+        return ", ".join(parts)
+    return "Chưa nhập thông tin lâm sàng" if include_empty_placeholder else ""
 
 
 def _neutral_case_label(index_1based: int) -> str:
@@ -775,6 +797,8 @@ def _ensure_session_defaults(
     st.session_state.setdefault("last_uploader_had_file", False)
     st.session_state.setdefault("input_switch_seq", 0)
     st.session_state.setdefault("last_strip_select_event_id", "")
+    st.session_state.setdefault("last_library_select_event_id", "")
+    st.session_state.setdefault("library_selection_pending_rerun", False)
     st.session_state.setdefault("strip_scroll_nonce", 0)
 
     if "analysis_config" not in st.session_state:
@@ -865,8 +889,29 @@ def _switch_to_upload(*, clear_existing: bool = False) -> None:
         st.session_state["upload_nonce"] = int(st.session_state.get("upload_nonce", 0)) + 1
 
 
-def _render_top_bar(*, has_curated_cases: bool, bundle_ready: bool) -> None:
+def _clear_upload_and_return_to_case(available_cases: list[dict[str, Any]]) -> None:
+    """Purge all uploaded image state/caches and return to the active curated sample when available."""
+    existing = st.session_state.get("upload_state")
+    old_fp = str(existing["fingerprint"]) if isinstance(existing, dict) and existing.get("fingerprint") else None
+    _purge_upload_cache(old_fp)
+    st.session_state["upload_state"] = None
+    st.session_state["upload_error"] = None
+    st.session_state["last_uploader_had_file"] = False
+    st.session_state["upload_nonce"] = int(st.session_state.get("upload_nonce", 0)) + 1
+    valid_ids = {str(item["case_id"]) for item in available_cases}
+    saved_id = st.session_state.get("selected_case_id")
+    target_id = str(saved_id) if saved_id in valid_ids else _choose_default_case_id(available_cases)
+    if target_id is not None:
+        _switch_to_case(target_id)
+    else:
+        st.session_state["input_mode"] = "upload"
+        st.session_state["active_panel"] = None
+        _bump_input_switch_seq()
+
+
+def _render_top_bar(*, has_curated_cases: bool, bundle_ready: bool, input_mode: str) -> None:
     active_panel = st.session_state.get("active_panel")
+    show_upload_action = input_mode not in {"upload", "ood"}
 
     with st.container(key="workspace_top_bar", border=False):
         col_title, col_actions = st.columns([1.55, 1.0], vertical_alignment="center", gap="small")
@@ -901,7 +946,7 @@ def _render_top_bar(*, has_curated_cases: bool, bundle_ready: bool) -> None:
                 st.session_state["active_panel"] = None if active_panel == "settings" else "settings"
                 st.rerun()
 
-            if st.button(
+            if show_upload_action and st.button(
                 "Tải ảnh",
                 key="top_btn_upload",
                 type="primary",
@@ -965,21 +1010,18 @@ def _render_case_meta_editor_body(
     edit_nonce = int(st.session_state.get("meta_edit_nonce", 0))
     field_suffix = f"ca_{slot:02d}_{edit_nonce}"
 
-    with st.container(key="case_meta_panel", border=not in_dialog):
+    with st.container(key="case_meta_panel", border=not in_dialog, gap="small"):
         if not in_dialog:
             head_l, head_r = st.columns([3.0, 1.0], vertical_alignment="center")
             with head_l:
-                st.subheader(f"Sửa thông tin lâm sàng ({neutral_label})", anchor=False)
+                st.subheader(f"Thông tin lâm sàng ({neutral_label})", anchor=False)
             with head_r, st.container(horizontal=True, horizontal_alignment="right"):
                 if st.button("Đóng", key="close_case_meta_btn", type="tertiary"):
                     st.session_state["active_panel"] = None
                     st.rerun()
 
         if omit_all_meta:
-            st.info(
-                "Cài đặt hiện đang bỏ trống toàn bộ siêu dữ liệu khi suy luận. "
-                "Thay đổi của ca này vẫn được lưu riêng và sẽ áp dụng khi bật lại siêu dữ liệu."
-            )
+            st.info("Cài đặt hiện bỏ trống siêu dữ liệu khi suy luận. Thay đổi vẫn được lưu riêng cho ca này.")
 
         with st.form(f"case_meta_form_{field_suffix}", border=False):
             init_age = (
@@ -1036,20 +1078,17 @@ def _render_case_meta_editor_body(
                 st.session_state["active_panel"] = None
                 st.rerun()
 
-        with st.container(horizontal=True, horizontal_alignment="distribute", gap="small"):
-            if st.button(
-                "Khôi phục mặc định của ca",
-                key=f"reset_case_meta_ca_{slot:02d}",
-                type="secondary",
-                disabled=not is_overridden,
-            ):
-                st.session_state["case_metadata_overrides"].pop(case_id, None)
-                st.session_state["meta_edit_nonce"] = edit_nonce + 1
-                st.session_state["active_panel"] = None
-                st.rerun()
-            if in_dialog and st.button("Đóng", key="close_case_meta_btn", type="tertiary"):
-                st.session_state["active_panel"] = None
-                st.rerun()
+        if st.button(
+            "Khôi phục mặc định của ca",
+            key=f"reset_case_meta_ca_{slot:02d}",
+            type="secondary",
+            width="stretch",
+            disabled=not is_overridden,
+        ):
+            st.session_state["case_metadata_overrides"].pop(case_id, None)
+            st.session_state["meta_edit_nonce"] = edit_nonce + 1
+            st.session_state["active_panel"] = None
+            st.rerun()
 
 
 def _open_case_meta_editor(
@@ -1078,7 +1117,7 @@ def _render_settings_body(bundle: LoadedScreeningBundle, *, in_dialog: bool) -> 
     cfg = dict(st.session_state["analysis_config"])
     median_age = f"{bundle.metadata_preprocessor.age_median_:.0f}"
 
-    with st.container(key="settings_panel", border=not in_dialog):
+    with st.container(key="settings_panel", border=not in_dialog, gap="small"):
         if not in_dialog:
             head_l, head_r = st.columns([3.0, 1.0], vertical_alignment="center")
             with head_l:
@@ -1090,23 +1129,20 @@ def _render_settings_body(bundle: LoadedScreeningBundle, *, in_dialog: bool) -> 
 
         with st.form("analysis_settings_form", border=False):
             use_tta = st.toggle(
-                "Bật TTA 4x đối xứng",
+                "TTA 4x đối xứng",
                 value=bool(cfg["use_tta"]),
-                help="Mặc định theo cấu hình khóa của gói mô hình.",
+                help="Mặc định theo cấu hình khóa của mô hình.",
                 key="form_use_tta",
             )
             use_roi = st.toggle(
-                "Cắt ROI tổn thương bằng Mini U-Net",
+                "Cắt ROI bằng Mini U-Net",
                 value=bool(cfg["use_mini_unet_roi"]) and bundle.mini_unet is not None,
                 disabled=bundle.mini_unet is None,
-                help=(
-                    "Tắt mặc định. Khi bật, phân đoạn tổn thương và đệm biên 15%; "
-                    "tự giữ ảnh gốc nếu mặt nạ ngoài ngưỡng 3%-92%."
-                ),
+                help="Phân đoạn tổn thương và đệm biên 15%; tự giữ ảnh gốc nếu mặt nạ ngoài ngưỡng 3%-92%.",
                 key="form_use_roi",
             )
             if bundle.mini_unet is None:
-                st.caption("Trọng số Mini U-Net chưa sẵn sàng trong thư mục models/.")
+                st.caption("Chưa nạp trọng số Mini U-Net trong thư mục models/.")
 
             gradcam_options = ["Lớp dự đoán Top-1"] + [f"{c} ({_SHORT_CLASS_NAMES_VI[c]})" for c in CLASS_NAMES]
             current_idx = cfg["gradcam_target_idx"]
@@ -1126,7 +1162,7 @@ def _render_settings_body(bundle: LoadedScreeningBundle, *, in_dialog: bool) -> 
             meta_options = [_META_MODE_USE, _META_MODE_OMIT]
             meta_default_idx = 1 if bool(cfg["omit_all_meta"]) else 0
             meta_choice = st.radio(
-                f"Xử lý thông tin lâm sàng (trung vị tuổi tập huấn luyện: {median_age} tuổi)",
+                f"Thông tin lâm sàng (trung vị tuổi: {median_age})",
                 options=meta_options,
                 index=meta_default_idx,
                 key="form_meta_behavior",
@@ -1148,10 +1184,6 @@ def _render_settings_body(bundle: LoadedScreeningBundle, *, in_dialog: bool) -> 
                 st.session_state["active_panel"] = None
                 st.rerun()
 
-        if in_dialog and st.button("Đóng", key="close_settings_btn", type="tertiary", width="stretch"):
-            st.session_state["active_panel"] = None
-            st.rerun()
-
 
 def _open_settings_panel(bundle: LoadedScreeningBundle) -> None:
     opened = _invoke_in_dialog(
@@ -1172,14 +1204,80 @@ def _make_square_thumbnail(image_path: Path, size: int = 160) -> Image.Image | N
     return ImageOps.fit(Image.fromarray(rgb, mode="RGB"), (size, size), method=Image.Resampling.BILINEAR)
 
 
+def _handle_case_library_select() -> None:
+    """Process CCv2 library grid clicks inside callback and request full rerun to close modal."""
+    comp_val = st.session_state.get("case_library_grid")
+    if comp_val is None:
+        return
+    sel = getattr(comp_val, "select", None)
+    if sel is None and isinstance(comp_val, dict):
+        sel = comp_val.get("select")
+    if not isinstance(sel, dict):
+        return
+    event_id = str(sel.get("event_id", "")).strip()
+    if not event_id or event_id == str(st.session_state.get("last_library_select_event_id", "")):
+        return
+    st.session_state["last_library_select_event_id"] = event_id
+
+    kind = str(sel.get("kind", ""))
+    if kind == "case" and sel.get("case_id"):
+        _switch_to_case(str(sel["case_id"]))
+        st.session_state["library_selection_pending_rerun"] = True
+    elif kind == "ood":
+        _switch_to_ood()
+        st.session_state["library_selection_pending_rerun"] = True
+
+
+def _build_case_library_payload(
+    available_cases: list[dict[str, Any]],
+    *,
+    active_case_id: str | None,
+    is_ood_active: bool,
+) -> dict[str, Any]:
+    case_items: list[dict[str, Any]] = []
+    for item in available_cases:
+        img_path: Path = item["image_path"]
+        try:
+            mtime_ns = img_path.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        thumb_src = _get_cached_thumbnail_uri(str(img_path), mtime_ns, size=224)
+        case_items.append(
+            {
+                "caseId": str(item["case_id"]),
+                "label": str(item["neutral_label"]),
+                "shortNum": f"{int(item['slot']):02d}",
+                "thumbSrc": thumb_src,
+            }
+        )
+
+    ood_item: dict[str, Any] | None = None
+    if DEFAULT_OOD_SAMPLE_IMAGE_PATH.is_file():
+        try:
+            ood_mtime = DEFAULT_OOD_SAMPLE_IMAGE_PATH.stat().st_mtime_ns
+        except OSError:
+            ood_mtime = 0
+        ood_item = {
+            "thumbSrc": _get_cached_thumbnail_uri(str(DEFAULT_OOD_SAMPLE_IMAGE_PATH), ood_mtime, size=112),
+        }
+
+    return {
+        "cases": case_items,
+        "ood": ood_item,
+        "activeCaseId": active_case_id,
+        "isOodActive": is_ood_active,
+    }
+
+
 def _render_library_grid(
     available_cases: list[dict[str, Any]],
     *,
     key_prefix: str,
     active_case_id: str | None,
 ) -> None:
+    """Native grid fallback when Custom Components v2 is unavailable."""
     if not available_cases:
-        st.info("Không tìm thấy tệp ảnh nào của bộ ca mẫu trên máy cục bộ. Bạn có thể chuyển sang mục Tải ảnh.")
+        st.info("Không tìm thấy tệp ảnh ca mẫu trên máy cục bộ. Bạn có thể chuyển sang mục Tải ảnh.")
         return
 
     grid_fn = getattr(st, "grid", None)
@@ -1189,30 +1287,17 @@ def _render_library_grid(
             slot = int(item["slot"])
             neutral_label = str(item["neutral_label"])
             is_active = active_case_id == item["case_id"]
-            meta = item["entry"].get("metadata", {})
-            meta_line = _format_inline_metadata(
-                age=meta.get("age_approx"),
-                sex=meta.get("sex"),
-                site=meta.get("anatom_site_general"),
-            )
-            with grid.cell(), st.container(border=True):
+            with grid.cell(), st.container(border=False, gap="small"):
                 thumb = _make_square_thumbnail(item["image_path"], size=160)
                 if thumb is not None:
                     _render_image(thumb, alt=f"Ảnh soi da mẫu {neutral_label}", width="stretch")
                 else:
-                    st.caption(f"Không đọc được ảnh {neutral_label}.")
-                st.html(
-                    f"""
-                    <div style="font-size: 0.8125rem; color: {_MUTED}; line-height: 1.35; margin: 2px 0 6px 0;">
-                        {html.escape(meta_line)}
-                    </div>
-                    """
-                )
-                btn_label = f"{neutral_label} (đang xem)" if is_active else neutral_label
+                    st.caption(f"Không đọc được {neutral_label}.")
                 if st.button(
-                    btn_label,
+                    neutral_label,
                     key=f"{key_prefix}_ca_{slot:02d}",
                     type="primary" if is_active else "secondary",
+                    icon=":material/check:" if is_active else None,
                     width="stretch",
                 ):
                     _switch_to_case(str(item["case_id"]))
@@ -1226,15 +1311,15 @@ def _render_library_grid(
             slot = int(item["slot"])
             neutral_label = str(item["neutral_label"])
             is_active = active_case_id == item["case_id"]
-            with col, st.container(border=True):
+            with col, st.container(border=False, gap="small"):
                 thumb = _make_square_thumbnail(item["image_path"], size=160)
                 if thumb is not None:
                     _render_image(thumb, alt=f"Ảnh soi da mẫu {neutral_label}", width="stretch")
-                btn_label = f"{neutral_label} (đang xem)" if is_active else neutral_label
                 if st.button(
-                    btn_label,
+                    neutral_label,
                     key=f"{key_prefix}_ca_{slot:02d}",
                     type="primary" if is_active else "secondary",
+                    icon=":material/check:" if is_active else None,
                     width="stretch",
                 ):
                     _switch_to_case(str(item["case_id"]))
@@ -1242,40 +1327,31 @@ def _render_library_grid(
 
 
 def _render_ood_library_row(*, key_prefix: str, is_active: bool) -> None:
+    """Native OOD sample selector fallback when Custom Components v2 is unavailable."""
     if not DEFAULT_OOD_SAMPLE_IMAGE_PATH.is_file():
         return
-    with st.container(border=True):
-        c_img, c_txt, c_act = st.columns([0.4, 2.3, 0.9], vertical_alignment="center", gap="small")
-        with c_img:
-            thumb = _make_square_thumbnail(DEFAULT_OOD_SAMPLE_IMAGE_PATH, size=112)
-            if thumb is not None:
-                _render_image(thumb, alt="Ảnh thường minh họa kiểm tra ngoài phân phối OOD", width="stretch")
-        with c_txt:
-            st.html(
-                f"""
-                <div style="font-family: {_SANS_FONT};">
-                    <div style="font-size: 0.9375rem; font-weight: 600; color: {_INK};">
-                        Mẫu kiểm tra ngoài phân phối (OOD)
-                    </div>
-                    <div style="font-size: 0.8125rem; color: {_MUTED}; margin-top: 2px; line-height: 1.4;">
-                        Tách riêng khỏi 10 ca soi da lâm sàng. Dùng để kiểm chứng cơ chế tạm giữ kết quả khi ảnh không giống ảnh soi da chuẩn.
-                    </div>
-                </div>
-                """
-            )
-        with c_act:
-            btn_text = "Đang xem mẫu OOD" if is_active else "Mở mẫu OOD"
-            if st.button(
-                btn_text,
-                key=f"{key_prefix}_open_ood",
-                type="primary" if is_active else "secondary",
-                width="stretch",
-            ):
-                _switch_to_ood()
-                st.rerun()
+    st.html(f'<hr style="border: none; border-top: 1px solid {_BORDER}; margin: 8px 0;" />')
+    c_img, c_btn = st.columns([0.25, 2.75], vertical_alignment="center", gap="small")
+    with c_img:
+        thumb = _make_square_thumbnail(DEFAULT_OOD_SAMPLE_IMAGE_PATH, size=96)
+        if thumb is not None:
+            _render_image(thumb, alt="Ảnh mẫu kiểm tra ngoài phân phối OOD", width="stretch")
+    with c_btn:
+        if st.button(
+            "Mẫu kiểm tra ngoài phân phối (OOD)",
+            key=f"{key_prefix}_open_ood",
+            type="primary" if is_active else "secondary",
+            icon=":material/check:" if is_active else None,
+            width="stretch",
+        ):
+            _switch_to_ood()
+            st.rerun()
 
 
 def _render_library_body(available_cases: list[dict[str, Any]], *, in_dialog: bool) -> None:
+    if st.session_state.pop("library_selection_pending_rerun", False):
+        st.rerun()
+
     active_case_id = (
         str(st.session_state["selected_case_id"])
         if st.session_state.get("input_mode") == "case" and st.session_state.get("selected_case_id")
@@ -1283,25 +1359,37 @@ def _render_library_body(available_cases: list[dict[str, Any]], *, in_dialog: bo
     )
     is_ood_active = st.session_state.get("input_mode") == "ood"
 
-    with st.container(key="library_panel", border=not in_dialog):
-        head_l, head_r = st.columns([3.0, 1.0], vertical_alignment="center")
-        with head_l:
-            if not in_dialog:
-                st.subheader(f"Thư viện ca mẫu ({len(available_cases)} ảnh soi da)", anchor=False)
-            st.caption("Nhãn chẩn đoán tham chiếu được ẩn trước khi đối chiếu để tránh thiên lệch quan sát.")
-        with head_r, st.container(horizontal=True, horizontal_alignment="right"):
-            if st.button("Đóng", key="close_library_btn", type="tertiary"):
-                st.session_state["active_panel"] = None
-                st.rerun()
+    with st.container(key="library_panel", border=not in_dialog, gap="small"):
+        if not in_dialog:
+            head_l, head_r = st.columns([3.0, 1.0], vertical_alignment="center")
+            with head_l:
+                st.subheader("Thư viện ca mẫu", anchor=False)
+            with head_r, st.container(horizontal=True, horizontal_alignment="right"):
+                if st.button("Đóng", key="close_library_btn", type="tertiary"):
+                    st.session_state["active_panel"] = None
+                    st.rerun()
+
+        if is_ccv2_available() and (available_cases or DEFAULT_OOD_SAMPLE_IMAGE_PATH.is_file()):
+            payload = _build_case_library_payload(
+                available_cases,
+                active_case_id=active_case_id,
+                is_ood_active=is_ood_active,
+            )
+            mounted = mount_case_library(
+                payload,
+                key="case_library_grid",
+                on_select_change=_handle_case_library_select,
+            )
+            if mounted is not None:
+                return
 
         _render_library_grid(available_cases, key_prefix="lib", active_case_id=active_case_id)
-        st.space("small")
         _render_ood_library_row(key_prefix="lib", is_active=is_ood_active)
 
 
 def _open_library_panel(available_cases: list[dict[str, Any]]) -> None:
     opened = _invoke_in_dialog(
-        f"Thư viện ca mẫu ({len(available_cases)} ảnh soi da)",
+        "Thư viện ca mẫu",
         lambda: _render_library_body(available_cases, in_dialog=True),
         width="large",
     )
@@ -1346,9 +1434,7 @@ def _render_upload_workspace(bundle: LoadedScreeningBundle, *, available_cases: 
         head_l, head_r = st.columns([2.2, 1.0], vertical_alignment="center", gap="small")
         with head_l:
             st.subheader("Tải ảnh soi da cục bộ", anchor=False)
-            st.caption(
-                "Hỗ trợ tệp JPEG hoặc PNG (tối đa 24 MP). Ảnh chỉ được xử lý cục bộ trong phiên hiện tại, không tải lên hay lưu ở dịch vụ ngoài."
-            )
+            st.caption("JPEG hoặc PNG (tối đa 24 MP). Ảnh chỉ xử lý cục bộ trong phiên hiện tại.")
         with head_r, st.container(horizontal=True, horizontal_alignment="right"):
             if available_cases and st.button(
                 "Quay lại ca mẫu",
@@ -1421,12 +1507,11 @@ def _render_upload_workspace(bundle: LoadedScreeningBundle, *, available_cases: 
             st.error(str(st.session_state["upload_error"]))
 
         if upload_state is None:
-            st.info(
-                "Chọn một ảnh JPEG hoặc PNG để xem trước, bổ sung thông tin lâm sàng tùy chọn và nhấn Phân tích ảnh."
-            )
             return
 
         rgb_img: NDArray[np.uint8] = upload_state["rgb"]
+        full_name = str(upload_state["name"])
+        short_name = _format_short_filename(full_name)
         col_prev, col_form = st.columns([1.05, 1.0], gap="large")
         with col_prev:
             with st.container(key="upload_preview_stage", border=False):
@@ -1434,14 +1519,17 @@ def _render_upload_workspace(bundle: LoadedScreeningBundle, *, available_cases: 
                 h, w = int(rgb_img.shape[0]), int(rgb_img.shape[1])
                 st.html(
                     f"""
-                    <div style="
-                        color: {_VIEWER_MUTED};
-                        font-size: 0.8125rem;
-                        text-align: center;
-                        margin-top: 6px;
-                        font-variant-numeric: tabular-nums;
-                    ">
-                        {html.escape(str(upload_state["name"]))} ({w} × {h} px)
+                    <div
+                        title="{html.escape(full_name, quote=True)}"
+                        style="
+                            color: {_VIEWER_MUTED};
+                            font-size: 0.8125rem;
+                            text-align: center;
+                            margin-top: 6px;
+                            font-variant-numeric: tabular-nums;
+                        "
+                    >
+                        {html.escape(short_name)} ({w} × {h} px)
                     </div>
                     """
                 )
@@ -1496,6 +1584,51 @@ def _render_upload_workspace(bundle: LoadedScreeningBundle, *, available_cases: 
                 st.rerun()
 
 
+def _build_pending_context_html(
+    *,
+    available_cases: list[dict[str, Any]],
+    current_case_item: dict[str, Any] | None,
+    input_mode: str,
+    upload_state: dict[str, Any] | None,
+    meta_summary: str,
+) -> str:
+    """Render static pending context bar without keyed widgets so final render avoids duplicate keys."""
+    if input_mode == "case" and current_case_item is not None:
+        title_html = html.escape(f"{current_case_item['neutral_label']} / {len(available_cases)}")
+    elif input_mode == "ood":
+        title_html = "Mẫu kiểm tra OOD"
+    elif input_mode == "upload" and upload_state is not None:
+        full_name = str(upload_state["name"])
+        short_name = _format_short_filename(full_name)
+        safe_attr = html.escape(full_name, quote=True)
+        title_html = f'<span title="{safe_attr}">{html.escape(short_name)}</span>'
+    else:
+        title_html = "Đang tải..."
+
+    detail_html = (
+        f'<span style="color: {_BORDER};" aria-hidden="true">·</span>'
+        f'<span style="font-size: 0.875rem; color: {_MUTED};">{html.escape(meta_summary)}</span>'
+        if meta_summary
+        else ""
+    )
+    return f"""
+    <div style="
+        min-height: 36px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px 10px;
+        font-family: {_SANS_FONT};
+        line-height: 1.35;
+    ">
+        <span style="font-size: 0.9375rem; font-weight: 600; color: {_INK}; font-variant-numeric: tabular-nums;">
+            {title_html}
+        </span>
+        {detail_html}
+    </div>
+    """
+
+
 def _render_context_row(
     *,
     available_cases: list[dict[str, Any]],
@@ -1506,6 +1639,7 @@ def _render_context_row(
     has_case_meta_override: bool,
     analysis_config: dict[str, Any],
     bundle: LoadedScreeningBundle,
+    is_ood_flagged: bool = False,
 ) -> None:
     cfg_tags: list[str] = []
     if has_case_meta_override and not bool(analysis_config["omit_all_meta"]):
@@ -1518,6 +1652,9 @@ def _render_context_row(
     if isinstance(gc_idx, int) and 0 <= gc_idx < len(CLASS_NAMES):
         cfg_tags.append(f"Grad-CAM {CLASS_NAMES[gc_idx]}")
     cfg_suffix = f" ({', '.join(cfg_tags)})" if cfg_tags else ""
+    detail_text = f"{meta_summary}{cfg_suffix}".strip()
+    if detail_text.startswith("("):
+        detail_text = detail_text[1:-1] if detail_text.endswith(")") else detail_text
 
     active_panel = st.session_state.get("active_panel")
     with st.container(key="context_nav_bar", border=False):
@@ -1529,6 +1666,12 @@ def _render_context_row(
             )
             neutral_lbl = str(current_case_item["neutral_label"])
             total_n = len(available_cases)
+            detail_html = (
+                f'<span style="color: {_BORDER};" aria-hidden="true">·</span>'
+                f'<span style="font-size: 0.875rem; color: {_MUTED};">{html.escape(detail_text)}</span>'
+                if detail_text
+                else ""
+            )
             with c_info:
                 st.html(
                     f"""
@@ -1536,7 +1679,7 @@ def _render_context_row(
                         display: flex;
                         flex-wrap: wrap;
                         align-items: baseline;
-                        gap: 4px 12px;
+                        gap: 4px 10px;
                         font-family: {_SANS_FONT};
                         line-height: 1.35;
                     ">
@@ -1546,10 +1689,7 @@ def _render_context_row(
                             color: {_INK};
                             font-variant-numeric: tabular-nums;
                         ">{html.escape(neutral_lbl)} / {total_n}</span>
-                        <span style="color: {_BORDER};" aria-hidden="true">·</span>
-                        <span style="font-size: 0.875rem; color: {_MUTED};">
-                            {html.escape(meta_summary)}{html.escape(cfg_suffix)}
-                        </span>
+                        {detail_html}
                     </div>
                     """
                 )
@@ -1591,33 +1731,26 @@ def _render_context_row(
                         display: flex;
                         flex-wrap: wrap;
                         align-items: baseline;
-                        gap: 4px 12px;
+                        gap: 4px 10px;
                         font-family: {_SANS_FONT};
                         line-height: 1.35;
                     ">
-                        <span style="font-size: 0.9375rem; font-weight: 600; color: {_WARN_AMBER};">
-                            Mẫu kiểm tra ngoài phân phối (OOD)
-                        </span>
-                        <span style="color: {_BORDER};" aria-hidden="true">·</span>
-                        <span style="font-size: 0.875rem; color: {_MUTED};">
-                            Ảnh thường minh họa kiểm định cổng an toàn OOD
+                        <span style="font-size: 0.9375rem; font-weight: 600; color: {_INK};">
+                            Mẫu kiểm tra OOD
                         </span>
                     </div>
                     """
                 )
-            with c_nav, st.container(horizontal=True, horizontal_alignment="right", gap="small"):
-                if available_cases and st.button(
-                    "Về ca mẫu",
-                    key="ctx_back_to_cases",
-                    type="tertiary",
-                    icon=":material/arrow_back:",
-                ):
-                    default_id = _choose_default_case_id(available_cases)
-                    if default_id is not None:
-                        _switch_to_case(default_id)
-                        st.rerun()
         elif input_mode == "upload" and upload_state is not None:
-            safe_name = html.escape(str(upload_state["name"]))
+            full_name = str(upload_state["name"])
+            short_name = _format_short_filename(full_name)
+            safe_full_attr = html.escape(full_name, quote=True)
+            detail_html = (
+                f'<span style="color: {_BORDER};" aria-hidden="true">·</span>'
+                f'<span style="font-size: 0.875rem; color: {_MUTED};">{html.escape(detail_text)}</span>'
+                if detail_text
+                else ""
+            )
             with c_info:
                 st.html(
                     f"""
@@ -1625,36 +1758,35 @@ def _render_context_row(
                         display: flex;
                         flex-wrap: wrap;
                         align-items: baseline;
-                        gap: 4px 12px;
+                        gap: 4px 10px;
                         font-family: {_SANS_FONT};
                         line-height: 1.35;
                     ">
-                        <span style="font-size: 0.9375rem; font-weight: 600; color: {_INK};">
-                            Ảnh tải lên: {safe_name}
-                        </span>
-                        <span style="color: {_BORDER};" aria-hidden="true">·</span>
-                        <span style="font-size: 0.875rem; color: {_MUTED};">
-                            {html.escape(meta_summary)}{html.escape(cfg_suffix)}
-                        </span>
+                        <span
+                            title="{safe_full_attr}"
+                            aria-label="Ảnh tải lên: {safe_full_attr}"
+                            style="font-size: 0.9375rem; font-weight: 600; color: {_INK};"
+                        >{html.escape(short_name)}</span>
+                        {detail_html}
                     </div>
                     """
                 )
             with c_nav, st.container(horizontal=True, horizontal_alignment="right", gap="small"):
-                if st.button(
-                    "Thay ảnh",
+                if not is_ood_flagged and st.button(
+                    "Chọn ảnh khác",
                     key="ctx_replace_upload",
                     type="tertiary",
                     icon=":material/swap_horiz:",
                 ):
                     _switch_to_upload(clear_existing=True)
                     st.rerun()
-                if st.button(
-                    "Xóa ảnh",
+                if available_cases and st.button(
+                    "Xóa và về ca mẫu",
                     key="ctx_remove_upload",
                     type="tertiary",
                     icon=":material/delete_outline:",
                 ):
-                    _switch_to_upload(clear_existing=True)
+                    _clear_upload_and_return_to_case(available_cases)
                     st.rerun()
 
 
@@ -1722,7 +1854,6 @@ def _get_or_build_viewer_payload(
         "instanceId": instance_id,
         "defaultMode": "original" if ood_hold else "compare",
         "oodHold": ood_hold,
-        "oodBannerText": OOD_WARNING_MESSAGE if ood_hold else "",
         "hasGradcam": has_gradcam,
         "hasRoi": has_roi and not ood_hold,
         "roiUsedFallback": roi_fallback,
@@ -1739,8 +1870,8 @@ def _get_or_build_viewer_payload(
             "gradcam": f"Grad-CAM ({target_cls})",
             "roiContour": "Viền phân đoạn Mini U-Net",
             "roiEffective": roi_effective_label,
-            "oodImageLabel": "Ảnh đầu vào (tạm giữ OOD)",
-            "originalAlt": f"Ảnh soi da gốc của {neutral_subject}",
+            "oodImageLabel": "Ảnh đầu vào",
+            "originalAlt": f"Ảnh đầu vào của {neutral_subject}",
             "compareBaseAlt": compare_base_alt,
             "gradcamAlt": f"Bản đồ vùng chú ý Grad-CAM lớp {target_cls} của {neutral_subject}",
             "roiContourAlt": f"Ảnh gốc có đường viền phân đoạn Mini U-Net của {neutral_subject}",
@@ -1783,9 +1914,8 @@ def _render_native_viewer_fallback(
         with st.container(key=stage_key, border=False):
             _render_image(
                 prediction.input_rgb,
-                alt=f"Ảnh đầu vào bị gắn cờ ngoài phân phối OOD của {neutral_subject}",
+                alt=f"Ảnh đầu vào của {neutral_subject}",
             )
-            _render_native_dark_caption("Ảnh đầu vào (tạm giữ OOD)")
         return
 
     has_gradcam = _has_gradcam_signal(prediction.gradcam.heatmap)
@@ -2082,7 +2212,7 @@ def _render_verdict_and_top3(
     top3_rows: list[str] = []
     for rank, (cls_name, prob) in enumerate(prediction.top3, start=1):
         in_referral = cls_name in _REFERRAL_SET
-        group_txt = "Nhóm chuyển khám" if in_referral else "Nhóm lành tính"
+        group_txt = "Chuyển khám" if in_referral else "Lành tính"
         group_color = _REFERRAL_RED_DARK if in_referral else _SUBTLE_INK
         bar_fill = _REFERRAL_RED if in_referral else "#6E7C84"
         pct_val = max(0.0, min(100.0, float(prob) * 100.0))
@@ -2584,54 +2714,96 @@ def _render_ood_hold_outcome(
     bundle: LoadedScreeningBundle,
     prediction: ScreeningPrediction,
     *,
+    input_mode: str,
+    available_cases: list[dict[str, Any]],
     reveal_scope_key: str,
     source_fingerprint: str,
     neutral_subject: str,
-    has_curated_cases: bool,
 ) -> None:
     st.html(
         f"""
         <section role="alert" aria-label="Cảnh báo ảnh ngoài phân phối OOD" style="
-            background-color: {_WARN_TINT};
-            border: 1px solid {_WARN_BORDER};
-            border-left: 3px solid {_WARN_AMBER};
-            border-radius: 6px;
-            padding: 14px 16px;
+            background-color: {_BG_WHITE};
+            padding: 4px 0 12px 0;
             font-family: {_SANS_FONT};
             max-width: 620px;
         ">
-            <div style="font-size: 0.8125rem; font-weight: 600; color: {_WARN_AMBER};">
-                Tạm giữ kết quả sàng lọc
-            </div>
-            <div style="font-size: 1.125rem; font-weight: 600; color: {_INK}; margin-top: 4px; line-height: 1.35;">
-                {html.escape(OOD_WARNING_MESSAGE)}
-            </div>
-            <div style="font-size: 0.875rem; color: {_MUTED}; margin-top: 8px; line-height: 1.5;">
-                Hệ thống ẩn quyết định chuyển khám và xác suất chẩn đoán cho ảnh này.
-                Vui lòng chọn một ảnh soi da khác trong thư viện hoặc tải lên ảnh chụp qua đèn soi da chuẩn với tổn thương ở trung tâm.
+            <div style="display: flex; align-items: flex-start; gap: 10px;">
+                <span
+                    aria-hidden="true"
+                    data-ood-icon="true"
+                    style="
+                        display: inline-flex;
+                        align-items: center;
+                        justify-content: center;
+                        width: 20px;
+                        height: 20px;
+                        border-radius: 50%;
+                        border: 1.75px solid #9A5B00;
+                        color: #9A5B00;
+                        font-size: 0.8125rem;
+                        font-weight: 700;
+                        line-height: 1;
+                        flex-shrink: 0;
+                        margin-top: 3px;
+                    "
+                >!</span>
+                <div style="min-width: 0;">
+                    <div style="
+                        font-size: 1.1875rem;
+                        font-weight: 600;
+                        letter-spacing: -0.015em;
+                        color: {_INK};
+                        line-height: 1.35;
+                    ">
+                        {html.escape(OOD_WARNING_MESSAGE)}
+                    </div>
+                    <div style="
+                        font-size: 0.9375rem;
+                        color: {_MUTED};
+                        margin-top: 8px;
+                        line-height: 1.5;
+                    ">
+                        Không hiển thị kết quả cho ảnh này. Hãy chọn ảnh chụp bằng đèn soi da.
+                    </div>
+                </div>
             </div>
         </section>
         """
     )
 
-    with st.container(key="ood_recovery_actions", horizontal=True, gap="small"):
-        if has_curated_cases and st.button("Chọn ảnh trong thư viện ca", key="ood_pick_library_btn", type="primary"):
-            st.session_state["active_panel"] = "library"
-            st.rerun()
-        if st.button("Tải ảnh soi da khác", key="ood_pick_upload_btn"):
-            _switch_to_upload(clear_existing=True)
-            st.rerun()
+    if input_mode == "upload":
+        with st.container(key="ood_recovery_actions", horizontal=True, gap="small"):
+            if st.button("Chọn ảnh khác", key="ood_pick_upload_btn", type="primary"):
+                _switch_to_upload(clear_existing=True)
+                st.rerun()
+    elif input_mode == "ood":
+        with st.container(key="ood_recovery_actions", horizontal=True, gap="small"):
+            if available_cases and st.button("Về ca mẫu", key="ood_back_to_cases_btn", type="primary"):
+                valid_ids = {str(item["case_id"]) for item in available_cases}
+                saved_id = st.session_state.get("selected_case_id")
+                target_id = str(saved_id) if saved_id in valid_ids else _choose_default_case_id(available_cases)
+                if target_id is not None:
+                    _switch_to_case(target_id)
+                    st.rerun()
+            if st.button(
+                "Tải ảnh soi da",
+                key="ood_pick_upload_btn",
+                type="secondary" if available_cases else "primary",
+            ):
+                _switch_to_upload(clear_existing=True)
+                st.rerun()
 
-    st.space("small")
+    st.html(f'<hr style="border: none; border-top: 1px solid {_BORDER}; margin: 14px 0 10px 0; max-width: 620px;" />')
     show_ood_raw = st.toggle(
         "Chi tiết kỹ thuật OOD (chỉ kiểm chứng, không dùng lâm sàng)",
         value=False,
         key=f"ood_optin_tech_{reveal_scope_key}",
     )
     if show_ood_raw:
-        with st.container(border=True):
+        with st.container(border=False):
             st.caption(
-                f"Chỉ phục vụ kiểm chứng kỹ thuật OOD: p_refer thô = {_fmt_vi_pct(prediction.p_refer, 2)} "
+                f"Chỉ phục vụ kiểm chứng kỹ thuật OOD, không dùng lâm sàng: p_refer thô = {_fmt_vi_pct(prediction.p_refer, 2)} "
                 f"(ngưỡng khóa τ* = {_fmt_vi_pct(prediction.tau_star, 2)})."
             )
             _render_technical_details(bundle, prediction)
@@ -2675,7 +2847,7 @@ def _render_outcome_fragment(
                 key=f"reveal_ref_{reveal_scope_key}",
             )
             if reveal_ref:
-                with st.container(border=True):
+                with st.container(border=False):
                     _render_reference_comparison(
                         prediction,
                         selected_case=selected_case,
@@ -2831,13 +3003,7 @@ def _render_native_thumbnail_strip(
     """Compact native strip fallback when CCv2 is unavailable."""
     st.html(f'<hr style="border: none; border-top: 1px solid {_BORDER}; margin: 18px 0 10px 0;" />')
     with st.container(key="thumbnail_rail", border=False):
-        head_l, head_r = st.columns([2.4, 1.0], vertical_alignment="center")
-        with head_l:
-            st.caption("Chuyển nhanh ca mẫu")
-        with head_r, st.container(horizontal=True, horizontal_alignment="right"):
-            if st.button("Mở toàn bộ thư viện", key="rail_open_full_lib", type="tertiary"):
-                st.session_state["active_panel"] = "library"
-                st.rerun()
+        st.caption("Chuyển nhanh ca mẫu")
 
         with st.container(horizontal=True, gap="small"):
             for item in available_cases:
@@ -2930,7 +3096,11 @@ def main() -> None:
 
     with st.container(key="workstation_shell", border=False):
         # Render top bar and mandatory disclaimer first so they appear immediately in every state.
-        _render_top_bar(has_curated_cases=bool(available_cases), bundle_ready=True)
+        _render_top_bar(
+            has_curated_cases=bool(available_cases),
+            bundle_ready=True,
+            input_mode=str(st.session_state["input_mode"]),
+        )
         _render_clinical_disclaimer()
 
         try:
@@ -3032,34 +3202,38 @@ def main() -> None:
                 _render_workspace_footer(bundle)
                 return
             selected_rgb = upload_state["rgb"]
-            neutral_subject = f"ảnh tải lên {upload_state['name']}"
+            neutral_subject = _format_short_filename(str(upload_state["name"]))
             source_fingerprint = f"upload:{upload_state['fingerprint']}"
             if not omit_all_meta:
                 age_input = upload_state.get("age")
                 sex_input = upload_state.get("sex")
                 site_input = upload_state.get("site")
 
+        if active_panel == "edit_meta" and input_mode != "case":
+            st.session_state["active_panel"] = None
+            active_panel = None
+
         meta_summary = _format_inline_metadata(
             age=age_input,
             sex=sex_input,
             site=site_input,
             omitted=omit_all_meta,
+            include_empty_placeholder=False,
         )
-        _render_context_row(
-            available_cases=available_cases,
-            current_case_item=current_case_item,
-            input_mode=input_mode,
-            upload_state=upload_state,
-            meta_summary=meta_summary,
-            has_case_meta_override=has_case_meta_override,
-            analysis_config=analysis_config,
-            bundle=bundle,
-        )
-
-        if input_mode == "case" and current_case_item is not None and active_panel == "edit_meta":
-            _open_case_meta_editor(bundle, current_case_item, omit_all_meta=omit_all_meta)
 
         if selected_rgb is None:
+            _render_context_row(
+                available_cases=available_cases,
+                current_case_item=current_case_item,
+                input_mode=input_mode,
+                upload_state=upload_state,
+                meta_summary=meta_summary,
+                has_case_meta_override=has_case_meta_override,
+                analysis_config=analysis_config,
+                bundle=bundle,
+            )
+            if input_mode == "case" and current_case_item is not None and active_panel == "edit_meta":
+                _open_case_meta_editor(bundle, current_case_item, omit_all_meta=omit_all_meta)
             _render_thumbnail_rail(available_cases)
             _render_workspace_footer(bundle)
             return
@@ -3079,6 +3253,21 @@ def main() -> None:
         reveal_scope_key = f"{active_input_key}_{switch_seq}"
         instance_id = hashlib.sha256(repr(cache_key).encode("utf-8")).hexdigest()[:16]
         is_cached, prediction, infer_error = _lookup_cached_prediction(cache_key)
+
+        context_slot = st.empty()
+        if not is_cached:
+            context_slot.html(
+                _build_pending_context_html(
+                    available_cases=available_cases,
+                    current_case_item=current_case_item,
+                    input_mode=input_mode,
+                    upload_state=upload_state,
+                    meta_summary=meta_summary,
+                )
+            )
+
+        if input_mode == "case" and current_case_item is not None and active_panel == "edit_meta":
+            _open_case_meta_editor(bundle, current_case_item, omit_all_meta=omit_all_meta)
 
         # Single replaceable placeholder so uncached transitions unmount prior viewer/verdict/reference immediately.
         workspace_slot = st.empty()
@@ -3105,6 +3294,20 @@ def main() -> None:
                 analysis_config=analysis_config,
             )
 
+        is_ood_flagged = bool(prediction is not None and prediction.ood is not None and prediction.ood.is_ood)
+        with context_slot.container(border=False):
+            _render_context_row(
+                available_cases=available_cases,
+                current_case_item=current_case_item,
+                input_mode=input_mode,
+                upload_state=upload_state,
+                meta_summary=meta_summary,
+                has_case_meta_override=has_case_meta_override,
+                analysis_config=analysis_config,
+                bundle=bundle,
+                is_ood_flagged=is_ood_flagged,
+            )
+
         if infer_error is not None or prediction is None:
             with workspace_slot.container(key="workspace_error", border=False):
                 st.error(f"Không thể hoàn tất phân tích cho {neutral_subject}: {infer_error}")
@@ -3113,8 +3316,6 @@ def main() -> None:
                     st.session_state[err_store_name].pop(cache_key, None)
                     st.rerun()
             return
-
-        is_ood_flagged = bool(prediction.ood is not None and prediction.ood.is_ood)
 
         with workspace_slot.container(key="workspace_result", border=False):
             col_viewer, col_outcome = st.columns([568, 572], gap="large")
@@ -3133,10 +3334,11 @@ def main() -> None:
                     _render_ood_hold_outcome(
                         bundle,
                         prediction,
+                        input_mode=input_mode,
+                        available_cases=available_cases,
                         reveal_scope_key=reveal_scope_key,
                         source_fingerprint=source_fingerprint,
                         neutral_subject=neutral_subject,
-                        has_curated_cases=bool(available_cases),
                     )
                 else:
                     _render_outcome_fragment(

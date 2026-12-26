@@ -82,7 +82,6 @@ export default function (component) {
 
   const rail = parentElement.querySelector(".cs-rail");
   const countEl = parentElement.querySelector(".cs-count");
-  const libBtn = parentElement.querySelector(".cs-lib-btn");
   if (!rail) return;
 
   let state = STRIP_STATE.get(parentElement);
@@ -114,13 +113,6 @@ export default function (component) {
     if (cases.length > 0) parts.push(`${cases.length} ca soi da`);
     if (ood) parts.push("1 mẫu OOD");
     countEl.textContent = parts.join(" · ");
-  }
-
-  if (libBtn) {
-    libBtn.hidden = cases.length === 0 && !ood;
-    libBtn.onclick = () => {
-      setTriggerValue("select", { kind: "library", event_id: makeEventId() });
-    };
   }
 
   const nextSig = buildSignature(data);

@@ -553,11 +553,14 @@ def test_ui_native_fallback_presentation_and_settings_form_inference_counts(ui_s
     _set_segmented_value(at, key=view_key, value="Ảnh gốc")
     _set_segmented_value(at, key=view_key, value="Grad-CAM")
     at.button(key="top_btn_library").click().run()
-    at.button(key="close_library_btn").click().run()
+    assert not any(btn.key == "close_library_btn" for btn in at.button)
+    at.session_state["active_panel"] = None
+    at.run()
     assert len(ui_stubs.call_log) == 1
 
     # Open Settings form, enable Mini U-Net ROI, and explicitly apply.
     at.button(key="top_btn_settings").click().run()
+    assert not any(btn.key == "close_settings_btn" for btn in at.button)
     assert len(ui_stubs.call_log) == 1
     at.toggle(key="form_use_roi").set_value(True)
     at.form_submit_button[0].click().run()
@@ -774,9 +777,7 @@ def test_ui_curated_metadata_edit_scoped_per_case_omission_preserved_and_reset(u
 
     # Enabling global metadata omission passes None without destroying Ca 02's saved override.
     at.button(key="top_btn_settings").click().run()
-    at.radio(key="form_meta_behavior").set_value(
-        "Bỏ trống toàn bộ (dùng trung vị tuổi tập huấn luyện và nhãn không rõ)"
-    )
+    at.radio(key="form_meta_behavior").set_value("Bỏ trống (dùng trung vị tuổi và không rõ)")
     at.form_submit_button[0].click().run()
     assert len(ui_stubs.call_log) == 4
     assert ui_stubs.call_log[-1]["age_approx"] is None
@@ -784,7 +785,7 @@ def test_ui_curated_metadata_edit_scoped_per_case_omission_preserved_and_reset(u
     assert ui_stubs.call_log[-1]["anatom_site_general"] is None
 
     at.button(key="top_btn_settings").click().run()
-    at.radio(key="form_meta_behavior").set_value("Dùng thông tin lâm sàng đi kèm (nếu có)")
+    at.radio(key="form_meta_behavior").set_value("Dùng thông tin đi kèm (nếu có)")
     at.form_submit_button[0].click().run()
     assert len(ui_stubs.call_log) == 4
     assert "70 tuổi, Nữ, Đầu và cổ" in _all_html_text(at)
@@ -827,7 +828,7 @@ def test_ui_upload_oversized_header_rejected_and_clear_purges_upload_cache_only(
     assert at.session_state["upload_state"] is None
     assert len(at.session_state["prediction_cache"]) == 1
 
-    # Analyze a valid upload, confirm upload cache is separate, then Xóa ảnh purges upload cache only.
+    # Analyze a valid upload, confirm upload cache is separate, then delete purges upload cache and returns to case.
     at.get("file_uploader")[0].upload("valid_u.png", _make_png_bytes((110, 90, 80))).run()
     at.form_submit_button[0].click().run()
     assert len(at.session_state["upload_prediction_cache"]) == 1
@@ -835,6 +836,8 @@ def test_ui_upload_oversized_header_rejected_and_clear_purges_upload_cache_only(
 
     at.button(key="ctx_remove_upload").click().run()
     assert at.session_state["upload_state"] is None
+    assert at.session_state["input_mode"] == "case"
+    assert at.session_state["selected_case_id"] == "case_02_mel_borderline_rescued"
     assert len(at.session_state["upload_prediction_cache"]) == 0
     assert len(at.session_state["upload_prediction_errors"]) == 0
     assert len(at.session_state["prediction_cache"]) == 1
@@ -924,6 +927,7 @@ def test_ui_cosmetic_actions_preserve_viewer_instance_without_reencoding_and_pur
     ui_stubs: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import app.components.case_library as library_mod
     import app.components.case_strip as strip_mod
     import app.components.dermoscopy_viewer as viewer_mod
 
@@ -942,9 +946,13 @@ def test_ui_cosmetic_actions_preserve_viewer_instance_without_reencoding_and_pur
     def _spy_mount_strip(payload: dict[str, Any], *, key: str, on_select_change: Any = None) -> dict[str, Any]:
         return {"key": key, "n_cases": len(payload["cases"])}
 
+    def _spy_mount_library(payload: dict[str, Any], *, key: str, on_select_change: Any = None) -> dict[str, Any]:
+        return {"key": key, "n_cases": len(payload["cases"])}
+
     monkeypatch.setattr(viewer_mod, "encode_rgb_to_data_uri", _spy_encode)
     monkeypatch.setattr(viewer_mod, "mount_dermoscopy_viewer", _spy_mount_viewer)
     monkeypatch.setattr(strip_mod, "mount_case_strip", _spy_mount_strip)
+    monkeypatch.setattr(library_mod, "mount_case_library", _spy_mount_library)
 
     at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
     assert not at.exception
@@ -960,17 +968,19 @@ def test_ui_cosmetic_actions_preserve_viewer_instance_without_reencoding_and_pur
     assert len(encode_calls) == initial_encodes
     assert len(ui_stubs.call_log) == 1
 
-    # Opening/closing settings and library dialogs must reuse cached viewer payload with zero re-encoding.
+    # Opening/dismissing settings and library dialogs must reuse cached viewer payload with zero re-encoding.
     at.button(key="top_btn_settings").click().run()
-    at.button(key="close_settings_btn").click().run()
+    at.session_state["active_panel"] = None
+    at.run()
     at.button(key="top_btn_library").click().run()
-    at.button(key="close_library_btn").click().run()
+    at.session_state["active_panel"] = None
+    at.run()
     assert not at.exception
     assert len(encode_calls) == initial_encodes
     assert mounted_payloads[-1]["instanceId"] == first_instance_id
     assert len(ui_stubs.call_log) == 1
 
-    # Upload analysis isolates viewer payload cache and purges it cleanly on removal.
+    # Upload analysis isolates viewer payload cache and purges it cleanly on delete-and-return.
     at.button(key="top_btn_upload").click().run()
     at.get("file_uploader")[0].upload("priv_scan.png", _make_png_bytes((115, 95, 85))).run()
     at.form_submit_button[0].click().run()
@@ -980,6 +990,7 @@ def test_ui_cosmetic_actions_preserve_viewer_instance_without_reencoding_and_pur
 
     at.button(key="ctx_remove_upload").click().run()
     assert not at.exception
+    assert at.session_state["input_mode"] == "case"
     assert len(at.session_state["upload_viewer_payload_cache"]) == 0
     assert len(at.session_state["viewer_payload_cache"]) == 1
 
@@ -1188,14 +1199,213 @@ def test_ui_case_strip_event_id_repeated_selection_and_scroll_nonce_scoping(
     assert st.session_state["strip_scroll_nonce"] == 5
 
 
+def test_ui_library_settings_and_meta_dialogs_remove_redundant_close_and_keep_inline_fallback(
+    ui_stubs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import functools
+
+    import app.streamlit_app as app_mod
+
+    # 1. Verify st.dialog invocations use concise titles, on_dismiss=_clear_active_panel, and no redundant Đóng rows.
+    dialog_calls: list[dict[str, Any]] = []
+    real_dialog = st.dialog
+
+    @functools.wraps(real_dialog)
+    def _spy_dialog(title: str, **kwargs: Any) -> Any:
+        dialog_calls.append({"title": title, "kwargs": dict(kwargs)})
+        return real_dialog(title, **kwargs)
+
+    monkeypatch.setattr(st, "dialog", _spy_dialog)
+
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    at.button(key="top_btn_library").click().run()
+    assert not at.exception
+    assert dialog_calls[-1]["title"] == "Thư viện ca mẫu"
+    lib_dismiss = dialog_calls[-1]["kwargs"].get("on_dismiss")
+    assert callable(lib_dismiss) and getattr(lib_dismiss, "__name__", None) == "_clear_active_panel"
+    visible_lib = _all_visible_text(at)
+    assert "ảnh soi da)" not in visible_lib
+    assert "Nhãn chẩn đoán tham chiếu được ẩn" not in visible_lib
+    assert not any(btn.key == "close_library_btn" for btn in at.button)
+
+    # Clicking Ca 01 inside native library grid selects case and closes modal.
+    at.button(key="lib_ca_01").click().run()
+    assert not at.exception
+    assert at.session_state["selected_case_id"] == "case_01_mel_typical_tp"
+    assert at.session_state["active_panel"] is None
+
+    # Settings dialog has no redundant Đóng button and wires on_dismiss.
+    at.button(key="top_btn_settings").click().run()
+    assert dialog_calls[-1]["title"] == "Cài đặt phân tích"
+    settings_dismiss = dialog_calls[-1]["kwargs"].get("on_dismiss")
+    assert callable(settings_dismiss) and getattr(settings_dismiss, "__name__", None) == "_clear_active_panel"
+    assert not any(btn.key == "close_settings_btn" for btn in at.button)
+    at.session_state["active_panel"] = None
+    at.run()
+
+    # Metadata edit dialog has no redundant Đóng button, keeps save/reset, and wires on_dismiss.
+    at.button(key="ctx_edit_meta").click().run()
+    assert dialog_calls[-1]["title"] == "Thông tin lâm sàng (Ca 01)"
+    meta_dismiss = dialog_calls[-1]["kwargs"].get("on_dismiss")
+    assert callable(meta_dismiss) and getattr(meta_dismiss, "__name__", None) == "_clear_active_panel"
+    assert not any(btn.key == "close_case_meta_btn" for btn in at.button)
+    assert any(btn.key == "reset_case_meta_ca_01" for btn in at.button)
+
+    # 2. Inline fallback (st.dialog unavailable) retains exactly ONE close button per panel.
+    monkeypatch.setattr(st, "dialog", None)
+    at_fb = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    for open_key, close_key in (
+        ("top_btn_library", "close_library_btn"),
+        ("top_btn_settings", "close_settings_btn"),
+        ("ctx_edit_meta", "close_case_meta_btn"),
+    ):
+        at_fb.button(key=open_key).click().run()
+        assert not at_fb.exception
+        close_btns = [btn for btn in at_fb.button if btn.key == close_key]
+        assert len(close_btns) == 1
+        close_btns[0].click().run()
+        assert at_fb.session_state["active_panel"] is None
+
+    # 3. CCv2 case_library callback switches case/OOD, clears active_panel, and ignores duplicate event_id.
+    st.session_state["case_library_grid"] = SimpleNamespace(
+        select={"kind": "case", "case_id": "case_03_mel_early_missed_fn", "event_id": "lib-evt-1"}
+    )
+    st.session_state["last_library_select_event_id"] = ""
+    st.session_state["active_panel"] = "library"
+    st.session_state["input_mode"] = "case"
+    st.session_state["selected_case_id"] = "case_02_mel_borderline_rescued"
+    st.session_state["input_switch_seq"] = 0
+    st.session_state["library_selection_pending_rerun"] = False
+
+    app_mod._handle_case_library_select()
+    assert st.session_state["selected_case_id"] == "case_03_mel_early_missed_fn"
+    assert st.session_state["active_panel"] is None
+    assert st.session_state["library_selection_pending_rerun"] is True
+    seq_after_first = st.session_state["input_switch_seq"]
+
+    # Duplicate replay is ignored.
+    st.session_state["library_selection_pending_rerun"] = False
+    app_mod._handle_case_library_select()
+    assert st.session_state["input_switch_seq"] == seq_after_first
+    assert st.session_state["library_selection_pending_rerun"] is False
+
+    # OOD selection switches cleanly to bundled OOD.
+    st.session_state["case_library_grid"] = SimpleNamespace(select={"kind": "ood", "event_id": "lib-evt-2"})
+    app_mod._handle_case_library_select()
+    assert st.session_state["input_mode"] == "ood"
+    assert st.session_state["active_panel"] is None
+    assert st.session_state["library_selection_pending_rerun"] is True
+
+
+def test_ui_ood_single_warning_short_filename_and_non_duplicate_actions(
+    ui_stubs: SimpleNamespace,
+) -> None:
+    import app.streamlit_app as app_mod
+
+    # Pure filename truncation preserves extension and handles HTML-sensitive characters safely.
+    long_uuid = "e8c09e3c-8992-461d-97a3-aa3503fe61b3 (1).png"
+    short_uuid = app_mod._format_short_filename(long_uuid)
+    assert len(short_uuid) <= 28
+    assert short_uuid.endswith(".png")
+    assert "…" in short_uuid
+    assert app_mod._format_short_filename("short.jpg") == "short.jpg"
+
+    # 1. Uploaded OOD image under long UUID filename -> single clean white alert, no duplicate actions.
+    ui_stubs.predict_fn = lambda *args, **kwargs: _build_prediction(
+        refer_recommended=True,
+        p_refer=0.91,
+        is_ood=True,
+        heatmap_kind="zero",
+    )
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    at.button(key="top_btn_upload").click().run()
+    # Header hides redundant Tải ảnh while already in upload mode.
+    assert not any(btn.key == "top_btn_upload" for btn in at.button)
+
+    at.get("file_uploader")[0].upload(long_uuid, _make_png_bytes((210, 200, 190))).run()
+    at.form_submit_button[0].click().run()
+    assert not at.exception
+    _assert_disclaimer_once_right_after_title_bar(at)
+
+    html_ood = _all_html_text(at)
+    assert html_ood.count('role="alert"') == 1
+    assert html_ood.count(EXPECTED_OOD_MSG) == 1
+    assert "Tạm giữ kết quả sàng lọc" not in html_ood
+    assert "tạm giữ OOD" not in html_ood
+    assert "#FEFBF3" not in html_ood
+    assert "border-left:" not in html_ood
+    assert "Chưa nhập thông tin lâm sàng" not in html_ood
+    assert "Ảnh tải lên:" not in re.sub(r"<[^>]+>", " ", html_ood)
+    assert short_uuid in html_ood
+    assert f'title="{long_uuid}"' in html_ood
+    assert "Không hiển thị kết quả cho ảnh này." in html_ood
+
+    # Exactly one replace action on the right, one distinct delete-and-return in context row, no duplicate header upload or library buttons.
+    btn_keys = {str(btn.key) for btn in at.button}
+    assert "ood_pick_upload_btn" in btn_keys
+    assert "ctx_remove_upload" in btn_keys
+    assert "ctx_replace_upload" not in btn_keys
+    assert "top_btn_upload" not in btn_keys
+    assert "ood_pick_library_btn" not in btn_keys
+    assert "rail_open_full_lib" not in btn_keys
+
+    # Clicking Chọn ảnh khác purges upload cache and reopens upload picker cleanly.
+    at.button(key="ood_pick_upload_btn").click().run()
+    assert not at.exception
+    assert at.session_state["input_mode"] == "upload"
+    assert at.session_state["upload_state"] is None
+    assert len(at.session_state["upload_prediction_cache"]) == 0
+    assert len(at.get("file_uploader")) == 1
+
+    # 2. Bundled OOD sample -> single clean alert, unambiguous return-to-sample and upload actions, no duplicate library/header upload buttons.
+    at.button(key="rail_open_ood").click().run()
+    assert not at.exception
+    html_bundled = _all_html_text(at)
+    assert html_bundled.count('role="alert"') == 1
+    assert html_bundled.count(EXPECTED_OOD_MSG) == 1
+    assert "tạm giữ OOD" not in html_bundled
+    assert "Tạm giữ kết quả sàng lọc" not in html_bundled
+    bundled_keys = {str(btn.key) for btn in at.button}
+    assert "ood_back_to_cases_btn" in bundled_keys
+    assert "ood_pick_upload_btn" in bundled_keys
+    assert "top_btn_upload" not in bundled_keys
+    assert "ood_pick_library_btn" not in bundled_keys
+    assert "rail_open_full_lib" not in bundled_keys
+
+    at.button(key="ood_back_to_cases_btn").click().run()
+    assert not at.exception
+    assert at.session_state["input_mode"] == "case"
+    assert at.session_state["selected_case_id"] == "case_02_mel_borderline_rescued"
+
+    # 3. Usable upload path when no sample cases exist.
+    for key in ("case_01", "case_02", "case_03"):
+        ui_stubs.paths[key].unlink()
+    at_empty = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert at_empty.session_state["input_mode"] == "upload"
+    at_empty.get("file_uploader")[0].upload('unsafe"name<script>_1234567890_1234567890.png', _make_png_bytes()).run()
+    at_empty.form_submit_button[0].click().run()
+    assert not at_empty.exception
+    html_empty = _all_html_text(at_empty)
+    assert "<script>" not in html_empty
+    assert "&lt;script&gt;" in html_empty
+    empty_keys = {str(btn.key) for btn in at_empty.button}
+    assert "ood_pick_upload_btn" in empty_keys
+    assert "ctx_remove_upload" not in empty_keys
+
+
 def test_ui_viewer_strip_and_theme_static_contracts() -> None:
     viewer_html = (PROJECT_ROOT / "app" / "components" / "dermoscopy_viewer" / "viewer.html").read_text(
         encoding="utf-8"
     )
     viewer_css = (PROJECT_ROOT / "app" / "components" / "dermoscopy_viewer" / "viewer.css").read_text(encoding="utf-8")
+    viewer_js = (PROJECT_ROOT / "app" / "components" / "dermoscopy_viewer" / "viewer.js").read_text(encoding="utf-8")
     strip_html = (PROJECT_ROOT / "app" / "components" / "case_strip" / "strip.html").read_text(encoding="utf-8")
     strip_css = (PROJECT_ROOT / "app" / "components" / "case_strip" / "strip.css").read_text(encoding="utf-8")
     strip_js = (PROJECT_ROOT / "app" / "components" / "case_strip" / "strip.js").read_text(encoding="utf-8")
+    lib_html = (PROJECT_ROOT / "app" / "components" / "case_library" / "library.html").read_text(encoding="utf-8")
+    lib_css = (PROJECT_ROOT / "app" / "components" / "case_library" / "library.css").read_text(encoding="utf-8")
+    lib_js = (PROJECT_ROOT / "app" / "components" / "case_library" / "library.js").read_text(encoding="utf-8")
     app_py = APP_PATH.read_text(encoding="utf-8")
     theme_toml = (PROJECT_ROOT / ".streamlit" / "config.toml").read_text(encoding="utf-8")
 
@@ -1205,15 +1415,32 @@ def test_ui_viewer_strip_and_theme_static_contracts() -> None:
     assert 'class="dv-media-frame"' in viewer_html
     # Layer labels stay outside the lesion viewport.
     assert viewer_html.index("dv-layer-bar") < viewer_html.index("dv-viewport")
+    # Obsolete OOD banner and jargon removed from viewer component.
+    assert "dv-ood-banner" not in viewer_html
+    assert "dv-ood-banner" not in viewer_css
+    assert "oodBannerText" not in viewer_js
+    assert "tạm giữ OOD" not in viewer_js
+    assert "oodBannerText" not in app_py
+    assert "tạm giữ OOD" not in app_py
 
-    # Thumbnail strip preserves native button semantics inside a labeled group (no role="listitem" override).
+    # Thumbnail strip preserves native button semantics inside a labeled group without duplicate library button.
     assert 'role="group"' in strip_html
     assert 'role="list"' not in strip_html
     assert 'role="listitem"' not in strip_html
     assert 'role", "listitem"' not in strip_js
+    assert "cs-lib-btn" not in strip_html
+    assert "Mở thư viện đầy đủ" not in strip_html
     assert "event_id" in strip_js
     assert "scrollNonce" in strip_js
     assert "prefers-reduced-motion: reduce" in strip_js
+
+    # Library CCv2 grid provides whole-tile buttons, 5-column desktop + responsive mobile grid, active teal check + aria-current.
+    assert 'role="group"' in lib_html
+    assert "repeat(5, minmax(0, 1fr))" in lib_css
+    assert "repeat(2, minmax(0, 1fr))" in lib_css
+    assert "aria-current" in lib_js
+    assert 'createElement("button")' in lib_js
+    assert "event_id" in lib_js
 
     # Centered workstation shell and single replaceable st.empty() slot (no full-width st.skeleton jump).
     assert ".st-key-workstation_shell" in app_py
@@ -1222,7 +1449,7 @@ def test_ui_viewer_strip_and_theme_static_contracts() -> None:
     assert "_open_loading_slot" not in app_py
 
     # Motion and focus hygiene across custom component stylesheets.
-    for css_text in (viewer_css, strip_css):
+    for css_text in (viewer_css, strip_css, lib_css):
         assert "transition: all" not in css_text.lower()
         assert "prefers-reduced-motion: reduce" in css_text
         assert ":focus-visible" in css_text
