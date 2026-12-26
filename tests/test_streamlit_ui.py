@@ -1459,3 +1459,309 @@ def test_ui_viewer_strip_and_theme_static_contracts() -> None:
     assert 'primaryColor = "#0F6B66"' in theme_toml
     assert "fonts.googleapis.com" not in theme_toml
     assert "https://" not in theme_toml
+
+
+@pytest.mark.parametrize(
+    ("ood_available", "expected_honest_snippet"),
+    [
+        (False, "Chưa nạp bộ kiểm định OOD"),
+        (True, "không gắn cờ tự động"),
+    ],
+)
+def test_ui_bundled_ood_sample_always_holds_and_recovers_to_upload_without_curated_cases(
+    ui_stubs: SimpleNamespace,
+    ood_available: bool,
+    expected_honest_snippet: str,
+) -> None:
+    # Remove only the three temporary curated fixture images so upload is the sole non-OOD exit.
+    for key in ("case_01", "case_02", "case_03"):
+        ui_stubs.paths[key].unlink()
+
+    ui_stubs.predict_fn = lambda *args, **kwargs: _build_prediction(
+        refer_recommended=True,
+        p_refer=0.91,
+        predicted_class="MEL",
+        is_ood=False,
+        ood_available=ood_available,
+        heatmap_kind="center_only",
+        use_tta=bool(kwargs.get("use_tta", True)),
+        used_mini_unet=bool(kwargs.get("use_mini_unet_roi", False)),
+    )
+
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert not at.exception
+    assert at.session_state["input_mode"] == "upload"
+    assert len(at.get("file_uploader")) == 1
+
+    at.button(key="rail_open_ood").click().run()
+    assert not at.exception
+    assert at.session_state["input_mode"] == "ood"
+    _assert_disclaimer_once_right_after_title_bar(at)
+
+    html_ood = _all_html_text(at)
+    assert html_ood.count('role="alert"') == 1
+    assert expected_honest_snippet in html_ood
+    assert EXPECTED_OOD_MSG not in html_ood
+    assert "Khuyến nghị chuyển khám chuyên khoa" not in html_ood
+    assert "Dưới ngưỡng khuyến nghị chuyển khám" not in html_ood
+    assert "Top 3 chẩn đoán khả dĩ" not in html_ood
+    assert "91,00%" not in html_ood
+    assert "91.00%" not in html_ood
+    # Main viewer stays in OOD hold mode without leaking Grad-CAM controls or notes.
+    assert "Khung xem ảnh soi da (chế độ dự phòng)" not in html_ood
+    assert "tỷ lệ tín hiệu dải viền 15%" not in html_ood
+
+    # Original prediction object must remain unmodified.
+    cached_preds = list(at.session_state["prediction_cache"].values())
+    assert len(cached_preds) == 1
+    if ood_available:
+        assert cached_preds[0].ood is not None
+        assert cached_preds[0].ood.is_ood is False
+    else:
+        assert cached_preds[0].ood is None
+
+    # No duplicate upload trigger on success; opt-in toggle stays off until clicked.
+    btn_keys = {str(btn.key) for btn in at.button}
+    assert "ood_pick_upload_btn" in btn_keys
+    assert "top_btn_upload" not in btn_keys
+    assert "ood_back_to_cases_btn" not in btn_keys
+
+    optin_toggle = next(t for t in at.toggle if str(t.key).startswith("ood_optin_tech_"))
+    assert optin_toggle.value is False
+    optin_toggle.set_value(True).run()
+    assert not at.exception
+    assert len(ui_stubs.call_log) == 1
+    html_optin = _all_html_text(at)
+    assert "Chỉ số OOD" in html_optin
+    if not ood_available:
+        assert "Chưa nạp bộ kiểm định OOD" in html_optin
+
+    # Real click returns cleanly to upload workspace with file_uploader visible.
+    at.button(key="ood_pick_upload_btn").click().run()
+    assert not at.exception
+    assert at.session_state["input_mode"] == "upload"
+    assert len(at.get("file_uploader")) == 1
+
+
+def test_ui_bundled_ood_error_branches_preserve_upload_recovery_and_retry_without_curated_cases(
+    ui_stubs: SimpleNamespace,
+) -> None:
+    for key in ("case_01", "case_02", "case_03"):
+        ui_stubs.paths[key].unlink()
+
+    # 1. Inference failure on bundled OOD keeps retry and direct return to upload.
+    infer_state = {"fail": True}
+
+    def _flaky_ood_predict(*args: Any, **kwargs: Any) -> Any:
+        if infer_state["fail"]:
+            raise RuntimeError("injected_ood_infer_error_xyz")
+        return _build_prediction(
+            refer_recommended=True,
+            p_refer=0.91,
+            predicted_class="MEL",
+            is_ood=False,
+            ood_available=False,
+        )
+
+    ui_stubs.predict_fn = _flaky_ood_predict
+    at_inf = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    at_inf.button(key="rail_open_ood").click().run()
+    assert not at_inf.exception
+    assert len(at_inf.error) == 1
+    assert "injected_ood_infer_error_xyz" in at_inf.error[0].value
+    assert "Khuyến nghị chuyển khám chuyên khoa" not in _all_html_text(at_inf)
+    inf_btn_keys = {str(btn.key) for btn in at_inf.button}
+    assert any(k.startswith("retry_infer_") for k in inf_btn_keys)
+    assert "ood_pick_upload_btn" in inf_btn_keys
+    assert "top_btn_upload" not in inf_btn_keys
+
+    # Retry succeeds and enters honest OOD hold.
+    infer_state["fail"] = False
+    retry_btn = next(btn for btn in at_inf.button if str(btn.key).startswith("retry_infer_"))
+    retry_btn.click().run()
+    assert not at_inf.exception
+    assert not at_inf.error
+    assert "Khuyến nghị chuyển khám chuyên khoa" not in _all_html_text(at_inf)
+
+    # Return to upload works directly from inference error state too.
+    at_inf2 = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    infer_state["fail"] = True
+    at_inf2.button(key="rail_open_ood").click().run()
+    assert len(at_inf2.error) == 1
+    at_inf2.button(key="ood_pick_upload_btn").click().run()
+    assert not at_inf2.exception
+    assert at_inf2.session_state["input_mode"] == "upload"
+    assert len(at_inf2.get("file_uploader")) == 1
+
+    # 2. Sample read failure on bundled OOD keeps retry and direct return to upload.
+    read_state = {"fail": True}
+
+    def _flaky_ood_read(src: Any) -> np.ndarray:
+        if read_state["fail"] and isinstance(src, Path) and src.name == "ood.png":
+            raise OSError("internal/ood_secret_path.png unreadable")
+        return np.full((64, 64, 3), 120, dtype=np.uint8)
+
+    infer_state["fail"] = False
+    ui_stubs.load_rgb_override = _flaky_ood_read
+    at_read = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    at_read.button(key="rail_open_ood").click().run()
+    assert not at_read.exception
+    assert len(at_read.error) == 1
+    assert "Không thể đọc tệp ảnh mẫu ngoài phân phối (OOD)." in at_read.error[0].value
+    assert "ood_secret_path" not in at_read.error[0].value
+    read_btn_keys = {str(btn.key) for btn in at_read.button}
+    assert "ood_retry_read_btn" in read_btn_keys
+    assert "ood_pick_upload_btn" in read_btn_keys
+    assert "top_btn_upload" not in read_btn_keys
+
+    # Retry read recovers once the image becomes readable.
+    read_state["fail"] = False
+    at_read.button(key="ood_retry_read_btn").click().run()
+    assert not at_read.exception
+    assert not at_read.error
+    assert "Khuyến nghị chuyển khám chuyên khoa" not in _all_html_text(at_read)
+
+    # Return to upload works directly from read error state too.
+    read_state["fail"] = True
+    at_read2 = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    at_read2.button(key="rail_open_ood").click().run()
+    assert len(at_read2.error) == 1
+    at_read2.button(key="ood_pick_upload_btn").click().run()
+    assert not at_read2.exception
+    assert at_read2.session_state["input_mode"] == "upload"
+    assert len(at_read2.get("file_uploader")) == 1
+
+
+def test_ui_ood_detail_viewer_updates_on_settings_change_and_reuses_cache_on_reopen(
+    ui_stubs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.components.case_library as library_mod
+    import app.components.case_strip as strip_mod
+    import app.components.dermoscopy_viewer as viewer_mod
+
+    ui_stubs.ccv2_enabled = True
+    nv_overlay = np.full((64, 64, 3), (35, 95, 215), dtype=np.uint8)
+    mel_overlay = np.full((64, 64, 3), (225, 45, 45), dtype=np.uint8)
+    roi_effective = np.full((64, 64, 3), (175, 130, 105), dtype=np.uint8)
+
+    def _predict_ood_configurable(*args: Any, **kwargs: Any) -> Any:
+        gc_idx = kwargs.get("gradcam_target_class")
+        use_roi = bool(kwargs.get("use_mini_unet_roi", False))
+        target_name = EXPECTED_CLASS_NAMES[gc_idx] if isinstance(gc_idx, int) else "NV"
+        pred = _build_prediction(
+            refer_recommended=True,
+            p_refer=0.91,
+            predicted_class="NV",
+            is_ood=True,
+            used_mini_unet=use_roi,
+            roi_used_fallback=False,
+            use_tta=bool(kwargs.get("use_tta", True)),
+        )
+        pred.gradcam = SimpleNamespace(
+            heatmap=_build_heatmap("center_only"),
+            overlay_rgb=mel_overlay if target_name == "MEL" else nv_overlay,
+            target_class_name=target_name,
+            target_layer_name="backbone.stages[-1].blocks[-1]",
+            border_focus_ratio=0.10,
+        )
+        if use_roi:
+            pred.effective_rgb = roi_effective
+        return pred
+
+    ui_stubs.predict_fn = _predict_ood_configurable
+
+    encode_calls: list[tuple[int, int, int]] = []
+    mounted_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _spy_encode(image_rgb: Any, *, max_edge: int = 1024) -> str:
+        arr = np.asarray(image_rgb, dtype=np.uint8)
+        rgb_tag = (int(arr[0, 0, 0]), int(arr[0, 0, 1]), int(arr[0, 0, 2]))
+        encode_calls.append(rgb_tag)
+        return f"data:image/png;base64,rgb_{rgb_tag[0]}_{rgb_tag[1]}_{rgb_tag[2]}"
+
+    def _spy_mount_viewer(payload: dict[str, Any], *, key: str) -> bool:
+        mounted_calls.append((key, dict(payload)))
+        return True
+
+    def _spy_mount_strip(payload: dict[str, Any], *, key: str, on_select_change: Any = None) -> dict[str, Any]:
+        return {"key": key, "n_cases": len(payload["cases"])}
+
+    def _spy_mount_library(payload: dict[str, Any], *, key: str, on_select_change: Any = None) -> dict[str, Any]:
+        return {"key": key, "n_cases": len(payload["cases"])}
+
+    monkeypatch.setattr(viewer_mod, "encode_rgb_to_data_uri", _spy_encode)
+    monkeypatch.setattr(viewer_mod, "mount_dermoscopy_viewer", _spy_mount_viewer)
+    monkeypatch.setattr(strip_mod, "mount_case_strip", _spy_mount_strip)
+    monkeypatch.setattr(library_mod, "mount_case_library", _spy_mount_library)
+
+    # Initial load with is_ood=True mounts only main viewer in OOD hold without leaking Grad-CAM/ROI.
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert not at.exception
+    assert len(ui_stubs.call_log) == 1
+    assert not any(k.startswith("ccv2_viewer_ood_raw_") for k, _ in mounted_calls)
+    main_initial = next(p for k, p in reversed(mounted_calls) if k.startswith("ccv2_viewer_main_"))
+    assert main_initial["oodHold"] is True
+    assert main_initial["gradcamSrc"] is None
+    assert main_initial["hasRoi"] is False
+
+    # Open OOD technical details on the same sample: initial NV overlay, no ROI.
+    optin_toggle = next(t for t in at.toggle if str(t.key).startswith("ood_optin_tech_"))
+    optin_toggle.set_value(True).run()
+    assert not at.exception
+    assert len(ui_stubs.call_log) == 1
+    detail_nv = next(p for k, p in reversed(mounted_calls) if k.startswith("ccv2_viewer_ood_raw_"))
+    assert detail_nv["oodHold"] is False
+    assert detail_nv["targetClass"] == "NV"
+    assert detail_nv["gradcamSrc"] == "data:image/png;base64,rgb_35_95_215"
+    assert detail_nv["hasRoi"] is False
+    assert detail_nv["instanceId"] != main_initial["instanceId"]
+
+    # Switch Grad-CAM target from NV to MEL and enable Mini U-Net ROI, then apply.
+    at.button(key="top_btn_settings").click().run()
+    at.selectbox(key="form_gradcam_target").select("MEL (U hắc tố ác tính)")
+    at.toggle(key="form_use_roi").set_value(True)
+    at.form_submit_button[0].click().run()
+    assert not at.exception
+    assert len(ui_stubs.call_log) == 2
+    assert ui_stubs.call_log[-1]["gradcam_target_class"] == 0
+    assert ui_stubs.call_log[-1]["use_mini_unet_roi"] is True
+
+    # Opt-in toggle stays enabled on the same image; main viewer still does not leak Grad-CAM/ROI.
+    optin_after_apply = next(t for t in at.toggle if str(t.key).startswith("ood_optin_tech_"))
+    assert optin_after_apply.value is True
+
+    main_after = next(p for k, p in reversed(mounted_calls) if k.startswith("ccv2_viewer_main_"))
+    assert main_after["oodHold"] is True
+    assert main_after["gradcamSrc"] is None
+    assert main_after["hasRoi"] is False
+
+    detail_mel = next(p for k, p in reversed(mounted_calls) if k.startswith("ccv2_viewer_ood_raw_"))
+    assert detail_mel["oodHold"] is False
+    assert detail_mel["targetClass"] == "MEL"
+    assert detail_mel["gradcamSrc"] == "data:image/png;base64,rgb_225_45_45"
+    assert detail_mel["gradcamSrc"] != detail_nv["gradcamSrc"]
+    assert detail_mel["hasRoi"] is True
+    assert detail_mel["roiContourSrc"] is not None
+    assert detail_mel["roiEffectiveSrc"] == "data:image/png;base64,rgb_175_130_105"
+    assert detail_mel["instanceId"] != detail_nv["instanceId"]
+    assert detail_mel["instanceId"] != main_after["instanceId"]
+
+    # Closing and reopening OOD technical details must reuse cached prediction & viewer payload.
+    encodes_before_toggle = len(encode_calls)
+    optin_after_apply.set_value(False).run()
+    assert not at.exception
+    assert len(ui_stubs.call_log) == 2
+    assert len(encode_calls) == encodes_before_toggle
+
+    optin_reopen = next(t for t in at.toggle if str(t.key).startswith("ood_optin_tech_"))
+    optin_reopen.set_value(True).run()
+    assert not at.exception
+    assert len(ui_stubs.call_log) == 2
+    assert len(encode_calls) == encodes_before_toggle
+
+    detail_reopened = next(p for k, p in reversed(mounted_calls) if k.startswith("ccv2_viewer_ood_raw_"))
+    assert detail_reopened["targetClass"] == "MEL"
+    assert detail_reopened["gradcamSrc"] == "data:image/png;base64,rgb_225_45_45"
+    assert detail_reopened["hasRoi"] is True
+    assert detail_reopened["instanceId"] == detail_mel["instanceId"]
