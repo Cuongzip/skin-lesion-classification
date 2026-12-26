@@ -1,50 +1,38 @@
 [theme]
 base = "light"
-primaryColor = "#18181B"
+primaryColor = "#0F6B66"
 backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#FAFAFA"
-textColor = "#18181B"
-linkColor = "#18181B"
-borderColor = "#E4E4E7"
-codeBackgroundColor = "#F4F4F5"
-codeTextColor = "#18181B"
-redColor = "#B91C1C"
-orangeColor = "#B91C1C"
-yellowColor = "#52525B"
-greenColor = "#3F3F46"
-blueColor = "#18181B"
-grayColor = "#52525B"
-chartCategoricalColors = ["#B91C1C", "#71717A", "#3F3F46", "#52525B", "#A1A1AA", "#18181B"]
-dataframeHeaderBackgroundColor = "#F4F4F5"
-dataframeHeaderTextColor = "#18181B"
-dataframeBorderColor = "#E4E4E7"
-font = "'IBM Plex Sans':https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
-headingFont = "'IBM Plex Sans':https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@500;600;700&display=swap"
-codeFont = "'IBM Plex Mono':https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&display=swap"
-baseFontSize = 14
-baseRadius = "4px"
-buttonRadius = "4px"
-headingFontSizes = ["1.375rem", "1.05rem", "0.95rem", "0.9rem", "0.85rem", "0.8rem"]
-headingFontWeights = [600, 600, 600, 500, 500, 500]
-metricValueFontSize = "1.25rem"
+secondaryBackgroundColor = "#F7F8F9"
+textColor = "#11181C"
+linkColor = "#0F6B66"
+borderColor = "#E3E7EA"
+codeBackgroundColor = "#F4F6F7"
+codeTextColor = "#11181C"
+redColor = "#B4232A"
+orangeColor = "#8A5300"
+yellowColor = "#8A5300"
+greenColor = "#0F6B66"
+blueColor = "#0F6B66"
+grayColor = "#525E66"
+chartCategoricalColors = ["#B4232A", "#525E66", "#0F6B66", "#8A5300", "#3D5057", "#11181C"]
+dataframeHeaderBackgroundColor = "#F7F8F9"
+dataframeHeaderTextColor = "#11181C"
+dataframeBorderColor = "#E3E7EA"
+font = "sans-serif"
+headingFont = "sans-serif"
+codeFont = "monospace"
+baseFontSize = 15
+baseRadius = "6px"
+buttonRadius = "6px"
+headingFontSizes = ["1.375rem", "1.0625rem", "0.9375rem", "0.875rem", "0.8125rem", "0.8125rem"]
+headingFontWeights = [600, 600, 600, 600, 500, 500]
+metricValueFontSize = "1.5rem"
 metricValueFontWeight = 600
 linkUnderline = false
-paddingTop = "1rem"
-paddingBottom = "2rem"
-showSidebarBorder = true
+paddingTop = "0.5rem"
+paddingBottom = "1.5rem"
+showSidebarBorder = false
 showWidgetBorder = true
-
-[theme.sidebar]
-backgroundColor = "#F4F4F5"
-secondaryBackgroundColor = "#FFFFFF"
-textColor = "#18181B"
-borderColor = "#E4E4E7"
-primaryColor = "#18181B"
-linkColor = "#18181B"
-codeBackgroundColor = "#E4E4E7"
-codeTextColor = "#18181B"
-paddingTop = "1rem"
-paddingBottom = "1.25rem"
 
 [client]
 toolbarMode = "minimal"
