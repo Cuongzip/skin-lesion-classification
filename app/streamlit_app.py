@@ -2710,16 +2710,62 @@ def _render_reference_comparison(
     _render_kv_rows(rows)
 
 
+def _render_ood_mode_exit_buttons(
+    available_cases: list[dict[str, Any]],
+    *,
+    prefer_primary_exit: bool,
+) -> None:
+    """Render consistent return-to-case and upload exit actions for bundled OOD mode."""
+    if available_cases and st.button(
+        "Về ca mẫu",
+        key="ood_back_to_cases_btn",
+        type="primary" if prefer_primary_exit else "secondary",
+    ):
+        valid_ids = {str(item["case_id"]) for item in available_cases}
+        saved_id = st.session_state.get("selected_case_id")
+        target_id = str(saved_id) if saved_id in valid_ids else _choose_default_case_id(available_cases)
+        if target_id is not None:
+            _switch_to_case(target_id)
+            st.rerun()
+    if st.button(
+        "Tải ảnh soi da",
+        key="ood_pick_upload_btn",
+        type="primary" if (prefer_primary_exit and not available_cases) else "secondary",
+    ):
+        _switch_to_upload(clear_existing=True)
+        st.rerun()
+
+
 def _render_ood_hold_outcome(
     bundle: LoadedScreeningBundle,
     prediction: ScreeningPrediction,
     *,
     input_mode: str,
     available_cases: list[dict[str, Any]],
+    instance_id: str,
     reveal_scope_key: str,
     source_fingerprint: str,
     neutral_subject: str,
 ) -> None:
+    detector_ood_flagged = bool(prediction.ood is not None and prediction.ood.is_ood)
+    if detector_ood_flagged:
+        alert_title = OOD_WARNING_MESSAGE
+        alert_body = "Không hiển thị kết quả cho ảnh này. Hãy chọn ảnh chụp bằng đèn soi da."
+    elif prediction.ood is None:
+        alert_title = "Ảnh mẫu minh họa ngoài phân phối (không phải ảnh soi da)"
+        alert_body = (
+            "Không hiển thị kết luận sàng lọc cho ảnh mẫu minh họa đã biết này. "
+            "Chưa nạp bộ kiểm định OOD nên cảnh báo này dựa trên mẫu minh họa có sẵn, "
+            "không phải kết quả phát hiện tự động. Hãy chọn ảnh chụp bằng đèn soi da."
+        )
+    else:
+        alert_title = "Ảnh mẫu minh họa ngoài phân phối (không phải ảnh soi da)"
+        alert_body = (
+            "Không hiển thị kết luận sàng lọc cho ảnh mẫu minh họa đã biết này. "
+            "Bộ kiểm định OOD không gắn cờ tự động ở lần chạy này, nhưng kết quả vẫn bị chặn "
+            "vì đây là ảnh mẫu minh họa ngoài phân phối. Hãy chọn ảnh chụp bằng đèn soi da."
+        )
+
     st.html(
         f"""
         <section role="alert" aria-label="Cảnh báo ảnh ngoài phân phối OOD" style="
@@ -2756,7 +2802,7 @@ def _render_ood_hold_outcome(
                         color: {_INK};
                         line-height: 1.35;
                     ">
-                        {html.escape(OOD_WARNING_MESSAGE)}
+                        {html.escape(alert_title)}
                     </div>
                     <div style="
                         font-size: 0.9375rem;
@@ -2764,7 +2810,7 @@ def _render_ood_hold_outcome(
                         margin-top: 8px;
                         line-height: 1.5;
                     ">
-                        Không hiển thị kết quả cho ảnh này. Hãy chọn ảnh chụp bằng đèn soi da.
+                        {html.escape(alert_body)}
                     </div>
                 </div>
             </div>
@@ -2779,20 +2825,7 @@ def _render_ood_hold_outcome(
                 st.rerun()
     elif input_mode == "ood":
         with st.container(key="ood_recovery_actions", horizontal=True, gap="small"):
-            if available_cases and st.button("Về ca mẫu", key="ood_back_to_cases_btn", type="primary"):
-                valid_ids = {str(item["case_id"]) for item in available_cases}
-                saved_id = st.session_state.get("selected_case_id")
-                target_id = str(saved_id) if saved_id in valid_ids else _choose_default_case_id(available_cases)
-                if target_id is not None:
-                    _switch_to_case(target_id)
-                    st.rerun()
-            if st.button(
-                "Tải ảnh soi da",
-                key="ood_pick_upload_btn",
-                type="secondary" if available_cases else "primary",
-            ):
-                _switch_to_upload(clear_existing=True)
-                st.rerun()
+            _render_ood_mode_exit_buttons(available_cases, prefer_primary_exit=True)
 
     st.html(f'<hr style="border: none; border-top: 1px solid {_BORDER}; margin: 14px 0 10px 0; max-width: 620px;" />')
     show_ood_raw = st.toggle(
@@ -2810,11 +2843,11 @@ def _render_ood_hold_outcome(
             st.space("small")
             _render_gradcam_and_roi_notes(prediction)
             st.space("small")
-            _render_eight_class_section(prediction, key_suffix=f"ood_raw_{reveal_scope_key}")
+            _render_eight_class_section(prediction, key_suffix=f"ood_raw_{instance_id}")
             st.space("small")
             _render_viewer_column(
                 prediction,
-                instance_id=f"ood_raw_{reveal_scope_key}",
+                instance_id=f"ood_raw_{instance_id}",
                 source_fingerprint=source_fingerprint,
                 neutral_subject=neutral_subject,
                 key_suffix=f"ood_raw_{reveal_scope_key}",
@@ -3232,6 +3265,11 @@ def main() -> None:
                 analysis_config=analysis_config,
                 bundle=bundle,
             )
+            if input_mode == "ood":
+                with st.container(key="ood_recovery_actions", horizontal=True, gap="small"):
+                    if st.button("Thử đọc lại mẫu OOD", key="ood_retry_read_btn", type="secondary"):
+                        st.rerun()
+                    _render_ood_mode_exit_buttons(available_cases, prefer_primary_exit=True)
             if input_mode == "case" and current_case_item is not None and active_panel == "edit_meta":
                 _open_case_meta_editor(bundle, current_case_item, omit_all_meta=omit_all_meta)
             _render_thumbnail_rail(available_cases)
@@ -3294,7 +3332,8 @@ def main() -> None:
                 analysis_config=analysis_config,
             )
 
-        is_ood_flagged = bool(prediction is not None and prediction.ood is not None and prediction.ood.is_ood)
+        detector_ood_flagged = bool(prediction is not None and prediction.ood is not None and prediction.ood.is_ood)
+        should_hold_ood = bool(detector_ood_flagged or input_mode == "ood")
         with context_slot.container(border=False):
             _render_context_row(
                 available_cases=available_cases,
@@ -3305,16 +3344,23 @@ def main() -> None:
                 has_case_meta_override=has_case_meta_override,
                 analysis_config=analysis_config,
                 bundle=bundle,
-                is_ood_flagged=is_ood_flagged,
+                is_ood_flagged=should_hold_ood,
             )
 
         if infer_error is not None or prediction is None:
             with workspace_slot.container(key="workspace_error", border=False):
                 st.error(f"Không thể hoàn tất phân tích cho {neutral_subject}: {infer_error}")
-                if st.button("Thử phân tích lại", key=f"retry_infer_{instance_id}", type="primary"):
-                    err_store_name = "upload_prediction_errors" if input_mode == "upload" else "prediction_errors"
-                    st.session_state[err_store_name].pop(cache_key, None)
-                    st.rerun()
+                with st.container(
+                    key="ood_recovery_actions" if input_mode == "ood" else "workspace_error_actions",
+                    horizontal=True,
+                    gap="small",
+                ):
+                    if st.button("Thử phân tích lại", key=f"retry_infer_{instance_id}", type="primary"):
+                        err_store_name = "upload_prediction_errors" if input_mode == "upload" else "prediction_errors"
+                        st.session_state[err_store_name].pop(cache_key, None)
+                        st.rerun()
+                    if input_mode == "ood":
+                        _render_ood_mode_exit_buttons(available_cases, prefer_primary_exit=False)
             return
 
         with workspace_slot.container(key="workspace_result", border=False):
@@ -3326,16 +3372,17 @@ def main() -> None:
                     source_fingerprint=source_fingerprint,
                     neutral_subject=neutral_subject,
                     key_suffix=f"main_{active_input_key}",
-                    ood_hold=is_ood_flagged,
+                    ood_hold=should_hold_ood,
                 )
 
             with col_outcome:
-                if is_ood_flagged:
+                if should_hold_ood:
                     _render_ood_hold_outcome(
                         bundle,
                         prediction,
                         input_mode=input_mode,
                         available_cases=available_cases,
+                        instance_id=instance_id,
                         reveal_scope_key=reveal_scope_key,
                         source_fingerprint=source_fingerprint,
                         neutral_subject=neutral_subject,
