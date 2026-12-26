@@ -1,9 +1,13 @@
-"""AppTest regression suite for Streamlit 1.51+ compatibility, Grad-CAM wording, and disclaimer ordering."""
+"""AppTest regression suite for redesigned W6.1 Streamlit workstation and native fallback."""
 
 from __future__ import annotations
 
+import io
+import re
+import struct
 import sys
 import types
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +16,7 @@ from typing import Any
 import numpy as np
 import pytest
 import streamlit as st
+from PIL import Image
 from streamlit.testing.v1 import AppTest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +36,8 @@ EXPECTED_SITE_MAP: dict[str, str | None] = {
     "Bỏ trống / Không rõ": None,
     "Thân trước (anterior torso)": "anterior torso",
     "Thân sau (posterior torso)": "posterior torso",
+    "Đầu / cổ (head/neck)": "head/neck",
+    "Chi trên (upper extremity)": "upper extremity",
 }
 
 _OPTIONAL_ML_MODULES = frozenset(
@@ -57,6 +64,23 @@ class _FakeRoiResult:
     used_fallback: bool = False
 
 
+def _make_png_bytes(color: tuple[int, int, int] = (140, 110, 95), size: tuple[int, int] = (64, 64)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color=color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_png_header_only_bytes(width: int, height: int) -> bytes:
+    """Build a minimal valid PNG header claiming (width, height) without allocating pixel buffers."""
+
+    def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IEND", b"")
+
+
 def _stub_probability_bar_figure(
     calibrated_probs: Any,
     *,
@@ -73,36 +97,62 @@ def _stub_probability_bar_figure(
     return fig
 
 
-def _build_sample_cases_payload(image_path: str) -> dict[str, Any]:
+def _build_multi_case_payload(paths: dict[str, Path]) -> dict[str, Any]:
     return {
-        "n_cases": 1,
+        "n_cases": 3,
+        "model_id": "ensemble_4models_tta4x",
         "cases": [
             {
                 "case_id": "case_01_mel_typical_tp",
-                "image": "ISIC_0000001",
-                "cluster_id": "TEST_CLUSTER_1",
-                "image_path": image_path,
+                "image": "ISIC_0057286",
+                "cluster_id": "BCN_0005503",
+                "image_path": str(paths["case_01"]),
                 "true_label": "MEL",
-                "title_vi": "Ca kiểm thử MEL",
-                "clinical_note_vi": "Ghi chú tham chiếu với ngưỡng tau* = 0.320.",
-                "metadata": {"age_approx": 55.0, "sex": "male", "anatom_site_general": "anterior torso"},
-                "expected_prediction": {"pred_label": "MEL", "s_refer": 0.90, "refer_recommended": True},
-            }
+                "true_is_referral": True,
+                "title_vi": "SECRET_TITLE_CASE_01_MEL",
+                "clinical_note_vi": "SECRET_NOTE_CASE_01 với ngưỡng tau* = 0.323.",
+                "metadata": {"age_approx": 55.0, "sex": "male", "anatom_site_general": "upper extremity"},
+                "expected_prediction": {"pred_label": "MEL", "s_refer": 0.999, "refer_recommended": True},
+            },
+            {
+                "case_id": "case_02_mel_borderline_rescued",
+                "image": "ISIC_0032687",
+                "cluster_id": "HAM_0001344",
+                "image_path": str(paths["case_02"]),
+                "true_label": "MEL",
+                "true_is_referral": True,
+                "title_vi": "SECRET_TITLE_CASE_02_RESCUED",
+                "clinical_note_vi": "SECRET_NOTE_CASE_02 với ngưỡng tau* = 0.323.",
+                "metadata": {"age_approx": 45.0, "sex": "male", "anatom_site_general": "posterior torso"},
+                "expected_prediction": {"pred_label": "NV", "s_refer": 0.443, "refer_recommended": True},
+            },
+            {
+                "case_id": "case_03_mel_early_missed_fn",
+                "image": "ISIC_0010251",
+                "cluster_id": "singleton_ISIC_0010251",
+                "image_path": str(paths["case_03"]),
+                "true_label": "MEL",
+                "true_is_referral": True,
+                "title_vi": "SECRET_TITLE_CASE_03_MISSED",
+                "clinical_note_vi": "SECRET_NOTE_CASE_03 với ngưỡng tau* = 0.323.",
+                "metadata": {"age_approx": 60.0, "sex": "female", "anatom_site_general": "anterior torso"},
+                "expected_prediction": {"pred_label": "NV", "s_refer": 0.149, "refer_recommended": False},
+            },
         ],
     }
 
 
-def _build_bundle() -> SimpleNamespace:
+def _build_bundle(*, default_use_tta: bool = True, with_unet: bool = True) -> SimpleNamespace:
     return SimpleNamespace(
         model_id="ui_test_bundle",
         classifiers=(object(),),
         metadata_preprocessor=SimpleNamespace(age_median_=50.0),
         temperature=0.974349,
-        tau_star=0.32,
+        tau_star=0.323234,
         min_sensitivity_target=0.90,
-        default_use_tta=True,
+        default_use_tta=default_use_tta,
         device="cpu",
-        mini_unet=object(),
+        mini_unet=object() if with_unet else None,
         warnings=(),
     )
 
@@ -125,61 +175,71 @@ def _build_heatmap(kind: str) -> np.ndarray:
 def _build_prediction(
     *,
     refer_recommended: bool = True,
-    p_refer: float = 0.88,
+    p_refer: float = 0.443208,
+    tau_star: float = 0.323234,
+    predicted_class: str = "NV",
     heatmap_kind: str = "center_only",
     border_focus_ratio: float = 0.0,
     is_ood: bool = False,
+    is_high_uncertainty: bool = False,
+    ood_available: bool = True,
     used_mini_unet: bool = False,
+    roi_used_fallback: bool = False,
+    use_tta: bool = True,
 ) -> SimpleNamespace:
-    if refer_recommended:
+    if predicted_class == "MEL":
         probs = np.array([0.80, 0.05, 0.05, 0.02, 0.03, 0.02, 0.02, 0.01], dtype=np.float32)
         top3 = (("MEL", 0.80), ("NV", 0.05), ("BCC", 0.05))
-        target_cls = "MEL"
     else:
-        probs = np.array([0.02, 0.88, 0.01, 0.01, 0.04, 0.01, 0.02, 0.01], dtype=np.float32)
-        top3 = (("NV", 0.88), ("BKL", 0.04), ("MEL", 0.02))
-        target_cls = "NV"
+        probs = np.array([0.43, 0.45, 0.01, 0.01, 0.07, 0.01, 0.01, 0.01], dtype=np.float32)
+        top3 = (("NV", 0.45), ("MEL", 0.43), ("BKL", 0.07))
 
-    rgb = np.full((224, 224, 3), 120, dtype=np.uint8)
-    ood = SimpleNamespace(
-        is_ood=is_ood,
-        is_high_uncertainty=False,
-        warning_message=EXPECTED_OOD_MSG if is_ood else None,
-        cosine_distance=0.85 if is_ood else 0.12,
-        cosine_threshold=0.50,
-        maha_distance=40.0 if is_ood else 8.0,
-        maha_threshold=20.0,
-        normalized_entropy=0.45,
-        entropy_threshold=0.78,
-        nearest_class_name=target_cls,
+    rgb = np.full((64, 64, 3), 120, dtype=np.uint8)
+    ood = (
+        SimpleNamespace(
+            is_ood=is_ood,
+            is_high_uncertainty=is_high_uncertainty,
+            warning_message=(
+                EXPECTED_OOD_MSG if is_ood else (EXPECTED_UNCERTAINTY_MSG if is_high_uncertainty else None)
+            ),
+            cosine_distance=0.85 if is_ood else 0.12,
+            cosine_threshold=0.50,
+            maha_distance=40.0 if is_ood else 8.0,
+            maha_threshold=20.0,
+            normalized_entropy=0.84 if is_high_uncertainty else 0.45,
+            entropy_threshold=0.78,
+            nearest_class_name=predicted_class,
+        )
+        if ood_available
+        else None
     )
-    roi_mask = np.zeros((224, 224), dtype=np.uint8)
+    roi_mask = np.zeros((64, 64), dtype=np.uint8)
     if used_mini_unet:
-        roi_mask[56:168, 56:168] = 1
+        roi_mask[16:48, 16:48] = 1
 
     return SimpleNamespace(
         input_rgb=rgb,
         effective_rgb=rgb,
         calibrated_probs=probs,
         top3=top3,
-        predicted_class=target_cls,
+        predicted_class=predicted_class,
         p_refer=p_refer,
-        tau_star=0.32,
+        tau_star=tau_star,
         refer_recommended=refer_recommended,
         temperature=0.974349,
-        use_tta=True,
+        use_tta=use_tta,
         gradcam=SimpleNamespace(
             heatmap=_build_heatmap(heatmap_kind),
             overlay_rgb=rgb,
-            target_class_name=target_cls,
-            target_layer_name="backbone.layer4[-1]",
+            target_class_name=predicted_class,
+            target_layer_name="backbone.stages[-1].blocks[-1]",
             border_focus_ratio=border_focus_ratio,
         ),
         ood=ood,
         used_mini_unet=used_mini_unet,
-        roi_result=_FakeRoiResult() if used_mini_unet else None,
+        roi_result=_FakeRoiResult(used_fallback=roi_used_fallback) if used_mini_unet else None,
         roi_mask=roi_mask if used_mini_unet else None,
-        metadata_used={"age_approx": 55.0, "sex": "male", "anatom_site_general": "anterior torso"},
+        metadata_used={"age_approx": 45.0, "sex": "male", "anatom_site_general": "posterior torso"},
         metadata_missing_all=False,
         infer_time_ms=12.5,
     )
@@ -196,12 +256,19 @@ def _node_text(node: Any) -> str:
 
 
 def _all_html_text(at: AppTest) -> str:
-    # Use at.get("html") because Streamlit 1.51.0 exposes st.html nodes as UnknownElement without at.html.
     return "\n".join(_node_text(el) for el in at.get("html"))
 
 
-def _assert_disclaimer_once_right_after_title(at: AppTest) -> None:
-    # Check count across every rendered text-bearing element so duplicates cannot hide outside st.html.
+def _all_visible_text(at: AppTest) -> str:
+    chunks = [_all_html_text(at)]
+    for group in (at.markdown, at.caption, at.warning, at.error, at.info, at.title, at.subheader):
+        chunks.extend(_node_text(el) for el in group)
+    for btn in at.button:
+        chunks.append(str(getattr(btn, "label", "")))
+    return "\n".join(chunks)
+
+
+def _assert_disclaimer_once_right_after_title_bar(at: AppTest) -> None:
     all_html = _all_html_text(at)
     assert all_html.count(EXPECTED_DISCLAIMER_VI) == 1
     assert sum(_node_text(el).count(EXPECTED_DISCLAIMER_VI) for el in at.markdown) == 0
@@ -209,26 +276,48 @@ def _assert_disclaimer_once_right_after_title(at: AppTest) -> None:
     assert sum(_node_text(el).count(EXPECTED_DISCLAIMER_VI) for el in at.warning) == 0
     assert sum(_node_text(el).count(EXPECTED_DISCLAIMER_VI) for el in at.error) == 0
 
-    main_children = list(at.main.children.values())
-    title_idx: int | None = None
+    root_container = at.main
+    for child in at.main.children.values():
+        if getattr(child, "key", None) == "workstation_shell":
+            root_container = child
+            break
+
+    shell_children = list(root_container.children.values())
+    top_bar_idx: int | None = None
     disclaimer_idx: int | None = None
-    for idx, child in enumerate(main_children):
+    for idx, child in enumerate(shell_children):
         child_type = getattr(child, "type", "")
-        text = _node_text(child)
-        if child_type == "title" and "Sàng lọc tổn thương da từ ảnh soi da" in text:
-            title_idx = idx
-        elif child_type == "html" and EXPECTED_DISCLAIMER_VI in text:
+        child_key = getattr(child, "key", None)
+        if child_key == "workspace_top_bar":
+            top_bar_idx = idx
+        elif child_type == "html" and EXPECTED_DISCLAIMER_VI in _node_text(child):
             disclaimer_idx = idx
 
-    assert title_idx is not None, "Expected st.title in main container."
-    assert disclaimer_idx is not None, "Expected clinical disclaimer st.html in main container."
-    assert disclaimer_idx == title_idx + 1, (
-        f"Expected disclaimer immediately after title ({title_idx}), got index {disclaimer_idx}."
+    assert top_bar_idx is not None, "Expected workspace_top_bar container in workstation_shell."
+    assert disclaimer_idx is not None, "Expected mandatory disclaimer st.html in workstation_shell."
+    assert disclaimer_idx == top_bar_idx + 1, (
+        f"Expected disclaimer immediately after workspace_top_bar ({top_bar_idx}), got index {disclaimer_idx}."
     )
+    assert any("Sàng lọc tổn thương da từ ảnh soi da" in _node_text(t) for t in at.title)
 
-    for idx in range(disclaimer_idx + 1, len(main_children)):
-        child_text = _node_text(main_children[idx])
-        assert EXPECTED_DISCLAIMER_VI not in child_text
+
+def _set_segmented_value(at: AppTest, *, key: str, value: str) -> None:
+    if hasattr(at, "segmented_control"):
+        ctrl = at.segmented_control(key=key)
+        ctrl.set_value(value).run()
+        return
+    for bg in at.get("button_group"):
+        if isinstance(bg.value, str):
+            bg.set_value([bg.value])
+    ctrl = next(el for el in at.get("button_group") if el.key == key)
+    ctrl.set_value([value]).run()
+
+
+def _segmented_options(at: AppTest, *, key: str) -> list[str]:
+    if hasattr(at, "segmented_control"):
+        return list(at.segmented_control(key=key).options)
+    ctrl = next(el for el in at.get("button_group") if el.key == key)
+    return [str(getattr(opt, "content", opt)) for opt in ctrl.options]
 
 
 @pytest.fixture()
@@ -236,20 +325,38 @@ def ui_stubs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace
     st.cache_resource.clear()
     st.cache_data.clear()
 
-    dummy_image = tmp_path / "dummy_case.png"
-    dummy_image.write_bytes(b"stub")
-    case_path = dummy_image
+    paths = {
+        "case_01": tmp_path / "case_01.png",
+        "case_02": tmp_path / "case_02.png",
+        "case_03": tmp_path / "case_03.png",
+        "ood": tmp_path / "ood.png",
+    }
+    paths["case_01"].write_bytes(_make_png_bytes((150, 90, 90)))
+    paths["case_02"].write_bytes(_make_png_bytes((110, 120, 100)))
+    paths["case_03"].write_bytes(_make_png_bytes((95, 105, 135)))
+    paths["ood"].write_bytes(_make_png_bytes((230, 230, 230)))
 
+    call_log: list[dict[str, Any]] = []
+    load_rgb_calls: list[Any] = []
     state = SimpleNamespace(
+        paths=paths,
+        call_log=call_log,
+        load_rgb_calls=load_rgb_calls,
+        ccv2_enabled=False,
+        load_rgb_override=None,
         bundle_fn=lambda: _build_bundle(),
-        predict_fn=lambda *args, **kwargs: _build_prediction(),
-        cases_fn=lambda: _build_sample_cases_payload(str(case_path)),
+        predict_fn=lambda *args, **kwargs: _build_prediction(
+            use_tta=bool(kwargs.get("use_tta", True)),
+            used_mini_unet=bool(kwargs.get("use_mini_unet_roi", False)),
+        ),
+        cases_fn=lambda: _build_multi_case_payload(paths),
     )
 
     def _load_bundle() -> Any:
         return state.bundle_fn()
 
     def _predict(*args: Any, **kwargs: Any) -> Any:
+        call_log.append(dict(kwargs))
         return state.predict_fn(*args, **kwargs)
 
     def _load_cases() -> Any:
@@ -258,13 +365,24 @@ def ui_stubs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace
     def _resolve_path(case_entry: dict[str, Any]) -> Path:
         return Path(case_entry["image_path"])
 
+    def _load_rgb(src: Any) -> np.ndarray:
+        load_rgb_calls.append(src)
+        if state.load_rgb_override is not None:
+            return state.load_rgb_override(src)
+        if isinstance(src, Image.Image):
+            return np.ascontiguousarray(np.asarray(src.convert("RGB"), dtype=np.uint8))
+        return np.full((64, 64, 3), 120, dtype=np.uint8)
+
+    import app.components.dermoscopy_viewer as viewer_mod
+
+    monkeypatch.setattr(viewer_mod, "is_ccv2_available", lambda: bool(state.ccv2_enabled))
+
     try:
         import src.app_inference as real_inf
     except ModuleNotFoundError as exc:
         root_pkg = (exc.name or "").split(".", maxsplit=1)[0]
         if root_pkg not in _OPTIONAL_ML_MODULES:
             raise
-        # Minimal UI-only environments (e.g. Streamlit 1.51.0) omit ML deps; stub only src.* domain modules.
         src_pkg = types.ModuleType("src")
         src_cfg = types.ModuleType("src.config")
         src_cfg.CLASS_NAMES = EXPECTED_CLASS_NAMES  # type: ignore[attr-defined]
@@ -279,14 +397,14 @@ def ui_stubs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace
         src_inf = types.ModuleType("src.app_inference")
         src_inf.CLASS_LABELS_VI = EXPECTED_CLASS_LABELS_VI  # type: ignore[attr-defined]
         src_inf.CLINICAL_DISCLAIMER_VI = EXPECTED_DISCLAIMER_VI  # type: ignore[attr-defined]
-        src_inf.DEFAULT_OOD_SAMPLE_IMAGE_PATH = dummy_image  # type: ignore[attr-defined]
+        src_inf.DEFAULT_OOD_SAMPLE_IMAGE_PATH = paths["ood"]  # type: ignore[attr-defined]
         src_inf.SEX_DISPLAY_TO_VALUE = EXPECTED_SEX_MAP  # type: ignore[attr-defined]
         src_inf.SITE_DISPLAY_TO_VALUE = EXPECTED_SITE_MAP  # type: ignore[attr-defined]
         src_inf.LoadedScreeningBundle = object  # type: ignore[attr-defined]
         src_inf.ScreeningPrediction = object  # type: ignore[attr-defined]
         src_inf.build_probability_bar_figure = _stub_probability_bar_figure  # type: ignore[attr-defined]
         src_inf.draw_mask_contour_overlay = lambda img, _mask: img  # type: ignore[attr-defined]
-        src_inf.load_rgb_image = lambda _src: np.full((224, 224, 3), 120, dtype=np.uint8)  # type: ignore[attr-defined]
+        src_inf.load_rgb_image = _load_rgb  # type: ignore[attr-defined]
         src_inf.load_sample_cases = _load_cases  # type: ignore[attr-defined]
         src_inf.load_screening_bundle = _load_bundle  # type: ignore[attr-defined]
         src_inf.predict_single_image = _predict  # type: ignore[attr-defined]
@@ -300,10 +418,11 @@ def ui_stubs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace
     else:
         monkeypatch.setattr(real_inf, "load_screening_bundle", _load_bundle)
         monkeypatch.setattr(real_inf, "load_sample_cases", _load_cases)
-        monkeypatch.setattr(real_inf, "load_rgb_image", lambda _src: np.full((224, 224, 3), 120, dtype=np.uint8))
+        monkeypatch.setattr(real_inf, "load_rgb_image", _load_rgb)
         monkeypatch.setattr(real_inf, "predict_single_image", _predict)
         monkeypatch.setattr(real_inf, "resolve_sample_case_image_path", _resolve_path)
         monkeypatch.setattr(real_inf, "draw_mask_contour_overlay", lambda img, _mask: img)
+        monkeypatch.setattr(real_inf, "DEFAULT_OOD_SAMPLE_IMAGE_PATH", paths["ood"])
 
     try:
         yield state
@@ -312,180 +431,804 @@ def ui_stubs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace
         st.cache_data.clear()
 
 
-def test_ui_normal_case_positive_gradcam_zero_border_avoids_lesion_claim(ui_stubs: SimpleNamespace) -> None:
-    ui_stubs.predict_fn = lambda *args, **kwargs: _build_prediction(
-        refer_recommended=True,
-        p_refer=0.88,
-        heatmap_kind="center_only",
-        border_focus_ratio=0.0,
-        is_ood=False,
-    )
-
+def test_ui_default_opens_case_02_hides_reference_and_keeps_disclaimer_first(ui_stubs: SimpleNamespace) -> None:
     at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
     assert not at.exception
     assert not at.error
-    _assert_disclaimer_once_right_after_title(at)
+    _assert_disclaimer_once_right_after_title_bar(at)
 
-    html_joined = _all_html_text(at)
-    assert "Khuyến nghị chuyển khám chuyên khoa" in html_joined
-    assert "Tỷ lệ tín hiệu Grad-CAM ở dải viền 15%:" in html_joined
-    assert "0.0%" in html_joined
-    assert "tập trung trong vùng tổn thương" not in html_joined
-    assert "không có tín hiệu dương" not in html_joined
-    assert "Cảnh báo chú ý vùng viền" not in html_joined
-    assert len(at.table) == 1
+    assert at.session_state["selected_case_id"] == "case_02_mel_borderline_rescued"
+    assert len(ui_stubs.call_log) == 1
 
-    if callable(getattr(st, "echarts_chart", None)):
-        assert len(at.echarts_chart) == 1
-    else:
-        # On Streamlit 1.51.0, st.pyplot is stored as an ImageList ("imgs") node alongside the 2 dermoscopy images.
-        assert len(at.get("imgs")) == 3
+    visible = _all_visible_text(at)
+    assert "Ca 02 / 3" in visible
+    assert "Khuyến nghị chuyển khám chuyên khoa" in visible
+    assert "Top 3 chẩn đoán khả dĩ" in visible
+    # No redundant eyebrow or duplicate p_refer numeric label in the visible result header.
+    assert "Vượt ngưỡng chuyển khám" not in visible
+    assert "p_refer =" not in visible
+    visible_plain = re.sub(r"<[^>]+>", " ", visible)
+    assert visible_plain.count("44,32%") == 1
+    assert "44.32%" not in visible_plain
+    assert "32,32%" in visible_plain
+
+    # Reference action sits directly after Top 3, before the 8-class expander inside outcome_stack.
+    outcome_children = list(at.container(key="outcome_stack").children.values())
+    top3_pos = next(idx for idx, ch in enumerate(outcome_children) if "Top 3 chẩn đoán khả dĩ" in _node_text(ch))
+    reveal_pos = next(
+        idx for idx, ch in enumerate(outcome_children) if str(getattr(ch, "key", "")).startswith("reveal_ref_")
+    )
+    eight_cls_pos = next(
+        idx for idx, ch in enumerate(outcome_children) if getattr(ch, "label", "") == "Phân bố 8 lớp đã hiệu chỉnh"
+    )
+    assert reveal_pos == top3_pos + 1
+    assert reveal_pos < eight_cls_pos
+
+    # Curated reference diagnosis and clinical notes must never leak before explicit reveal.
+    for secret_token in (
+        "SECRET_TITLE_CASE_01_MEL",
+        "SECRET_TITLE_CASE_02_RESCUED",
+        "SECRET_NOTE_CASE_02",
+        "ISIC_0032687",
+        "HAM_0001344",
+        "case_02_mel_borderline_rescued",
+    ):
+        assert secret_token not in visible
+
+
+def test_ui_default_falls_back_to_first_available_case_when_case_02_missing(ui_stubs: SimpleNamespace) -> None:
+    ui_stubs.paths["case_02"].unlink()
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert not at.exception
+    assert not at.error
+    _assert_disclaimer_once_right_after_title_bar(at)
+    assert at.session_state["selected_case_id"] == "case_01_mel_typical_tp"
+    assert "Ca 01 / 2" in _all_html_text(at)
+
+
+def test_ui_default_opens_upload_when_no_curated_images_exist(ui_stubs: SimpleNamespace) -> None:
+    for key in ("case_01", "case_02", "case_03"):
+        ui_stubs.paths[key].unlink()
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert not at.exception
+    assert not at.error
+    _assert_disclaimer_once_right_after_title_bar(at)
+    assert at.session_state["input_mode"] == "upload"
+    assert len(at.get("file_uploader")) == 1
+    assert len(ui_stubs.call_log) == 0
+
+
+def test_ui_reference_reveal_compares_separately_closes_on_switch_and_avoids_re_inference(
+    ui_stubs: SimpleNamespace,
+) -> None:
+    # Live prediction predicts NV top-1 yet refers (matching Ca 02 borderline rescued behavior).
+    ui_stubs.predict_fn = lambda *args, **kwargs: _build_prediction(
+        predicted_class="NV",
+        refer_recommended=True,
+        p_refer=0.443208,
+    )
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert len(ui_stubs.call_log) == 1
+
+    reveal_toggle = next(t for t in at.toggle if str(t.key).startswith("reveal_ref_"))
+    reveal_toggle.set_value(True).run()
+    assert not at.exception
+    # Revealing reference comparison must reuse session state without calling inference again.
+    assert len(ui_stubs.call_log) == 1
+
+    revealed_html = _all_html_text(at)
+    assert "Đối chiếu lớp dự đoán (Top-1)" in revealed_html
+    assert "Khác nhãn lớp (dự đoán trực tiếp NV, nhãn tham chiếu MEL)" in revealed_html
+    assert "Đối chiếu quyết định chuyển khám" in revealed_html
+    assert "Khớp quyết định chuyển khám (dương tính đúng)" in revealed_html
+    assert "mốc tham chiếu tĩnh, không phải đầu ra trực tiếp" in revealed_html
+    assert "SECRET_TITLE_CASE_02_RESCUED" in revealed_html
+
+    # Switching to Ca 03 closes reveal automatically and hides reference diagnosis again.
+    at.button(key="ctx_next_case").click().run()
+    assert not at.exception
+    assert at.session_state["selected_case_id"] == "case_03_mel_early_missed_fn"
+    assert len(ui_stubs.call_log) == 2
+    next_html = _all_html_text(at)
+    assert "SECRET_TITLE_CASE_03_MISSED" not in next_html
+    assert "SECRET_TITLE_CASE_02_RESCUED" not in next_html
+    next_toggle = next(t for t in at.toggle if str(t.key).startswith("reveal_ref_"))
+    assert next_toggle.value is False
+
+
+def test_ui_native_fallback_presentation_and_settings_form_inference_counts(ui_stubs: SimpleNamespace) -> None:
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert not at.exception
+    assert len(ui_stubs.call_log) == 1
+
+    # ROI option is restricted when Mini U-Net is off by default.
+    view_key = next(
+        str(el.key)
+        for el in (at.segmented_control if hasattr(at, "segmented_control") else at.get("button_group"))
+        if str(el.key).startswith("native_view_mode_main_")
+    )
+    assert "ROI" not in _segmented_options(at, key=view_key)
+
+    # Switching presentation modes and opening/closing panels must trigger zero extra inference.
+    _set_segmented_value(at, key=view_key, value="Ảnh gốc")
+    _set_segmented_value(at, key=view_key, value="Grad-CAM")
+    at.button(key="top_btn_library").click().run()
+    at.button(key="close_library_btn").click().run()
+    assert len(ui_stubs.call_log) == 1
+
+    # Open Settings form, enable Mini U-Net ROI, and explicitly apply.
+    at.button(key="top_btn_settings").click().run()
+    assert len(ui_stubs.call_log) == 1
+    at.toggle(key="form_use_roi").set_value(True)
+    at.form_submit_button[0].click().run()
+    assert not at.exception
+    assert len(ui_stubs.call_log) == 2
+    assert ui_stubs.call_log[-1]["use_mini_unet_roi"] is True
+
+    # ROI tab now appears in native fallback viewer.
+    assert "ROI" in _segmented_options(at, key=view_key)
+    _set_segmented_value(at, key=view_key, value="ROI")
+    assert len(ui_stubs.call_log) == 2
+    assert "Viền phân đoạn Mini U-Net" in _all_html_text(at)
+    assert "Ảnh cắt ROI (+15% biên)" in _all_html_text(at)
+
+
+def test_ui_roi_fallback_shows_unchanged_image_notice(ui_stubs: SimpleNamespace) -> None:
+    ui_stubs.predict_fn = lambda *args, **kwargs: _build_prediction(
+        used_mini_unet=bool(kwargs.get("use_mini_unet_roi", False)),
+        roi_used_fallback=True,
+    )
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    at.button(key="top_btn_settings").click().run()
+    at.toggle(key="form_use_roi").set_value(True)
+    at.form_submit_button[0].click().run()
+
+    view_key = next(
+        str(el.key)
+        for el in (at.segmented_control if hasattr(at, "segmented_control") else at.get("button_group"))
+        if str(el.key).startswith("native_view_mode_main_")
+    )
+    _set_segmented_value(at, key=view_key, value="ROI")
+    html_out = _all_html_text(at)
+    assert "Ảnh gốc giữ nguyên (diện tích mặt nạ ngoài ngưỡng 3%-92%)" in html_out
 
 
 @pytest.mark.parametrize("heatmap_kind", ["zero", "negative"])
-def test_ui_normal_case_empty_gradcam_reports_no_signal(ui_stubs: SimpleNamespace, heatmap_kind: str) -> None:
+def test_ui_empty_gradcam_reports_concise_notice_without_border_claim(
+    ui_stubs: SimpleNamespace,
+    heatmap_kind: str,
+) -> None:
     ui_stubs.predict_fn = lambda *args, **kwargs: _build_prediction(
         refer_recommended=False,
         p_refer=0.05,
         heatmap_kind=heatmap_kind,
         border_focus_ratio=0.0,
-        is_ood=False,
     )
-
     at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
     assert not at.exception
-    assert not at.error
-    _assert_disclaimer_once_right_after_title(at)
-
-    html_joined = _all_html_text(at)
-    assert "Dưới ngưỡng khuyến nghị chuyển khám" in html_joined
-    assert "Bản đồ Grad-CAM không có tín hiệu dương; không tính tỷ lệ chú ý vùng viền." in html_joined
-    assert "tập trung trong vùng tổn thương" not in html_joined
-    assert "Tỷ lệ tín hiệu Grad-CAM ở dải viền 15%:" not in html_joined
-    assert "Cảnh báo chú ý vùng viền" not in html_joined
+    html_out = _all_html_text(at)
+    assert "Dưới ngưỡng khuyến nghị chuyển khám" in html_out
+    assert "Bản đồ Grad-CAM không có tín hiệu dương; hiển thị ảnh gốc và không tính tỷ lệ chú ý vùng viền." in html_out
+    assert "Cảnh báo chú ý vùng viền" not in html_out
+    assert "tập trung trong vùng tổn thương" not in html_out
 
 
-def test_ui_high_border_focus_warning_and_roi_view_switch(ui_stubs: SimpleNamespace) -> None:
+def test_ui_high_border_focus_and_raw_threshold_equality_behavior(ui_stubs: SimpleNamespace) -> None:
+    # Exact raw equality p_refer == tau_star -> referral recommended with 0,00 percentage points delta.
     ui_stubs.predict_fn = lambda *args, **kwargs: _build_prediction(
         refer_recommended=True,
-        p_refer=0.88,
+        p_refer=0.323234,
+        tau_star=0.323234,
         heatmap_kind="border_only",
         border_focus_ratio=1.0,
-        is_ood=False,
-        used_mini_unet=True,
     )
-
     at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
-    assert not at.exception
-    assert not at.error
-    _assert_disclaimer_once_right_after_title(at)
+    html_eq = _all_html_text(at)
+    assert "Khuyến nghị chuyển khám chuyên khoa" in html_eq
+    assert "Bằng đúng ngưỡng khóa" in html_eq
+    assert "0,00 điểm phần trăm" in html_eq
+    assert "Cảnh báo chú ý vùng viền (100,0%)" in html_eq
 
-    html_joined = _all_html_text(at)
-    assert "Cảnh báo chú ý vùng viền" in html_joined
-    assert "100.0%" in html_joined
-    assert "tỷ lệ tín hiệu Grad-CAM ở dải viền 15% cao" in html_joined
-    assert "tập trung trong vùng tổn thương" not in html_joined
-    assert "không có tín hiệu dương" not in html_joined
-
-    if hasattr(at, "segmented_control"):
-        view_ctrl = at.segmented_control(key="optical_view_mode_main")
-        option_labels = list(view_ctrl.options)
-        assert "ROI" in option_labels
-        view_ctrl.set_value("ROI").run()
-    else:
-        # Streamlit 1.51.0 AppTest ButtonGroup.indices assumes list values even for single-select segmented_control.
-        for bg in at.get("button_group"):
-            if isinstance(bg.value, str):
-                bg.set_value([bg.value])
-        view_ctrl = next(el for el in at.get("button_group") if el.key == "optical_view_mode_main")
-        option_labels = [str(getattr(opt, "content", opt)) for opt in view_ctrl.options]
-        assert "ROI" in option_labels
-        view_ctrl.set_value(["ROI"]).run()
-    assert not at.exception
-    assert not at.error
-    assert "Viền phân đoạn Mini U-Net" in _all_html_text(at)
-
-
-def test_ui_ood_case_suppresses_verdict_and_reports_empty_gradcam(ui_stubs: SimpleNamespace) -> None:
+    # Raw p_refer strictly below tau_star even when both round to 32,32%.
     ui_stubs.predict_fn = lambda *args, **kwargs: _build_prediction(
-        refer_recommended=True,
-        p_refer=0.90,
-        heatmap_kind="zero",
-        border_focus_ratio=0.0,
-        is_ood=True,
-    )
-
-    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
-    assert not at.exception
-    assert not at.error
-    _assert_disclaimer_once_right_after_title(at)
-
-    html_joined = _all_html_text(at)
-    assert EXPECTED_OOD_MSG in html_joined
-    assert "Khuyến nghị chuyển khám chuyên khoa" not in html_joined
-    assert "Dưới ngưỡng khuyến nghị chuyển khám" not in html_joined
-    assert "Bản đồ Grad-CAM không có tín hiệu dương; không tính tỷ lệ chú ý vùng viền." in html_joined
-    assert "tập trung trong vùng tổn thương" not in html_joined
-    assert "Tỷ lệ tín hiệu Grad-CAM ở dải viền 15%:" not in html_joined
-
-
-def test_ui_ood_case_positive_gradcam_zero_border_describes_ratio_only(ui_stubs: SimpleNamespace) -> None:
-    ui_stubs.predict_fn = lambda *args, **kwargs: _build_prediction(
-        refer_recommended=True,
-        p_refer=0.90,
+        refer_recommended=False,
+        p_refer=0.32320,
+        tau_star=0.32324,
         heatmap_kind="center_only",
         border_focus_ratio=0.0,
-        is_ood=True,
     )
+    at2 = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    html_below = _all_html_text(at2)
+    assert "Dưới ngưỡng khuyến nghị chuyển khám" in html_below
+    assert "dưới 0,01 điểm phần trăm" in html_below
+    assert "0,0%" in html_below
+    assert "không thay thế phân đoạn tổn thương" in html_below
 
+
+def test_ui_ood_hold_entropy_only_warning_and_unavailable_ood_semantics(ui_stubs: SimpleNamespace) -> None:
+    # 1. OOD hold suppresses verdict & probabilities; raw details opt-in only.
+    ui_stubs.predict_fn = lambda *args, **kwargs: _build_prediction(
+        refer_recommended=True,
+        p_refer=0.91,
+        is_ood=True,
+        heatmap_kind="zero",
+    )
     at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
     assert not at.exception
-    assert not at.error
-    _assert_disclaimer_once_right_after_title(at)
+    _assert_disclaimer_once_right_after_title_bar(at)
+    html_ood = _all_html_text(at)
+    assert EXPECTED_OOD_MSG in html_ood
+    assert "Khuyến nghị chuyển khám chuyên khoa" not in html_ood
+    assert "Top 3 chẩn đoán khả dĩ" not in html_ood
+    assert "91,00%" not in html_ood
+    assert "91.00%" not in html_ood
 
-    html_joined = _all_html_text(at)
-    assert EXPECTED_OOD_MSG in html_joined
-    assert "Khuyến nghị chuyển khám chuyên khoa" not in html_joined
-    assert "Tỷ lệ tín hiệu Grad-CAM ở dải viền 15%:" in html_joined
-    assert "0.0%" in html_joined
-    assert "tập trung trong vùng tổn thương" not in html_joined
-    assert "không có tín hiệu dương" not in html_joined
+    optin_toggle = next(t for t in at.toggle if str(t.key).startswith("ood_optin_tech_"))
+    optin_toggle.set_value(True).run()
+    assert len(ui_stubs.call_log) == 1
+    assert "Bản đồ Grad-CAM không có tín hiệu dương" in _all_html_text(at)
+
+    # 2. Entropy-only high uncertainty warning keeps main outcome and surfaces exact warning constant.
+    ui_stubs.predict_fn = lambda *args, **kwargs: _build_prediction(
+        refer_recommended=True,
+        p_refer=0.52,
+        is_ood=False,
+        is_high_uncertainty=True,
+    )
+    at_unc = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    html_unc = _all_html_text(at_unc)
+    assert "Khuyến nghị chuyển khám chuyên khoa" in html_unc
+    assert EXPECTED_UNCERTAINTY_MSG in html_unc
+
+    # 3. Unavailable OOD detector distinguishes itself clearly.
+    ui_stubs.predict_fn = lambda *args, **kwargs: _build_prediction(
+        refer_recommended=False,
+        p_refer=0.10,
+        ood_available=False,
+    )
+    at_no_ood = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    html_no_ood = _all_html_text(at_no_ood)
+    assert "Dưới ngưỡng khuyến nghị chuyển khám" in html_no_ood
+    assert "Chưa nạp bộ kiểm định ảnh ngoài phân phối (OOD)." in html_no_ood
 
 
-def test_ui_predict_error_keeps_disclaimer_once_and_surfaces_exact_exception(ui_stubs: SimpleNamespace) -> None:
-    def _boom(*args: Any, **kwargs: Any) -> Any:
-        raise RuntimeError("injected_inference_failure_xyz")
-
-    ui_stubs.predict_fn = _boom
-
+def test_ui_upload_explicit_analyze_removes_reveal_and_prevents_stale_outcome(ui_stubs: SimpleNamespace) -> None:
     at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
-    assert len(at.exception) == 1
-    assert at.exception[0].proto.type == "RuntimeError"
-    assert "injected_inference_failure_xyz" in at.exception[0].value
-    _assert_disclaimer_once_right_after_title(at)
+    assert len(ui_stubs.call_log) == 1
+
+    # Switch to upload mode -> no stale Ca 02 verdict displayed.
+    at.button(key="top_btn_upload").click().run()
+    assert not at.exception
+    assert "Khuyến nghị chuyển khám chuyên khoa" not in _all_html_text(at)
+    assert len(ui_stubs.call_log) == 1
+
+    # Upload valid PNG -> preview shown, inference still not called until explicit button click.
+    uploader = at.get("file_uploader")[0]
+    uploader.upload("lesion_sample.png", _make_png_bytes((120, 80, 90))).run()
+    assert not at.exception
+    assert not at.error
+    assert len(ui_stubs.call_log) == 1
+    assert "Khuyến nghị chuyển khám chuyên khoa" not in _all_html_text(at)
+
+    # Click explicit Phân tích ảnh -> runs once, displays result, no reference reveal control.
+    at.form_submit_button[0].click().run()
+    assert not at.exception
+    assert len(ui_stubs.call_log) == 2
+    assert "Khuyến nghị chuyển khám chuyên khoa" in _all_html_text(at)
+    assert not any(str(t.key).startswith("reveal_ref_") for t in at.toggle)
+
+    # Replace image and upload corrupted file -> recoverable error, zero stale verdict.
+    at.button(key="ctx_replace_upload").click().run()
+    assert len(at.session_state["upload_prediction_cache"]) == 0
+    assert len(at.session_state["prediction_cache"]) == 1
+    uploader2 = at.get("file_uploader")[0]
+    uploader2.upload("broken.png", b"not_a_valid_png_stream").run()
+    assert not at.exception
+    assert len(at.error) == 1
+    assert "Khuyến nghị chuyển khám chuyên khoa" not in _all_html_text(at)
+    assert len(ui_stubs.call_log) == 2
 
 
-def test_ui_bundle_load_error_keeps_disclaimer_once_and_surfaces_exact_error(ui_stubs: SimpleNamespace) -> None:
-    def _boom() -> Any:
-        raise RuntimeError("injected_bundle_load_failure_xyz")
+def test_ui_curated_metadata_edit_scoped_per_case_omission_preserved_and_reset(ui_stubs: SimpleNamespace) -> None:
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert not at.exception
+    assert ui_stubs.call_log[-1]["age_approx"] == 45.0
+    assert ui_stubs.call_log[-1]["sex"] == "male"
+    assert ui_stubs.call_log[-1]["anatom_site_general"] == "posterior torso"
 
-    ui_stubs.bundle_fn = _boom
+    # Open compact Sửa thông tin for Ca 02 and apply edited clinical metadata.
+    at.button(key="ctx_edit_meta").click().run()
+    assert not at.exception
+    assert "SECRET_TITLE_CASE_02_RESCUED" not in _all_visible_text(at)
+    at.number_input(key="case_meta_age_ca_02_0").set_value(70)
+    at.selectbox(key="case_meta_sex_ca_02_0").select("Nữ")
+    at.selectbox(key="case_meta_site_ca_02_0").select("Đầu và cổ")
+    at.form_submit_button[0].click().run()
+    assert not at.exception
+    assert len(ui_stubs.call_log) == 2
+    assert ui_stubs.call_log[-1]["age_approx"] == 70.0
+    assert ui_stubs.call_log[-1]["sex"] == "female"
+    assert ui_stubs.call_log[-1]["anatom_site_general"] == "head/neck"
+    assert "70 tuổi, Nữ, Đầu và cổ" in _all_html_text(at)
 
+    # Reference comparison notes the edited metadata against the stored baseline.
+    reveal_toggle = next(t for t in at.toggle if str(t.key).startswith("reveal_ref_"))
+    reveal_toggle.set_value(True).run()
+    rev_html = _all_html_text(at)
+    assert "đã chỉnh sửa thông tin lâm sàng của ca" in rev_html
+    assert "Thông tin lâm sàng trực tiếp so với gốc ca mẫu" in rev_html
+    assert "70 tuổi, Nữ, Đầu và cổ" in rev_html
+    assert "45 tuổi, Nam, Thân sau" in rev_html
+
+    # Switching to Ca 03 keeps Ca 03's own reference metadata untouched.
+    at.button(key="ctx_next_case").click().run()
+    assert not at.exception
+    assert ui_stubs.call_log[-1]["age_approx"] == 60.0
+    assert ui_stubs.call_log[-1]["sex"] == "female"
+    assert ui_stubs.call_log[-1]["anatom_site_general"] == "anterior torso"
+
+    # Returning to Ca 02 preserves its override and reuses its cached prediction.
+    at.button(key="ctx_prev_case").click().run()
+    assert len(ui_stubs.call_log) == 3
+    assert "70 tuổi, Nữ, Đầu và cổ" in _all_html_text(at)
+
+    # Enabling global metadata omission passes None without destroying Ca 02's saved override.
+    at.button(key="top_btn_settings").click().run()
+    at.radio(key="form_meta_behavior").set_value(
+        "Bỏ trống toàn bộ (dùng trung vị tuổi tập huấn luyện và nhãn không rõ)"
+    )
+    at.form_submit_button[0].click().run()
+    assert len(ui_stubs.call_log) == 4
+    assert ui_stubs.call_log[-1]["age_approx"] is None
+    assert ui_stubs.call_log[-1]["sex"] is None
+    assert ui_stubs.call_log[-1]["anatom_site_general"] is None
+
+    at.button(key="top_btn_settings").click().run()
+    at.radio(key="form_meta_behavior").set_value("Dùng thông tin lâm sàng đi kèm (nếu có)")
+    at.form_submit_button[0].click().run()
+    assert len(ui_stubs.call_log) == 4
+    assert "70 tuổi, Nữ, Đầu và cổ" in _all_html_text(at)
+
+    # Reset restores Ca 02's original reference metadata cleanly.
+    at.button(key="ctx_edit_meta").click().run()
+    at.button(key="reset_case_meta_ca_02").click().run()
+    assert not at.exception
+    assert "45 tuổi, Nam, Thân sau" in _all_html_text(at)
+    assert "case_02_mel_borderline_rescued" not in at.session_state["case_metadata_overrides"]
+
+
+def test_ui_upload_oversized_header_rejected_and_clear_purges_upload_cache_only(
+    ui_stubs: SimpleNamespace,
+) -> None:
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert len(at.session_state["prediction_cache"]) == 1
+
+    at.button(key="top_btn_upload").click().run()
+    before_pil_decodes = sum(1 for src in ui_stubs.load_rgb_calls if isinstance(src, Image.Image))
+
+    # 6000x5000 = 30 MP exceeds the 24 MP ceiling and must be rejected before RGB pixel decode.
+    oversized_png = _make_png_header_only_bytes(6000, 5000)
+    at.get("file_uploader")[0].upload("huge_scan.png", oversized_png).run()
+    assert not at.exception
+    assert len(at.error) == 1
+    assert "24 MP" in at.error[0].value
+    assert at.session_state["upload_state"] is None
+    after_pil_decodes = sum(1 for src in ui_stubs.load_rgb_calls if isinstance(src, Image.Image))
+    assert after_pil_decodes == before_pil_decodes
+
+    # Upload a valid image, verify pending preview clears when uploader resets to empty.
+    at.get("file_uploader")[0].upload("pending.png", _make_png_bytes((100, 120, 140))).run()
+    assert at.session_state["upload_state"] is not None
+    assert at.session_state["upload_state"]["analyzed"] is False
+
+    # Simulate file_uploader clear (no uploaded file on rerun while pending preview exists).
+    at.session_state["upload_nonce"] = int(at.session_state["upload_nonce"]) + 1
+    at.run()
+    assert at.session_state["upload_state"] is None
+    assert len(at.session_state["prediction_cache"]) == 1
+
+    # Analyze a valid upload, confirm upload cache is separate, then Xóa ảnh purges upload cache only.
+    at.get("file_uploader")[0].upload("valid_u.png", _make_png_bytes((110, 90, 80))).run()
+    at.form_submit_button[0].click().run()
+    assert len(at.session_state["upload_prediction_cache"]) == 1
+    assert len(at.session_state["prediction_cache"]) == 1
+
+    at.button(key="ctx_remove_upload").click().run()
+    assert at.session_state["upload_state"] is None
+    assert len(at.session_state["upload_prediction_cache"]) == 0
+    assert len(at.session_state["upload_prediction_errors"]) == 0
+    assert len(at.session_state["prediction_cache"]) == 1
+
+
+def test_ui_sample_read_error_hides_path_and_bundle_retry_clears_bundle_only(
+    ui_stubs: SimpleNamespace,
+) -> None:
+    def _fail_case02_read(src: Any) -> np.ndarray:
+        if isinstance(src, Path) and src.name == "case_02.png":
+            raise OSError("data/raw/images/test/MEL/ISIC_0032687.jpg permission denied")
+        return np.full((64, 64, 3), 120, dtype=np.uint8)
+
+    ui_stubs.load_rgb_override = _fail_case02_read
     at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
     assert not at.exception
     assert len(at.error) == 1
-    assert "injected_bundle_load_failure_xyz" in at.error[0].value
-    _assert_disclaimer_once_right_after_title(at)
+    err_txt = at.error[0].value
+    assert "Ca 02" in err_txt
+    assert "MEL" not in err_txt
+    assert "ISIC_0032687" not in err_txt
+    assert "permission denied" not in err_txt
+
+    # Verify bundle retry clears only _get_cached_bundle, preserving unrelated cache_resource entries.
+    st.cache_resource.clear()
+
+    @st.cache_resource
+    def _other_resource() -> dict[str, int]:
+        return {"sentinel": 1}
+
+    other_obj = _other_resource()
+    ui_stubs.load_rgb_override = None
+    attempts = {"n": 0}
+
+    def _flaky_bundle() -> Any:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("transient_bundle_err")
+        return _build_bundle()
+
+    ui_stubs.bundle_fn = _flaky_bundle
+    at_b = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert len(at_b.error) == 1
+    at_b.button(key="retry_bundle_load_btn").click().run()
+    assert not at_b.exception
+    assert not at_b.error
+    assert _other_resource() is other_obj
 
 
-def test_ui_empty_upload_mode_keeps_disclaimer_once(ui_stubs: SimpleNamespace) -> None:
-    def _missing_cases() -> Any:
-        raise FileNotFoundError("no sample cases")
+def test_ui_recoverable_errors_on_bundle_and_inference_failure_without_stale_outcome(
+    ui_stubs: SimpleNamespace,
+) -> None:
+    # 1. Bundle load failure shows recoverable error and keeps disclaimer once after top bar.
+    def _bundle_boom() -> Any:
+        raise RuntimeError("injected_bundle_load_failure_xyz")
 
-    ui_stubs.cases_fn = _missing_cases
+    ui_stubs.bundle_fn = _bundle_boom
+    at_err = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert not at_err.exception
+    assert len(at_err.error) == 1
+    assert "injected_bundle_load_failure_xyz" in at_err.error[0].value
+    _assert_disclaimer_once_right_after_title_bar(at_err)
+
+    # 2. Inference failure on switching from Ca 02 to Ca 03 surfaces local error and clears stale verdict.
+    ui_stubs.bundle_fn = lambda: _build_bundle()
+    call_num = {"n": 0}
+
+    def _fail_second(*args: Any, **kwargs: Any) -> Any:
+        call_num["n"] += 1
+        if call_num["n"] == 2:
+            raise RuntimeError("injected_inference_failure_xyz")
+        return _build_prediction(refer_recommended=True, p_refer=0.77)
+
+    ui_stubs.predict_fn = _fail_second
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert "Khuyến nghị chuyển khám chuyên khoa" in _all_html_text(at)
+
+    at.button(key="ctx_next_case").click().run()
+    assert not at.exception
+    assert len(at.error) == 1
+    assert "injected_inference_failure_xyz" in at.error[0].value
+    assert "Khuyến nghị chuyển khám chuyên khoa" not in _all_html_text(at)
+    _assert_disclaimer_once_right_after_title_bar(at)
+
+
+def test_ui_cosmetic_actions_preserve_viewer_instance_without_reencoding_and_purge_upload_payloads(
+    ui_stubs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.components.case_strip as strip_mod
+    import app.components.dermoscopy_viewer as viewer_mod
+
+    ui_stubs.ccv2_enabled = True
+    encode_calls: list[int] = []
+    mounted_payloads: list[dict[str, Any]] = []
+
+    def _spy_encode(image_rgb: Any, *, max_edge: int = 1024) -> str:
+        encode_calls.append(1)
+        return f"data:image/png;base64,stub_{len(encode_calls)}"
+
+    def _spy_mount_viewer(payload: dict[str, Any], *, key: str) -> bool:
+        mounted_payloads.append({"key": key, "instanceId": payload["instanceId"]})
+        return True
+
+    def _spy_mount_strip(payload: dict[str, Any], *, key: str, on_select_change: Any = None) -> dict[str, Any]:
+        return {"key": key, "n_cases": len(payload["cases"])}
+
+    monkeypatch.setattr(viewer_mod, "encode_rgb_to_data_uri", _spy_encode)
+    monkeypatch.setattr(viewer_mod, "mount_dermoscopy_viewer", _spy_mount_viewer)
+    monkeypatch.setattr(strip_mod, "mount_case_strip", _spy_mount_strip)
 
     at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
     assert not at.exception
-    assert not at.error
-    assert len(at.get("file_uploader")) == 1
-    _assert_disclaimer_once_right_after_title(at)
+    initial_encodes = len(encode_calls)
+    assert initial_encodes >= 1
+    assert len(mounted_payloads) == 1
+    first_instance_id = mounted_payloads[0]["instanceId"]
+
+    # Toggling reference reveal runs inside fragment and must never re-encode or change viewer instanceId.
+    reveal_toggle = next(t for t in at.toggle if str(t.key).startswith("reveal_ref_"))
+    reveal_toggle.set_value(True).run()
+    assert not at.exception
+    assert len(encode_calls) == initial_encodes
+    assert len(ui_stubs.call_log) == 1
+
+    # Opening/closing settings and library dialogs must reuse cached viewer payload with zero re-encoding.
+    at.button(key="top_btn_settings").click().run()
+    at.button(key="close_settings_btn").click().run()
+    at.button(key="top_btn_library").click().run()
+    at.button(key="close_library_btn").click().run()
+    assert not at.exception
+    assert len(encode_calls) == initial_encodes
+    assert mounted_payloads[-1]["instanceId"] == first_instance_id
+    assert len(ui_stubs.call_log) == 1
+
+    # Upload analysis isolates viewer payload cache and purges it cleanly on removal.
+    at.button(key="top_btn_upload").click().run()
+    at.get("file_uploader")[0].upload("priv_scan.png", _make_png_bytes((115, 95, 85))).run()
+    at.form_submit_button[0].click().run()
+    assert not at.exception
+    assert len(at.session_state["upload_viewer_payload_cache"]) == 1
+    assert len(at.session_state["viewer_payload_cache"]) == 1
+
+    at.button(key="ctx_remove_upload").click().run()
+    assert not at.exception
+    assert len(at.session_state["upload_viewer_payload_cache"]) == 0
+    assert len(at.session_state["viewer_payload_cache"]) == 1
+
+
+def test_ui_compact_strip_ood_action_and_reversible_upload_navigation(ui_stubs: SimpleNamespace) -> None:
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert not at.exception
+    assert len(ui_stubs.call_log) == 1
+
+    # Upload view is cleanly reversible back to the curated case without extra inference.
+    at.button(key="top_btn_upload").click().run()
+    assert at.session_state["input_mode"] == "upload"
+    at.button(key="upload_back_to_cases").click().run()
+    assert not at.exception
+    assert at.session_state["input_mode"] == "case"
+    assert at.session_state["selected_case_id"] == "case_02_mel_borderline_rescued"
+    assert len(ui_stubs.call_log) == 1
+
+    # Compact strip exposes a distinct discoverable OOD sample action.
+    ui_stubs.predict_fn = lambda *args, **kwargs: _build_prediction(
+        refer_recommended=True,
+        p_refer=0.88,
+        is_ood=True,
+    )
+    at.button(key="rail_open_ood").click().run()
+    assert not at.exception
+    assert at.session_state["input_mode"] == "ood"
+    assert EXPECTED_OOD_MSG in _all_html_text(at)
+
+
+def test_ui_uncached_transition_replaces_workspace_with_pending_photo_and_no_stale_content(
+    ui_stubs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from streamlit.delta_generator import DeltaGenerator
+
+    pending_html_calls: list[str] = []
+    event_order: list[str] = []
+    orig_html = DeltaGenerator.html
+
+    def _spy_html(self: Any, body: Any, *args: Any, **kwargs: Any) -> Any:
+        body_str = str(body)
+        if 'data-pending-workspace="true"' in body_str:
+            pending_html_calls.append(body_str)
+            event_order.append("pending_html")
+        return orig_html(self, body, *args, **kwargs)
+
+    orig_predict = ui_stubs.predict_fn
+
+    def _ordered_predict(*args: Any, **kwargs: Any) -> Any:
+        event_order.append("predict")
+        return orig_predict(*args, **kwargs)
+
+    monkeypatch.setattr(DeltaGenerator, "html", _spy_html)
+    ui_stubs.predict_fn = _ordered_predict
+
+    # First load (uncached Ca 02) renders pending preview BEFORE inference runs.
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert not at.exception
+    assert len(pending_html_calls) == 1
+    assert event_order == ["pending_html", "predict"]
+    assert 'data-pending-workspace="true"' in pending_html_calls[0]
+    assert "data:image/jpeg;base64," in pending_html_calls[0]
+    assert 'role="status"' in pending_html_calls[0]
+    for forbidden in (
+        "Khuyến nghị chuyển khám chuyên khoa",
+        "Dưới ngưỡng khuyến nghị chuyển khám",
+        "Top 3 chẩn đoán khả dĩ",
+        "SECRET_TITLE_CASE_02_RESCUED",
+        "SECRET_NOTE_CASE_02",
+        "MEL",
+    ):
+        assert forbidden not in pending_html_calls[0]
+
+    # Reveal Ca 02 reference diagnosis -> cached fragment rerun must NOT emit pending HTML.
+    reveal_toggle = next(t for t in at.toggle if str(t.key).startswith("reveal_ref_"))
+    reveal_toggle.set_value(True).run()
+    assert len(pending_html_calls) == 1
+    assert "SECRET_TITLE_CASE_02_RESCUED" in _all_html_text(at)
+
+    # Switch to uncached Ca 03 -> emits fresh pending HTML BEFORE Ca 03 inference with zero stale Ca 02 content.
+    at.button(key="ctx_next_case").click().run()
+    assert not at.exception
+    assert len(pending_html_calls) == 2
+    assert event_order == ["pending_html", "predict", "pending_html", "predict"]
+    assert "Ca 03" in pending_html_calls[1]
+    assert "SECRET_TITLE_CASE_02_RESCUED" not in pending_html_calls[1]
+    assert "SECRET_TITLE_CASE_03_MISSED" not in pending_html_calls[1]
+    assert "Khuyến nghị chuyển khám chuyên khoa" not in pending_html_calls[1]
+    # Settled Ca 03 hides reference comparison cleanly.
+    assert "SECRET_TITLE_CASE_02_RESCUED" not in _all_html_text(at)
+    assert "SECRET_TITLE_CASE_03_MISSED" not in _all_html_text(at)
+
+    # Returning to cached Ca 02 must NOT flicker pending HTML or call predict again.
+    at.button(key="ctx_prev_case").click().run()
+    assert not at.exception
+    assert len(pending_html_calls) == 2
+    assert event_order == ["pending_html", "predict", "pending_html", "predict"]
+
+    # Switching to uncached OOD emits OOD pending check BEFORE inference with no classifications.
+    ui_stubs.predict_fn = lambda *args, **kwargs: (
+        event_order.append("predict") or _build_prediction(refer_recommended=True, p_refer=0.90, is_ood=True)
+    )
+    at.button(key="rail_open_ood").click().run()
+    assert not at.exception
+    assert len(pending_html_calls) == 3
+    assert event_order == ["pending_html", "predict", "pending_html", "predict", "pending_html", "predict"]
+    assert "Đang kiểm định ảnh đầu vào" in pending_html_calls[2]
+    assert "Khuyến nghị chuyển khám chuyên khoa" not in pending_html_calls[2]
+
+
+def test_ui_case_strip_event_id_repeated_selection_and_scroll_nonce_scoping(
+    ui_stubs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.components.case_strip as strip_mod
+    import app.components.dermoscopy_viewer as viewer_mod
+
+    ui_stubs.ccv2_enabled = True
+    strip_payloads: list[dict[str, Any]] = []
+    strip_callbacks: list[Any] = []
+
+    def _spy_mount_viewer(payload: dict[str, Any], *, key: str) -> bool:
+        return True
+
+    def _spy_mount_strip(payload: dict[str, Any], *, key: str, on_select_change: Any = None) -> dict[str, Any]:
+        strip_payloads.append(dict(payload))
+        strip_callbacks.append(on_select_change)
+        return {"key": key}
+
+    monkeypatch.setattr(viewer_mod, "mount_dermoscopy_viewer", _spy_mount_viewer)
+    monkeypatch.setattr(strip_mod, "mount_case_strip", _spy_mount_strip)
+
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    assert not at.exception
+    assert strip_payloads[-1]["scrollNonce"] == 0
+    assert at.session_state["selected_case_id"] == "case_02_mel_borderline_rescued"
+
+    # Toggle reveal_ref -> must NOT bump scrollNonce.
+    reveal_toggle = next(t for t in at.toggle if str(t.key).startswith("reveal_ref_"))
+    reveal_toggle.set_value(True).run()
+    assert at.session_state["strip_scroll_nonce"] == 0
+
+    # Simulate repeated thumbnail picks (02 -> 03 -> 02 -> 01 -> OOD -> 02) using unique event_ids.
+    sequence = [
+        (
+            {"kind": "case", "case_id": "case_03_mel_early_missed_fn", "event_id": "evt-1"},
+            "case",
+            "case_03_mel_early_missed_fn",
+            1,
+        ),
+        (
+            {"kind": "case", "case_id": "case_02_mel_borderline_rescued", "event_id": "evt-2"},
+            "case",
+            "case_02_mel_borderline_rescued",
+            2,
+        ),
+        (
+            {"kind": "case", "case_id": "case_01_mel_typical_tp", "event_id": "evt-3"},
+            "case",
+            "case_01_mel_typical_tp",
+            3,
+        ),
+        ({"kind": "ood", "event_id": "evt-4"}, "ood", "case_01_mel_typical_tp", 4),
+        (
+            {"kind": "case", "case_id": "case_02_mel_borderline_rescued", "event_id": "evt-5"},
+            "case",
+            "case_02_mel_borderline_rescued",
+            5,
+        ),
+    ]
+    import app.streamlit_app as app_mod
+
+    for sel_event, expected_mode, expected_case_id, expected_nonce in sequence:
+        # Exercise callback directly against session_state mirroring CCv2 trigger delivery.
+        st.session_state["case_thumbnail_strip"] = SimpleNamespace(select=sel_event)
+        st.session_state["last_strip_select_event_id"] = at.session_state["last_strip_select_event_id"]
+        st.session_state["strip_scroll_nonce"] = at.session_state["strip_scroll_nonce"]
+        st.session_state["input_mode"] = at.session_state["input_mode"]
+        st.session_state["selected_case_id"] = at.session_state["selected_case_id"]
+        st.session_state["active_panel"] = at.session_state["active_panel"]
+        st.session_state["input_switch_seq"] = at.session_state["input_switch_seq"]
+
+        app_mod._handle_case_strip_select()
+
+        # Duplicate replay of the same event_id must be ignored.
+        app_mod._handle_case_strip_select()
+
+        at.session_state["last_strip_select_event_id"] = st.session_state["last_strip_select_event_id"]
+        at.session_state["strip_scroll_nonce"] = st.session_state["strip_scroll_nonce"]
+        at.session_state["input_mode"] = st.session_state["input_mode"]
+        at.session_state["selected_case_id"] = st.session_state["selected_case_id"]
+        at.session_state["active_panel"] = st.session_state["active_panel"]
+        at.session_state["input_switch_seq"] = st.session_state["input_switch_seq"]
+        at.run()
+        assert not at.exception
+        assert at.session_state["input_mode"] == expected_mode
+        assert at.session_state["selected_case_id"] == expected_case_id
+        assert at.session_state["strip_scroll_nonce"] == expected_nonce
+        assert strip_payloads[-1]["scrollNonce"] == expected_nonce
+
+    # Library button in strip opens library panel without incrementing scrollNonce.
+    st.session_state["case_thumbnail_strip"] = SimpleNamespace(select={"kind": "library", "event_id": "evt-lib"})
+    app_mod._handle_case_strip_select()
+    assert st.session_state["active_panel"] == "library"
+    assert st.session_state["strip_scroll_nonce"] == 5
+
+
+def test_ui_viewer_strip_and_theme_static_contracts() -> None:
+    viewer_html = (PROJECT_ROOT / "app" / "components" / "dermoscopy_viewer" / "viewer.html").read_text(
+        encoding="utf-8"
+    )
+    viewer_css = (PROJECT_ROOT / "app" / "components" / "dermoscopy_viewer" / "viewer.css").read_text(encoding="utf-8")
+    strip_html = (PROJECT_ROOT / "app" / "components" / "case_strip" / "strip.html").read_text(encoding="utf-8")
+    strip_css = (PROJECT_ROOT / "app" / "components" / "case_strip" / "strip.css").read_text(encoding="utf-8")
+    strip_js = (PROJECT_ROOT / "app" / "components" / "case_strip" / "strip.js").read_text(encoding="utf-8")
+    app_py = APP_PATH.read_text(encoding="utf-8")
+    theme_toml = (PROJECT_ROOT / ".streamlit" / "config.toml").read_text(encoding="utf-8")
+
+    # Single keyboard-accessible drag divider without redundant second visible range slider.
+    assert 'type="range"' not in viewer_html
+    assert 'role="slider"' in viewer_html
+    assert 'class="dv-media-frame"' in viewer_html
+    # Layer labels stay outside the lesion viewport.
+    assert viewer_html.index("dv-layer-bar") < viewer_html.index("dv-viewport")
+
+    # Thumbnail strip preserves native button semantics inside a labeled group (no role="listitem" override).
+    assert 'role="group"' in strip_html
+    assert 'role="list"' not in strip_html
+    assert 'role="listitem"' not in strip_html
+    assert 'role", "listitem"' not in strip_js
+    assert "event_id" in strip_js
+    assert "scrollNonce" in strip_js
+    assert "prefers-reduced-motion: reduce" in strip_js
+
+    # Centered workstation shell and single replaceable st.empty() slot (no full-width st.skeleton jump).
+    assert ".st-key-workstation_shell" in app_py
+    assert "max-width: 1200px" in app_py
+    assert "workspace_slot = st.empty()" in app_py
+    assert "_open_loading_slot" not in app_py
+
+    # Motion and focus hygiene across custom component stylesheets.
+    for css_text in (viewer_css, strip_css):
+        assert "transition: all" not in css_text.lower()
+        assert "prefers-reduced-motion: reduce" in css_text
+        assert ":focus-visible" in css_text
+
+    # Pure white canvas, single petrol-teal accent, and zero external font CDN links.
+    assert 'backgroundColor = "#FFFFFF"' in theme_toml
+    assert 'primaryColor = "#0F6B66"' in theme_toml
+    assert "fonts.googleapis.com" not in theme_toml
+    assert "https://" not in theme_toml
