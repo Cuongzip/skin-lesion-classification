@@ -203,23 +203,35 @@ def summarize_test_error_breakdown(pred_df: pd.DataFrame) -> pd.DataFrame:
     intra_ben = (~pred_df["is_true_referral"]) & (~pred_df["is_pred_referral"]) & pred_df["is_error"]
 
     rows: list[tuple[str, str, int]] = [
-        ("total_errors", "Tổng số ca dự đoán sai top-1 trên test", n_errors),
+        ("total_errors", "Tổng số ảnh dự đoán sai top-1 trên tập kiểm thử", n_errors),
         (
             "mel_to_benign_rescued",
-            "Nhóm A (cứu được): MEL đoán nhầm lành tính nhưng s_refer >= tau*",
+            "Nhóm A: ảnh MEL có nhãn dự đoán lành tính nhưng đạt ngưỡng chuyển khám (s_refer >= tau*)",
             int(mel_rescued.sum()),
         ),
-        ("mel_to_benign_true_fn", "Nhóm A (lọt ngưỡng): MEL đoán nhầm lành tính và s_refer < tau*", int(mel_fn.sum())),
-        ("non_mel_malignant_fn", "Nhóm A (lọt ngưỡng): BCC/SCC/AK có s_refer < tau*", int(non_mel_fn.sum())),
+        (
+            "mel_to_benign_true_fn",
+            "Nhóm A: ảnh MEL có nhãn dự đoán lành tính và chưa đạt ngưỡng chuyển khám (s_refer < tau*)",
+            int(mel_fn.sum()),
+        ),
+        (
+            "non_mel_malignant_fn",
+            "Nhóm A: ảnh BCC/SCC/AK chưa đạt ngưỡng chuyển khám (s_refer < tau*)",
+            int(non_mel_fn.sum()),
+        ),
         (
             "all_malignant_true_fn",
-            "Tổng số ca ác tính/tiền ung thư bị lọt ngưỡng (s_refer < tau*)",
+            "Tổng số ảnh ác tính/tiền ung thư chưa đạt ngưỡng chuyển khám (s_refer < tau*)",
             int(all_mal_fn.sum()),
         ),
-        ("benign_argmax_malignant", "Nhóm B (top-1): Lành tính đoán nhầm lớp ác tính", int(ben_argmax_mal.sum())),
-        ("benign_referral_fp", "Nhóm B (chuyển khám dư): Lành tính có s_refer >= tau*", int(ben_ref_fp.sum())),
-        ("intra_malignant_confusion", "Nhóm C: Nhầm lẫn nội bộ nhóm ác tính (MEL/BCC/SCC/AK)", int(intra_mal.sum())),
-        ("intra_benign_confusion", "Nhóm C: Nhầm lẫn nội bộ nhóm lành tính (NV/BKL/DF/VASC)", int(intra_ben.sum())),
+        ("benign_argmax_malignant", "Nhóm B (top-1): ảnh lành tính có nhãn dự đoán ác tính", int(ben_argmax_mal.sum())),
+        (
+            "benign_referral_fp",
+            "Nhóm B (dương tính giả chuyển khám): ảnh lành tính đạt ngưỡng chuyển khám (s_refer >= tau*)",
+            int(ben_ref_fp.sum()),
+        ),
+        ("intra_malignant_confusion", "Nhóm C: nhầm lẫn nội bộ nhóm ác tính (MEL/BCC/SCC/AK)", int(intra_mal.sum())),
+        ("intra_benign_confusion", "Nhóm C: nhầm lẫn nội bộ nhóm lành tính (NV/BKL/DF/VASC)", int(intra_ben.sum())),
     ]
     records: list[dict[str, Any]] = []
     for key, label_vi, count in rows:
@@ -909,10 +921,10 @@ def _plot_taxonomy_summary(
         ax.spines["right"].set_visible(False)
 
     plot_keys = [
-        ("mel_to_benign_rescued", "MEL -> lành tính\n(cứu qua tau*)", OKABE_ITO_PALETTE["bluish_green"]),
-        ("mel_to_benign_true_fn", "MEL -> lành tính\n(lọt ngưỡng FN)", OKABE_ITO_PALETTE["vermillion"]),
-        ("non_mel_malignant_fn", "BCC/SCC/AK\n(lọt ngưỡng FN)", OKABE_ITO_PALETTE["orange"]),
-        ("benign_referral_fp", "Lành tính chuyển\nkhám dư (FP)", OKABE_ITO_PALETTE["blue"]),
+        ("mel_to_benign_rescued", "MEL dự đoán lành tính\n(đạt ngưỡng tau*)", OKABE_ITO_PALETTE["bluish_green"]),
+        ("mel_to_benign_true_fn", "MEL dự đoán lành tính\n(chưa đạt ngưỡng)", OKABE_ITO_PALETTE["vermillion"]),
+        ("non_mel_malignant_fn", "BCC/SCC/AK\n(chưa đạt ngưỡng)", OKABE_ITO_PALETTE["orange"]),
+        ("benign_referral_fp", "Ảnh lành tính\nđược đề nghị chuyển khám", OKABE_ITO_PALETTE["blue"]),
         ("intra_malignant_confusion", "Nhầm nội bộ\nnhóm ác tính", OKABE_ITO_PALETTE["reddish_purple"]),
         ("intra_benign_confusion", "Nhầm nội bộ\nnhóm lành tính", OKABE_ITO_PALETTE["sky_blue"]),
     ]
@@ -946,9 +958,9 @@ def _plot_taxonomy_summary(
         "Group_C": OKABE_ITO_PALETTE["orange"],
     }
     group_labels = {
-        "Group_A": "Nhóm A (MEL / lọt ngưỡng)",
-        "Group_B": "Nhóm B (Lành tính FP)",
-        "Group_C": "Nhóm C (Nội bộ / hiếm)",
+        "Group_A": "Nhóm A",
+        "Group_B": "Nhóm B (Dương tính giả)",
+        "Group_C": "Nhóm C (Nội bộ / lớp hiếm)",
     }
     short_cat_labels = {
         "small_or_border_lesion": "1. Nhỏ / sát viền đen",
@@ -1086,7 +1098,7 @@ def _plot_group_a_gradcam_grid(
 
         ax_cam.imshow(full_cam_rgb)
         rescued = bool(row["rescued_by_referral"])
-        badge = "Cứu qua tau*" if rescued else "Lọt ngưỡng FN"
+        badge = "Đạt ngưỡng tau*" if rescued else "Chưa đạt ngưỡng"
         color = "#0D7A73" if rescued else "#B91C1C"
         ax_cam.set_title(
             f"Pred: {row['pred_label']} ({row['p_pred']:.1%}) | s_ref={row['s_refer']:.2f}",
@@ -1104,9 +1116,9 @@ def _plot_group_a_gradcam_grid(
 
     all_mel = bool(group_a.empty or (group_a["true_label"].astype(str) == "MEL").all())
     title_str = (
-        "Kiểm định Grad-CAM nhóm ưu tiên A: ca MEL lọt ngưỡng và ca được cứu bởi tau*"
+        "Phân tích Grad-CAM nhóm ưu tiên A: ảnh MEL chưa đạt ngưỡng và ảnh đạt ngưỡng chuyển khám"
         if all_mel
-        else "Kiểm định Grad-CAM nhóm ưu tiên A: ca ác tính lọt ngưỡng và ca MEL được cứu bởi tau*"
+        else "Phân tích Grad-CAM nhóm ưu tiên A: ảnh ác tính chưa đạt ngưỡng và ảnh MEL đạt ngưỡng chuyển khám"
     )
     fig.suptitle(title_str, fontsize=11.4, fontweight="bold", y=0.995)
     plt.tight_layout(rect=(0.0, 0.0, 1.0, 0.97))

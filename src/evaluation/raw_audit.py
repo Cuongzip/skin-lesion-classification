@@ -731,7 +731,7 @@ def _plot_paired_metrics_chart(summary_df: pd.DataFrame, output_path: Path, *, d
     ax2.grid(axis="y", alpha=0.28, linestyle="--")
 
     fig.suptitle(
-        "Mở rộng 2: Đối chiếu cặp giữa ảnh tiền xử lý Kaggle và ảnh thô ISIC/HAM trên tập test",
+        "Đối chiếu cặp giữa ảnh tiền xử lý Kaggle và ảnh thô ISIC/HAM trên tập kiểm thử",
         fontsize=11.5,
         fontweight="bold",
     )
