@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Final
 
+import numpy as np
 import pandas as pd
 import torch
 
@@ -36,6 +37,7 @@ from src.evaluation.eda_impact import (  # noqa: E402
     DEFAULT_EDA_MACRO_F1_FIG_PATH,
     DEFAULT_REFERRAL_CONFIG_PATH,
     EXPECTED_EDA_COMPARISON_IDS,
+    normalize_controlled_cnn_backbones,
     run_controlled_cnn_group,
     run_full_eda_vs_no_eda_comparison,
     validate_eda_comparison_table,
@@ -135,8 +137,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Guard CUDA availability, execute or resume controlled experiments on val, and verify CSV + 300 DPI PNG."""
+    """Validate CLI mode/backbones, guard CUDA, execute controlled experiments on val, and verify fresh outputs."""
     args = parse_args(argv)
+    # Fail fast on subsets/duplicates before CUDA checks, file I/O, or training.
+    normalized_backbones = normalize_controlled_cnn_backbones(
+        args.backbones,
+        require_full_set=(not bool(args.only_cnn_run)),
+    )
+
     cuda_available = bool(torch.cuda.is_available())
     if not cuda_available and not args.allow_cpu:
         raise RuntimeError(
@@ -146,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
 
     device = torch.device("cuda" if cuda_available else "cpu")
     expected_splits = None if args.allow_custom_splits else EXPECTED_SPLIT_COUNTS
-    resume = not bool(args.no_resume)
+    resume = (not bool(args.no_resume)) and (not bool(args.allow_custom_splits))
     batch_overrides: dict[str, int] = {
         "resnet50": int(args.resnet_batch_size),
         "convnext_tiny": int(args.convnext_batch_size),
@@ -154,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.only_cnn_run:
         labels_df = load_verified_labels(labels_path=args.labels_csv, expected_splits=expected_splits)
-        for bb in args.backbones:
+        for bb in normalized_backbones:
             rows = run_controlled_cnn_group(
                 labels_df,
                 bb,
@@ -179,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
             print(summary_df[cols].to_string(index=False))
         return 0
 
-    run_full_eda_vs_no_eda_comparison(
+    result_df = run_full_eda_vs_no_eda_comparison(
         labels_csv=args.labels_csv,
         raw_dir=args.raw_dir,
         embeddings_dir=args.embeddings_dir,
@@ -198,18 +206,35 @@ def main(argv: list[str] | None = None) -> int:
         use_amp=(device.type == "cuda"),
         resume=resume,
         recompute_cpu=bool(args.recompute_cpu),
-        cnn_backbones=tuple(args.backbones),
+        cnn_backbones=normalized_backbones,
         batch_size_overrides=batch_overrides,
         expected_splits=expected_splits,
     )
 
-    verified_df = verify_eda_comparison_csv(args.output_csv)
-    if not Path(args.figure_path).is_file():
-        raise FileNotFoundError(f"Expected Balanced Accuracy figure at {args.figure_path}")
-    if not Path(args.macro_f1_figure_path).is_file():
-        raise FileNotFoundError(f"Expected Macro-F1 figure at {args.macro_f1_figure_path}")
+    effective_output_csv = Path(result_df.attrs.get("output_csv", args.output_csv))
+    effective_figure_path = Path(result_df.attrs.get("figure_path", args.figure_path))
+    effective_macro_f1_figure_path = Path(result_df.attrs.get("macro_f1_figure_path", args.macro_f1_figure_path))
 
-    print(f"Verified {len(verified_df)}-row EDA vs No-EDA comparison table ({format_display_path(args.output_csv)}):")
+    verified_df = verify_eda_comparison_csv(effective_output_csv)
+    if len(verified_df) != len(EXPECTED_EDA_COMPARISON_IDS):
+        raise ValueError(
+            f"Expected {len(EXPECTED_EDA_COMPARISON_IDS)} rows in {effective_output_csv}, got {len(verified_df)}."
+        )
+    if not np.allclose(
+        verified_df["val_balanced_accuracy"].to_numpy(dtype=float),
+        result_df["val_balanced_accuracy"].to_numpy(dtype=float),
+        atol=1e-6,
+        equal_nan=True,
+    ):
+        raise ValueError(f"Verified CSV {effective_output_csv} does not match the current run output.")
+    if not effective_figure_path.is_file() or effective_figure_path.stat().st_size == 0:
+        raise FileNotFoundError(f"Expected Balanced Accuracy figure at {effective_figure_path}")
+    if not effective_macro_f1_figure_path.is_file() or effective_macro_f1_figure_path.stat().st_size == 0:
+        raise FileNotFoundError(f"Expected Macro-F1 figure at {effective_macro_f1_figure_path}")
+
+    print(
+        f"Verified {len(verified_df)}-row EDA vs No-EDA comparison table ({format_display_path(effective_output_csv)}):"
+    )
     print(verified_df[list(SUMMARY_DISPLAY_COLUMNS)].to_string(index=False))
     return 0
 

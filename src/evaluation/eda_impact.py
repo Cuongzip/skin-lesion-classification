@@ -43,7 +43,7 @@ from src.config import (
     TABLES_DIR,
 )
 from src.data.dataset import canonicalize_backbone_name
-from src.data.leakage_check import load_verified_labels, make_train_cv_splits, verify_zero_leakage
+from src.data.leakage_check import assign_cluster_ids, load_verified_labels, make_train_cv_splits, verify_zero_leakage
 from src.evaluation.calibration import (
     DEFAULT_CALIBRATION_TEMP_PATH,
     DEFAULT_VAL_LOGITS_PATH,
@@ -61,7 +61,12 @@ from src.models.baselines import (
     load_split_h2_embeddings,
 )
 from src.notebook_style import OKABE_ITO_PALETTE, apply_publication_style
-from src.training.trainer import TrainConfig, TrainSummary, train_two_stage_visual_model
+from src.training.trainer import (
+    EXPERIMENT_RUNS_COLUMNS,
+    TrainConfig,
+    TrainSummary,
+    train_two_stage_visual_model,
+)
 from src.utils import ensure_dir, format_display_path, get_logger, seed_everything
 
 logger = get_logger("src.evaluation.eda_impact")
@@ -1856,25 +1861,338 @@ def _load_completed_gpu_run_log(runs_csv_path: Path) -> dict[str, dict[str, Any]
     return records
 
 
+def compute_train_val_fingerprint(labels_df: pd.DataFrame) -> str:
+    """Compute a stable SHA-256 fingerprint over train/val rows (split, image, cluster_id, label)."""
+    tv = labels_df.loc[labels_df["split"].isin(("train", "val"))].copy()
+    if tv.empty:
+        raise ValueError("Cannot compute partition fingerprint with no train/val rows.")
+    clusters = assign_cluster_ids(tv)
+    records = sorted(
+        zip(
+            tv["split"].astype(str).str.strip().tolist(),
+            tv["image"].astype(str).str.strip().tolist(),
+            clusters.astype(str).tolist(),
+            tv["label"].astype(str).str.strip().tolist(),
+            strict=True,
+        )
+    )
+    digest = hashlib.sha256()
+    for split_name, img_id, cluster_id, label in records:
+        digest.update(json.dumps([split_name, img_id, cluster_id, label], separators=(",", ":")).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def is_custom_splits_mode(
+    expected_splits: Mapping[str, int] | None,
+    labels_df: pd.DataFrame,
+) -> bool:
+    """Return True whenever expected_splits or actual split counts deviate from canonical splits."""
+    if expected_splits is None or dict(expected_splits) != dict(EXPECTED_SPLIT_COUNTS):
+        return True
+    actual_counts = {split_name: int((labels_df["split"] == split_name).sum()) for split_name in EXPECTED_SPLIT_COUNTS}
+    return actual_counts != dict(EXPECTED_SPLIT_COUNTS)
+
+
+def resolve_partition_artifact_dir(
+    base_dir: Path,
+    *,
+    partition_fingerprint: str,
+    is_custom_split: bool,
+) -> Path:
+    """Isolate custom-split artifact directories by partition fingerprint without touching canonical dirs."""
+    root = Path(base_dir)
+    if not is_custom_split:
+        return root
+    tag = f"split_{partition_fingerprint[:12]}"
+    if root.name == tag and root.parent.name == "custom_splits":
+        return root
+    return root / "custom_splits" / tag
+
+
+def resolve_partition_artifact_file(
+    base_file: Path,
+    *,
+    partition_fingerprint: str,
+    is_custom_split: bool,
+) -> Path:
+    """Isolate custom-split output/log files by partition fingerprint without touching canonical files."""
+    target = Path(base_file)
+    if not is_custom_split:
+        return target
+    tag = f"split_{partition_fingerprint[:12]}"
+    if target.parent.name == tag and target.parent.parent.name == "custom_splits":
+        return target
+    return target.parent / "custom_splits" / tag / target.name
+
+
+def normalize_controlled_cnn_backbones(
+    cnn_backbones: Sequence[str],
+    *,
+    require_full_set: bool,
+) -> tuple[str, ...]:
+    """Validate controlled CNN backbone names, reject duplicates, and enforce canonical full order when required."""
+    if not cnn_backbones:
+        raise ValueError(f"cnn_backbones must be non-empty; expected values in {CONTROLLED_CNN_ORDER}.")
+    canonical_list: list[str] = []
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for raw_name in cnn_backbones:
+        canonical = canonicalize_backbone_name(str(raw_name))
+        if canonical not in CONTROLLED_CNN_SPECS:
+            raise ValueError(
+                f"Unsupported controlled CNN backbone {raw_name!r}; expected values in {CONTROLLED_CNN_ORDER}."
+            )
+        if canonical in seen:
+            duplicates.append(canonical)
+        else:
+            seen.add(canonical)
+            canonical_list.append(canonical)
+    if duplicates:
+        raise ValueError(
+            f"Duplicate CNN backbones are not allowed: {sorted(set(duplicates))} (got {list(cnn_backbones)})."
+        )
+    if require_full_set:
+        missing = [bb for bb in CONTROLLED_CNN_ORDER if bb not in seen]
+        if missing:
+            raise ValueError(
+                f"Full EDA vs No-EDA comparison requires all 3 controlled CNN backbones "
+                f"{list(CONTROLLED_CNN_ORDER)} (missing {missing}; got {canonical_list}). "
+                "Pass --only-cnn-run to execute a CNN subset."
+            )
+        return CONTROLLED_CNN_ORDER
+    return tuple(canonical_list)
+
+
+def _write_json_atomically(payload: Mapping[str, Any], path: Path) -> Path:
+    target = Path(path)
+    ensure_dir(target.parent)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp.json",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(payload, handle, indent=2, sort_keys=True)
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def get_gpu_runs_provenance_path(runs_csv_path: Path) -> Path:
+    """Return atomic provenance manifest path paired with a GPU runs CSV."""
+    target = Path(runs_csv_path)
+    return target.with_name(f"{target.stem}.provenance.json")
+
+
+def _load_completed_gpu_run_provenance(runs_csv_path: Path) -> dict[str, dict[str, Any]]:
+    prov_path = get_gpu_runs_provenance_path(runs_csv_path)
+    if not prov_path.is_file() or prov_path.stat().st_size == 0:
+        return {}
+    try:
+        data = json.loads(prov_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        return {}
+    runs = data.get("runs")
+    if not isinstance(runs, dict):
+        return {}
+    return {str(k): dict(v) for k, v in runs.items() if isinstance(v, dict)}
+
+
+def _expected_checkpoint_protocol_config(cfg: TrainConfig) -> dict[str, Any]:
+    return {
+        "backbone_name": canonicalize_backbone_name(cfg.backbone_name),
+        "stage1_epochs": int(cfg.stage1_epochs),
+        "stage2_epochs": int(cfg.stage2_epochs),
+        "effective_batch_size": int(cfg.batch_size * cfg.grad_accum_steps),
+        "lr_backbone": float(cfg.lr_backbone),
+        "lr_head": float(cfg.lr_head),
+        "weight_decay": float(cfg.weight_decay),
+        "head_dropout": float(cfg.head_dropout),
+        "drop_path_rate": float(cfg.drop_path_rate),
+        "aug_level": str(cfg.aug_level),
+        "imbalance_strategy": str(cfg.imbalance_strategy),
+        "sampler_power": float(cfg.sampler_power) if cfg.imbalance_strategy == "weighted_sampler" else None,
+        "seed": int(cfg.seed),
+        "pretrained": bool(cfg.pretrained),
+        "use_metadata": False,
+    }
+
+
+def _invalidate_completed_run_record(run_id: str, runs_csv_path: Path) -> None:
+    """Durably remove any prior completed log and provenance entry for run_id while preserving sibling runs."""
+    target_csv = Path(runs_csv_path)
+    if target_csv.is_file() and target_csv.stat().st_size > 0:
+        df = pd.read_csv(target_csv)
+        if "run_id" in df.columns and (df["run_id"].astype(str) == str(run_id)).any():
+            filtered = df.loc[df["run_id"].astype(str) != str(run_id)]
+            ordered_cols = [c for c in EXPERIMENT_RUNS_COLUMNS if c in filtered.columns]
+            extra_cols = [c for c in filtered.columns if c not in ordered_cols]
+            filtered = filtered[[*ordered_cols, *extra_cols]]
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    newline="",
+                    dir=target_csv.parent,
+                    prefix=f".{target_csv.name}.",
+                    suffix=".tmp.csv",
+                    delete=False,
+                ) as handle:
+                    tmp_path = Path(handle.name)
+                    filtered.to_csv(handle, index=False)
+                os.replace(tmp_path, target_csv)
+            except Exception:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+                raise
+
+    prov_path = get_gpu_runs_provenance_path(target_csv)
+    if prov_path.is_file() and prov_path.stat().st_size > 0:
+        existing = _load_completed_gpu_run_provenance(target_csv)
+        if str(run_id) in existing:
+            existing.pop(str(run_id), None)
+            _write_json_atomically({"schema_version": 1, "runs": existing}, prov_path)
+
+
+def _record_completed_run_provenance(
+    cfg: TrainConfig,
+    summary: TrainSummary,
+    *,
+    partition_fingerprint: str,
+) -> Path:
+    """Atomically attest a completed CNN checkpoint after training succeeds."""
+    if cfg.checkpoint_path is None or not cfg.checkpoint_path.is_file():
+        raise FileNotFoundError(f"Cannot attest completed run {cfg.run_id}: missing checkpoint {cfg.checkpoint_path}")
+    prov_path = get_gpu_runs_provenance_path(cfg.runs_csv_path)
+    existing = _load_completed_gpu_run_provenance(cfg.runs_csv_path)
+    mal_auc = round(float(summary.best_val_malignant_auc), 4) if np.isfinite(summary.best_val_malignant_auc) else None
+    existing[cfg.run_id] = {
+        "run_id": cfg.run_id,
+        "backbone_name": canonicalize_backbone_name(cfg.backbone_name),
+        "checkpoint_name": cfg.checkpoint_path.name,
+        "checkpoint_sha256": _file_sha256(cfg.checkpoint_path),
+        "partition_fingerprint": str(partition_fingerprint),
+        "best_epoch": int(summary.best_epoch),
+        "val_bal_acc": round(float(summary.best_val_bal_acc), 4),
+        "val_macro_f1": round(float(summary.best_val_macro_f1), 4),
+        "val_mel_recall": round(float(summary.best_val_mel_recall), 4),
+        "val_malignant_auc": mal_auc,
+        "val_accuracy": round(float(summary.best_val_accuracy), 4),
+        "protocol_config": _expected_checkpoint_protocol_config(cfg),
+    }
+    return _write_json_atomically({"schema_version": 1, "runs": existing}, prov_path)
+
+
+def _parse_positive_int(mapping: Mapping[str, Any], key: str) -> int | None:
+    raw = mapping.get(key)
+    if raw is None or (isinstance(raw, float) and not np.isfinite(raw)):
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val >= 1 else None
+
+
+def _parse_optional_finite_float(mapping: Mapping[str, Any], key: str) -> float | None:
+    raw = mapping.get(key)
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if np.isfinite(val) else None
+
+
+def _verify_protocol_config_dict(actual: Mapping[str, Any], expected: Mapping[str, Any]) -> str | None:
+    float_keys = ("lr_backbone", "lr_head", "weight_decay", "head_dropout", "drop_path_rate")
+    for key, exp_val in expected.items():
+        if key not in actual:
+            return f"missing:{key}"
+        act_val = actual[key]
+        if key == "sampler_power":
+            if exp_val is None:
+                if act_val is not None:
+                    return key
+            else:
+                if act_val is None or not np.isclose(float(act_val), float(exp_val)):
+                    return key
+        elif key in float_keys:
+            if act_val is None or not np.isclose(float(act_val), float(exp_val)):
+                return key
+        elif act_val != exp_val:
+            return key
+    return None
+
+
 def check_reusable_checkpoint(
     cfg: TrainConfig,
     *,
     completed_runs: Mapping[str, Mapping[str, Any]],
+    completed_provenance: Mapping[str, Mapping[str, Any]] | None = None,
+    expected_partition_fingerprint: str | None = None,
 ) -> tuple[bool, dict[str, Any] | None, str]:
-    """Verify whether an existing checkpoint + completed run log match cfg's full protocol."""
+    """Verify checkpoint, completed log, and provenance evidence all bind to cfg and the current split."""
     if cfg.checkpoint_path is None or not cfg.checkpoint_path.is_file():
         return False, None, "checkpoint_missing"
     _assert_non_leaky_checkpoint_path(cfg.checkpoint_path)
     if cfg.run_id not in completed_runs:
         return False, None, "run_not_in_completed_gpu_log"
 
+    expected_fp = str(expected_partition_fingerprint).strip() if expected_partition_fingerprint is not None else ""
+    if not expected_fp:
+        return False, None, "missing_partition_fingerprint"
+
+    prov_map = (
+        completed_provenance
+        if completed_provenance is not None
+        else _load_completed_gpu_run_provenance(cfg.runs_csv_path)
+    )
+    if cfg.run_id not in prov_map:
+        return False, None, "missing_checkpoint_provenance"
+    prov_rec = prov_map[cfg.run_id]
+
+    if str(prov_rec.get("run_id", "")) != cfg.run_id:
+        return False, None, "provenance_run_id_mismatch"
+    if str(prov_rec.get("checkpoint_name", "")) != cfg.checkpoint_path.name:
+        return False, None, "provenance_checkpoint_name_mismatch"
+    prov_fp = str(prov_rec.get("partition_fingerprint", "")).strip()
+    if not prov_fp:
+        return False, None, "missing_partition_fingerprint"
+    if prov_fp != expected_fp:
+        return False, None, "partition_fingerprint_mismatch"
+
+    expected_proto = _expected_checkpoint_protocol_config(cfg)
+    prov_proto = prov_rec.get("protocol_config")
+    if not isinstance(prov_proto, Mapping):
+        return False, None, "missing_provenance_protocol_config"
+    proto_err = _verify_protocol_config_dict(prov_proto, expected_proto)
+    if proto_err is not None:
+        return False, None, f"provenance_config_mismatch:{proto_err}"
+
     try:
         payload = torch.load(cfg.checkpoint_path, map_location="cpu", weights_only=True)
     except Exception as exc:  # pragma: no cover - defensive corruption guard
         return False, None, f"checkpoint_unreadable: {exc}"
 
+    if str(payload.get("run_id", "")) != cfg.run_id:
+        return False, None, "checkpoint_run_id_mismatch"
     saved_bb = canonicalize_backbone_name(str(payload.get("backbone_name", "")))
-    if saved_bb != canonicalize_backbone_name(cfg.backbone_name):
+    expected_bb = canonicalize_backbone_name(cfg.backbone_name)
+    if saved_bb != expected_bb:
         return False, None, f"backbone_mismatch ({saved_bb} != {cfg.backbone_name})"
     if bool(payload.get("is_multimodal", False)):
         return False, None, "checkpoint_is_multimodal"
@@ -1906,6 +2224,95 @@ def check_reusable_checkpoint(
     for passed, field_name in checks:
         if not passed:
             return False, None, f"config_mismatch:{field_name}"
+
+    run_record = completed_runs[cfg.run_id]
+    ckpt_epoch = _parse_positive_int(payload, "best_epoch")
+    log_epoch = _parse_positive_int(run_record, "best_epoch")
+    prov_epoch = _parse_positive_int(prov_rec, "best_epoch")
+    if ckpt_epoch is None or log_epoch is None or prov_epoch is None:
+        return False, None, "missing_best_epoch"
+    if not (ckpt_epoch == log_epoch == prov_epoch):
+        return False, None, f"best_epoch_mismatch:ckpt={ckpt_epoch},log={log_epoch},prov={prov_epoch}"
+
+    log_model = str(run_record.get("model", "")).strip()
+    if not log_model:
+        return False, None, "missing_log_model"
+    if canonicalize_backbone_name(log_model) != expected_bb:
+        return False, None, "log_model_mismatch"
+
+    raw_log_params = run_record.get("params")
+    if raw_log_params is None or (isinstance(raw_log_params, float) and not np.isfinite(raw_log_params)):
+        return False, None, "missing_log_params"
+    try:
+        log_params = json.loads(str(raw_log_params)) if isinstance(raw_log_params, str) else dict(raw_log_params)
+    except Exception:
+        return False, None, "invalid_log_params"
+    if not isinstance(log_params, dict):
+        return False, None, "invalid_log_params"
+
+    log_param_checks = [
+        (str(log_params.get("strategy", "")) == cfg.imbalance_strategy, "strategy"),
+        (str(log_params.get("aug", "")) == cfg.aug_level, "aug"),
+        (int(log_params.get("s1_ep", -1)) == cfg.stage1_epochs, "s1_ep"),
+        (int(log_params.get("s2_ep", -1)) == cfg.stage2_epochs, "s2_ep"),
+        (int(log_params.get("eff_bs", -1)) == expected_eff_bs, "eff_bs"),
+        (np.isclose(float(log_params.get("lr_bb", -1.0)), cfg.lr_backbone), "lr_bb"),
+        (np.isclose(float(log_params.get("lr_head", -1.0)), cfg.lr_head), "lr_head"),
+        (np.isclose(float(log_params.get("drop_path_rate", -1.0)), cfg.drop_path_rate), "drop_path_rate"),
+        (int(log_params.get("seed", -1)) == cfg.seed, "seed"),
+    ]
+    if cfg.imbalance_strategy == "weighted_sampler":
+        log_sp = log_params.get("sampler_power")
+        log_param_checks.append((log_sp is not None and np.isclose(float(log_sp), cfg.sampler_power), "sampler_power"))
+    for passed, field_name in log_param_checks:
+        if not passed:
+            return False, None, f"log_params_mismatch:{field_name}"
+
+    ckpt_metrics = payload.get("best_val_metrics")
+    if not isinstance(ckpt_metrics, Mapping):
+        return False, None, "missing_checkpoint_val_metrics"
+    ckpt_top_bal = _parse_optional_finite_float(payload, "best_val_bal_acc")
+    ckpt_bal = _parse_optional_finite_float(ckpt_metrics, "val_bal_acc")
+    if ckpt_top_bal is None or ckpt_bal is None:
+        return False, None, "missing_metric_evidence:val_bal_acc"
+    if not np.isclose(ckpt_top_bal, ckpt_bal, atol=1e-4):
+        return False, None, "metric_mismatch:best_val_bal_acc"
+
+    for metric_key in ("val_bal_acc", "val_macro_f1", "val_mel_recall", "val_accuracy"):
+        c_val = _parse_optional_finite_float(ckpt_metrics, metric_key)
+        l_val = _parse_optional_finite_float(run_record, metric_key)
+        p_val = _parse_optional_finite_float(prov_rec, metric_key)
+        if c_val is None or l_val is None or p_val is None:
+            return False, None, f"missing_metric_evidence:{metric_key}"
+        if not (
+            np.isclose(c_val, l_val, atol=1e-4)
+            and np.isclose(c_val, p_val, atol=1e-4)
+            and np.isclose(l_val, p_val, atol=1e-4)
+        ):
+            return False, None, f"metric_mismatch:{metric_key}"
+
+    auc_vals = (
+        _parse_optional_finite_float(ckpt_metrics, "val_malignant_auc"),
+        _parse_optional_finite_float(run_record, "val_malignant_auc"),
+        _parse_optional_finite_float(prov_rec, "val_malignant_auc"),
+    )
+    if any(v is not None for v in auc_vals):
+        if any(v is None for v in auc_vals):
+            return False, None, "missing_metric_evidence:val_malignant_auc"
+        c_auc, l_auc, p_auc = auc_vals
+        assert c_auc is not None and l_auc is not None and p_auc is not None
+        if not (
+            np.isclose(c_auc, l_auc, atol=1e-4)
+            and np.isclose(c_auc, p_auc, atol=1e-4)
+            and np.isclose(l_auc, p_auc, atol=1e-4)
+        ):
+            return False, None, "metric_mismatch:val_malignant_auc"
+
+    prov_sha = str(prov_rec.get("checkpoint_sha256", "")).strip()
+    if len(prov_sha) != 64:
+        return False, None, "missing_checkpoint_digest"
+    if _file_sha256(cfg.checkpoint_path) != prov_sha:
+        return False, None, "checkpoint_digest_mismatch"
 
     return True, payload, "matched"
 
@@ -1953,11 +2360,18 @@ def _train_or_reuse_cnn_config(
     use_amp: bool,
     seed: int,
     resume: bool,
+    partition_fingerprint: str,
 ) -> dict[str, Any]:
     """Train a single CNN TrainConfig or reuse its protocol-verified checkpoint, returning val probs and metadata."""
     completed_runs = _load_completed_gpu_run_log(cfg.runs_csv_path) if resume else {}
+    completed_provenance = _load_completed_gpu_run_provenance(cfg.runs_csv_path) if resume else {}
     reusable, payload, reason = (
-        check_reusable_checkpoint(cfg, completed_runs=completed_runs)
+        check_reusable_checkpoint(
+            cfg,
+            completed_runs=completed_runs,
+            completed_provenance=completed_provenance,
+            expected_partition_fingerprint=partition_fingerprint,
+        )
         if resume
         else (
             False,
@@ -1973,6 +2387,8 @@ def _train_or_reuse_cnn_config(
         train_time_sec = float(run_record.get("train_time_min", np.nan)) * 60.0
         source_origin = "reused_checkpoint"
     else:
+        # Durably invalidate any prior completed record before writing new checkpoints for this run_id.
+        _invalidate_completed_run_record(cfg.run_id, cfg.runs_csv_path)
         logger.info("[%s] Training fresh CNN run (%s) on %s...", cfg.run_id, reason, device)
         summary: TrainSummary = train_two_stage_visual_model(
             train_df,
@@ -1981,6 +2397,11 @@ def _train_or_reuse_cnn_config(
             raw_dir=raw_dir,
             device=device,
             log_to_csv=True,
+        )
+        _record_completed_run_provenance(
+            cfg,
+            summary,
+            partition_fingerprint=partition_fingerprint,
         )
         best_epoch = int(summary.best_epoch)
         train_time_sec = float(summary.train_time_min) * 60.0
@@ -2076,6 +2497,21 @@ def run_controlled_cnn_group(
         expected_splits=expected_splits,
         verify_leakage=verify_leakage,
     )
+    partition_fp = compute_train_val_fingerprint(labels_df)
+    custom_splits = is_custom_splits_mode(expected_splits, labels_df)
+    effective_resume = bool(resume and not custom_splits)
+    if resume and not effective_resume:
+        logger.info("CNN checkpoint reuse disabled in custom-splits mode to prevent cross-dataset contamination.")
+    effective_checkpoint_dir = resolve_partition_artifact_dir(
+        checkpoint_dir,
+        partition_fingerprint=partition_fp,
+        is_custom_split=custom_splits,
+    )
+    effective_runs_csv_path = resolve_partition_artifact_file(
+        runs_csv_path,
+        partition_fingerprint=partition_fp,
+        is_custom_split=custom_splits,
+    )
     run_device = device if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     hw_name = hardware_label or (
         torch.cuda.get_device_name(0) if run_device.type == "cuda" and torch.cuda.is_available() else "CPU"
@@ -2083,8 +2519,8 @@ def run_controlled_cnn_group(
 
     bundle = build_cnn_controlled_configs(
         backbone_name,
-        checkpoint_dir=checkpoint_dir,
-        runs_csv_path=runs_csv_path,
+        checkpoint_dir=effective_checkpoint_dir,
+        runs_csv_path=effective_runs_csv_path,
         num_workers=num_workers,
         seed=seed,
         pretrained=pretrained,
@@ -2111,7 +2547,8 @@ def run_controlled_cnn_group(
         num_workers=num_workers,
         use_amp=use_amp,
         seed=seed,
-        resume=resume,
+        resume=effective_resume,
+        partition_fingerprint=partition_fp,
     )
     raw_label = (
         "Bước 0: EfficientNet-B0 thô (Không EDA, 1 giai đoạn, Unweighted CE)"
@@ -2160,7 +2597,8 @@ def run_controlled_cnn_group(
                 num_workers=num_workers,
                 use_amp=use_amp,
                 seed=seed,
-                resume=resume,
+                resume=effective_resume,
+                partition_fingerprint=partition_fp,
             )
         cal_metrics = compute_calibration_metrics(y_val, res["val_probs"])
         trial_time = float(res["train_time_sec"]) if np.isfinite(res["train_time_sec"]) else 0.0
@@ -2242,7 +2680,8 @@ def run_controlled_cnn_group(
             num_workers=num_workers,
             use_amp=use_amp,
             seed=seed,
-            resume=resume,
+            resume=effective_resume,
+            partition_fingerprint=partition_fp,
         )
         rows.append(
             compute_comparison_row(
@@ -2278,7 +2717,8 @@ def run_controlled_cnn_group(
         num_workers=num_workers,
         use_amp=use_amp,
         seed=seed,
-        resume=resume,
+        resume=effective_resume,
+        partition_fingerprint=partition_fp,
     )
     eda_label = (
         "Bước 2: +Xử lý lệch lớp WeightedRandomSampler từ EDA (chưa Tuning)"
@@ -2327,7 +2767,8 @@ def run_controlled_cnn_group(
                 num_workers=num_workers,
                 use_amp=use_amp,
                 seed=seed,
-                resume=resume,
+                resume=effective_resume,
+                partition_fingerprint=partition_fp,
             )
             cal_metrics = compute_calibration_metrics(y_val, res["val_probs"])
 
@@ -2421,14 +2862,26 @@ def run_controlled_dl_experiments(
         expected_splits=expected_splits,
         verify_leakage=verify_leakage,
     )
+    partition_fp = compute_train_val_fingerprint(labels_df)
+    custom_splits = is_custom_splits_mode(expected_splits, labels_df)
+    effective_checkpoint_dir = resolve_partition_artifact_dir(
+        checkpoint_dir,
+        partition_fingerprint=partition_fp,
+        is_custom_split=custom_splits,
+    )
+    effective_runs_csv_path = resolve_partition_artifact_file(
+        runs_csv_path,
+        partition_fingerprint=partition_fp,
+        is_custom_split=custom_splits,
+    )
     run_device = device if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     hw_name = hardware_label or (
         torch.cuda.get_device_name(0) if run_device.type == "cuda" and torch.cuda.is_available() else "CPU"
     )
 
     configs = build_controlled_dl_train_configs(
-        checkpoint_dir=checkpoint_dir,
-        runs_csv_path=runs_csv_path,
+        checkpoint_dir=effective_checkpoint_dir,
+        runs_csv_path=effective_runs_csv_path,
         num_workers=num_workers,
         seed=seed,
         pretrained=pretrained,
@@ -2446,6 +2899,7 @@ def run_controlled_dl_experiments(
     summaries: list[TrainSummary] = []
 
     for cfg, (label_vi, has_eda, has_imb, role) in zip(configs, meta_specs, strict=True):
+        _invalidate_completed_run_record(cfg.run_id, cfg.runs_csv_path)
         summary = train_two_stage_visual_model(
             train_df,
             val_df,
@@ -2453,6 +2907,11 @@ def run_controlled_dl_experiments(
             raw_dir=raw_dir,
             device=run_device,
             log_to_csv=True,
+        )
+        _record_completed_run_provenance(
+            cfg,
+            summary,
+            partition_fingerprint=partition_fp,
         )
         summaries.append(summary)
 
@@ -2812,6 +3271,8 @@ def save_comparison_csv_atomically(
             tmp_path = Path(handle.name)
             ordered.to_csv(handle, index=False)
         os.replace(tmp_path, target)
+        # Drop any stale provenance sidecar until verified input digests are explicitly attested.
+        get_comparison_csv_provenance_path(target).unlink(missing_ok=True)
     except Exception:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -2963,6 +3424,119 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+@dataclass(frozen=True)
+class CpuInputDigestSnapshot:
+    """Immutable SHA-256 digests of labels and frozen train/val embeddings for a comparison run."""
+
+    backbone_name: str
+    labels_csv_sha256: str
+    train_embeddings_sha256: str
+    val_embeddings_sha256: str
+
+
+def capture_cpu_input_digests(
+    *,
+    labels_csv: Path,
+    embeddings_dir: Path,
+    backbone_name: str = DEFAULT_BACKBONE,
+) -> CpuInputDigestSnapshot:
+    """Hash labels CSV and frozen train/val embedding archives once using the shared digest format."""
+    canonical_bb = canonicalize_backbone_name(backbone_name)
+    labels_target = Path(labels_csv)
+    emb_root = Path(embeddings_dir)
+    train_emb = emb_root / f"{canonical_bb}_train.npz"
+    val_emb = emb_root / f"{canonical_bb}_val.npz"
+    for required_path in (labels_target, train_emb, val_emb):
+        if not required_path.is_file():
+            raise FileNotFoundError(f"Missing required CPU comparison input file: {required_path}")
+    return CpuInputDigestSnapshot(
+        backbone_name=canonical_bb,
+        labels_csv_sha256=_file_sha256(labels_target),
+        train_embeddings_sha256=_file_sha256(train_emb),
+        val_embeddings_sha256=_file_sha256(val_emb),
+    )
+
+
+def _assert_cpu_input_digests_unchanged(
+    *,
+    expected: CpuInputDigestSnapshot,
+    labels_csv: Path,
+    embeddings_dir: Path,
+) -> None:
+    """Re-verify labels and embedding digests before publishing so mid-run mutations never get stamped."""
+    try:
+        current = capture_cpu_input_digests(
+            labels_csv=labels_csv,
+            embeddings_dir=embeddings_dir,
+            backbone_name=expected.backbone_name,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"Input file disappeared during EDA comparison run before publishing artifacts: {exc}"
+        ) from exc
+
+    changed_fields: list[str] = []
+    if current.labels_csv_sha256 != expected.labels_csv_sha256:
+        changed_fields.append("labels_csv")
+    if current.train_embeddings_sha256 != expected.train_embeddings_sha256:
+        changed_fields.append("train_embeddings")
+    if current.val_embeddings_sha256 != expected.val_embeddings_sha256:
+        changed_fields.append("val_embeddings")
+    if changed_fields:
+        raise RuntimeError(
+            "Input artifacts changed during EDA comparison run before publishing "
+            f"({', '.join(changed_fields)}); aborting without overwriting existing CSV, metadata, or figures."
+        )
+
+
+def get_comparison_csv_provenance_path(csv_path: Path) -> Path:
+    """Return atomic provenance metadata path paired with eda_vs_no_eda_comparison.csv."""
+    target = Path(csv_path)
+    return target.with_name(f"{target.stem}.provenance.json")
+
+
+def write_comparison_csv_provenance_atomically(
+    *,
+    csv_path: Path,
+    labels_csv: Path,
+    embeddings_dir: Path,
+    labels_df: pd.DataFrame,
+    seed: int,
+    backbone_name: str = DEFAULT_BACKBONE,
+    input_digests: CpuInputDigestSnapshot | None = None,
+    partition_fingerprint: str | None = None,
+) -> Path:
+    """Atomically bind a freshly verified comparison CSV to the input snapshot and partition that produced it."""
+    canonical_bb = canonicalize_backbone_name(backbone_name)
+    csv_target = Path(csv_path)
+    if not csv_target.is_file():
+        raise FileNotFoundError(f"Cannot write CSV provenance: missing required file {csv_target}")
+    if input_digests is not None:
+        if input_digests.backbone_name != canonical_bb:
+            raise ValueError(
+                f"Input digest snapshot backbone {input_digests.backbone_name!r} != expected {canonical_bb!r}."
+            )
+        digests = input_digests
+    else:
+        digests = capture_cpu_input_digests(
+            labels_csv=labels_csv,
+            embeddings_dir=embeddings_dir,
+            backbone_name=canonical_bb,
+        )
+    part_fp = partition_fingerprint if partition_fingerprint is not None else compute_train_val_fingerprint(labels_df)
+    payload = {
+        "schema_version": 1,
+        "backbone_name": canonical_bb,
+        "seed": int(seed),
+        "csv_sha256": _file_sha256(csv_target),
+        "labels_csv_sha256": digests.labels_csv_sha256,
+        "train_embeddings_sha256": digests.train_embeddings_sha256,
+        "val_embeddings_sha256": digests.val_embeddings_sha256,
+        "partition_fingerprint": part_fp,
+    }
+    return _write_json_atomically(payload, get_comparison_csv_provenance_path(csv_target))
+
+
 def can_reuse_cpu_comparison_csv(
     *,
     existing_csv: Path,
@@ -2972,48 +3546,99 @@ def can_reuse_cpu_comparison_csv(
     expected_splits: Mapping[str, int] | None,
     resume: bool,
     recompute_cpu: bool,
+    seed: int = DEFAULT_SEED,
+    backbone_name: str = DEFAULT_BACKBONE,
+    input_digests: CpuInputDigestSnapshot | None = None,
+    partition_fingerprint: str | None = None,
 ) -> tuple[bool, str]:
-    """Allow reusing CPU rows only on canonical ISIC 2019 split/class distributions and verified dataset files."""
+    """Allow reusing CPU rows only when canonical reference files, CSV digest, and input provenance all match."""
     if recompute_cpu:
         return False, "recompute_cpu_requested"
     if not resume:
         return False, "resume_disabled"
-    if not existing_csv.is_file() or existing_csv.stat().st_size == 0:
+    csv_target = Path(existing_csv)
+    if not csv_target.is_file() or csv_target.stat().st_size == 0:
         return False, "existing_csv_missing"
-    if expected_splits is None or dict(expected_splits) != EXPECTED_SPLIT_COUNTS:
+    if expected_splits is None or dict(expected_splits) != dict(EXPECTED_SPLIT_COUNTS):
         return False, "custom_splits_disables_reuse"
 
     actual_counts = {split_name: int((labels_df["split"] == split_name).sum()) for split_name in EXPECTED_SPLIT_COUNTS}
-    if actual_counts != EXPECTED_SPLIT_COUNTS:
+    if actual_counts != dict(EXPECTED_SPLIT_COUNTS):
         return False, "split_counts_mismatch"
 
     actual_classes = {cls_name: int((labels_df["label"] == cls_name).sum()) for cls_name in EXPECTED_CLASS_COUNTS}
-    if actual_classes != EXPECTED_CLASS_COUNTS:
+    if actual_classes != dict(EXPECTED_CLASS_COUNTS):
         return False, "class_counts_mismatch"
 
+    canonical_bb = canonicalize_backbone_name(backbone_name)
     labels_path = Path(labels_csv)
+    emb_path = Path(embeddings_dir)
+    train_emb_path = emb_path / f"{canonical_bb}_train.npz"
+    val_emb_path = emb_path / f"{canonical_bb}_val.npz"
+
     if not labels_path.is_file():
         return False, "custom_labels_csv_disables_reuse"
-    if (
-        labels_path.resolve() != LABELS_CSV_PATH.resolve()
-        and LABELS_CSV_PATH.is_file()
-        and _file_sha256(labels_path) != _file_sha256(LABELS_CSV_PATH)
+    if not train_emb_path.is_file() or not val_emb_path.is_file():
+        return False, "custom_embeddings_dir_disables_reuse"
+
+    # Fail closed if any canonical reference file is missing or diverges from the active inputs.
+    canonical_labels = Path(LABELS_CSV_PATH)
+    canonical_train_emb = Path(EMBEDDINGS_DIR) / f"{canonical_bb}_train.npz"
+    canonical_val_emb = Path(EMBEDDINGS_DIR) / f"{canonical_bb}_val.npz"
+    if not canonical_labels.is_file():
+        return False, "canonical_labels_csv_missing"
+    if not canonical_train_emb.is_file():
+        return False, "canonical_train_embeddings_missing"
+    if not canonical_val_emb.is_file():
+        return False, "canonical_val_embeddings_missing"
+
+    if input_digests is not None and input_digests.backbone_name == canonical_bb:
+        digests = input_digests
+    else:
+        digests = capture_cpu_input_digests(
+            labels_csv=labels_path,
+            embeddings_dir=emb_path,
+            backbone_name=canonical_bb,
+        )
+
+    if labels_path.resolve() != canonical_labels.resolve() and digests.labels_csv_sha256 != _file_sha256(
+        canonical_labels
     ):
         return False, "custom_labels_csv_disables_reuse"
+    if train_emb_path.resolve() != canonical_train_emb.resolve() and digests.train_embeddings_sha256 != _file_sha256(
+        canonical_train_emb
+    ):
+        return False, "custom_train_embeddings_disables_reuse"
+    if val_emb_path.resolve() != canonical_val_emb.resolve() and digests.val_embeddings_sha256 != _file_sha256(
+        canonical_val_emb
+    ):
+        return False, "custom_val_embeddings_disables_reuse"
 
-    emb_path = Path(embeddings_dir)
-    req_emb_files = (
-        f"{DEFAULT_BACKBONE}_train.npz",
-        f"{DEFAULT_BACKBONE}_val.npz",
-    )
-    if not all((emb_path / fname).is_file() for fname in req_emb_files):
-        return False, "custom_embeddings_dir_disables_reuse"
-    if emb_path.resolve() != EMBEDDINGS_DIR.resolve():
-        local_val_emb = EMBEDDINGS_DIR / f"{DEFAULT_BACKBONE}_val.npz"
-        if local_val_emb.is_file() and _file_sha256(emb_path / f"{DEFAULT_BACKBONE}_val.npz") != _file_sha256(
-            local_val_emb
-        ):
-            return False, "custom_embeddings_dir_disables_reuse"
+    prov_path = get_comparison_csv_provenance_path(csv_target)
+    if not prov_path.is_file() or prov_path.stat().st_size == 0:
+        return False, "cpu_csv_provenance_missing"
+    try:
+        prov = json.loads(prov_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, "cpu_csv_provenance_invalid"
+    if not isinstance(prov, dict) or prov.get("schema_version") != 1:
+        return False, "cpu_csv_provenance_invalid"
+
+    if str(prov.get("backbone_name", "")) != canonical_bb:
+        return False, "cpu_csv_backbone_mismatch"
+    if prov.get("seed") != int(seed):
+        return False, "cpu_csv_seed_mismatch"
+    if str(prov.get("csv_sha256", "")) != _file_sha256(csv_target):
+        return False, "cpu_csv_digest_mismatch"
+    part_fp = partition_fingerprint if partition_fingerprint is not None else compute_train_val_fingerprint(labels_df)
+    if str(prov.get("partition_fingerprint", "")) != part_fp:
+        return False, "cpu_csv_partition_fingerprint_mismatch"
+    if str(prov.get("labels_csv_sha256", "")) != digests.labels_csv_sha256:
+        return False, "cpu_csv_labels_digest_mismatch"
+    if str(prov.get("train_embeddings_sha256", "")) != digests.train_embeddings_sha256:
+        return False, "cpu_csv_train_embeddings_digest_mismatch"
+    if str(prov.get("val_embeddings_sha256", "")) != digests.val_embeddings_sha256:
+        return False, "cpu_csv_val_embeddings_digest_mismatch"
 
     return True, "compatible"
 
@@ -3108,8 +3733,51 @@ def run_full_eda_vs_no_eda_comparison(
     expected_splits: Mapping[str, int] | None = None,
 ) -> pd.DataFrame:
     """Execute or resume all 26 controlled validation-only rows, validate invariants, and export CSV + two 300 DPI PNGs."""
+    # Reject subsets and duplicates before touching files, embeddings, or GPU resources.
+    normalized_backbones = normalize_controlled_cnn_backbones(
+        cnn_backbones,
+        require_full_set=True,
+    )
     seed_everything(seed)
+    # Snapshot canonical inputs before loading labels or computing/reusing CPU baselines to block TOCTOU drift.
+    requested_canonical = expected_splits is not None and dict(expected_splits) == dict(EXPECTED_SPLIT_COUNTS)
+    initial_input_digests: CpuInputDigestSnapshot | None = (
+        capture_cpu_input_digests(
+            labels_csv=Path(labels_csv),
+            embeddings_dir=Path(embeddings_dir),
+            backbone_name=DEFAULT_BACKBONE,
+        )
+        if requested_canonical
+        else None
+    )
     labels_df = load_verified_labels(labels_path=labels_csv, expected_splits=expected_splits)
+    partition_fp = compute_train_val_fingerprint(labels_df)
+    custom_splits = is_custom_splits_mode(expected_splits, labels_df)
+    effective_checkpoint_dir = resolve_partition_artifact_dir(
+        checkpoint_dir,
+        partition_fingerprint=partition_fp,
+        is_custom_split=custom_splits,
+    )
+    effective_gpu_runs_csv = resolve_partition_artifact_file(
+        gpu_runs_csv,
+        partition_fingerprint=partition_fp,
+        is_custom_split=custom_splits,
+    )
+    effective_output_csv = resolve_partition_artifact_file(
+        output_csv,
+        partition_fingerprint=partition_fp,
+        is_custom_split=custom_splits,
+    )
+    effective_figure_path = resolve_partition_artifact_file(
+        figure_path,
+        partition_fingerprint=partition_fp,
+        is_custom_split=custom_splits,
+    )
+    effective_macro_f1_figure_path = resolve_partition_artifact_file(
+        macro_f1_figure_path,
+        partition_fingerprint=partition_fp,
+        is_custom_split=custom_splits,
+    )
 
     logger.info("Running Reference: Dummy majority-class baseline (CPU)...")
     dummy_row = run_dummy_reference_experiment(
@@ -3121,17 +3789,21 @@ def run_full_eda_vs_no_eda_comparison(
     )
 
     allow_cpu_reuse, reuse_reason = can_reuse_cpu_comparison_csv(
-        existing_csv=Path(output_csv),
+        existing_csv=effective_output_csv,
         labels_csv=Path(labels_csv),
         embeddings_dir=Path(embeddings_dir),
         labels_df=labels_df,
         expected_splits=expected_splits,
         resume=resume,
         recompute_cpu=recompute_cpu,
+        seed=seed,
+        backbone_name=DEFAULT_BACKBONE,
+        input_digests=initial_input_digests,
+        partition_fingerprint=partition_fp,
     )
     if allow_cpu_reuse:
         existing_cpu = _load_reusable_cpu_rows(
-            Path(output_csv),
+            effective_output_csv,
             seed=seed,
             expected_backbone=DEFAULT_BACKBONE,
             expected_dummy_val_accuracy=float(dummy_row["val_accuracy"]),
@@ -3140,15 +3812,13 @@ def run_full_eda_vs_no_eda_comparison(
         logger.info("CPU CSV reuse disabled (%s); recomputing CPU rows from current dataset.", reuse_reason)
         existing_cpu = {}
 
-    effective_cnn_resume = bool(
-        resume and expected_splits is not None and dict(expected_splits) == EXPECTED_SPLIT_COUNTS
-    )
+    effective_cnn_resume = bool(resume and not custom_splits)
     if resume and not effective_cnn_resume:
         logger.info("CNN checkpoint reuse disabled in custom-splits mode to prevent cross-dataset contamination.")
 
     tab_ids = ("tabular_raw_default", "tabular_raw_tuned", "tabular_eda_default", "tabular_eda_tuned")
     if all(eid in existing_cpu for eid in tab_ids):
-        logger.info("Reusing verified 4 Tabular LightGBM rows from %s", format_display_path(output_csv))
+        logger.info("Reusing verified 4 Tabular LightGBM rows from %s", format_display_path(effective_output_csv))
         tabular_rows = [existing_cpu[eid] for eid in tab_ids]
     else:
         logger.info("Running Cluster 1: Tabular Metadata 2x2 (LightGBM, CPU)...")
@@ -3164,7 +3834,9 @@ def run_full_eda_vs_no_eda_comparison(
     frz_img_ids = ("frozen_raw_default", "frozen_raw_tuned", "frozen_eda_default", "frozen_eda_tuned")
     fe4_ids = ("frozen_raw_multimodal_default", "frozen_eda_multimodal_default", "frozen_eda_multimodal_tuned")
     if all(eid in existing_cpu for eid in (*frz_img_ids, *fe4_ids)):
-        logger.info("Reusing verified 7 Frozen MobileNetV3 + FE-4 rows from %s", format_display_path(output_csv))
+        logger.info(
+            "Reusing verified 7 Frozen MobileNetV3 + FE-4 rows from %s", format_display_path(effective_output_csv)
+        )
         frozen_rows = [existing_cpu[eid] for eid in (*frz_img_ids, *fe4_ids)]
     elif all(eid in existing_cpu for eid in (*frz_img_ids, "frozen_eda_multimodal_tuned")):
         logger.info("Reusing 5 legacy Frozen rows and computing missing 2 FE-4 No-EDA/EDA rows (CPU)...")
@@ -3197,16 +3869,15 @@ def run_full_eda_vs_no_eda_comparison(
 
     cnn_rows: list[dict[str, Any]] = []
     overrides = dict(batch_size_overrides) if batch_size_overrides is not None else {}
-    for bb in cnn_backbones:
-        canonical_bb = canonicalize_backbone_name(bb)
+    for canonical_bb in normalized_backbones:
         logger.info("Running Controlled CNN Group: %s (resume=%s)...", canonical_bb, effective_cnn_resume)
         group_rows = run_controlled_cnn_group(
             labels_df,
             canonical_bb,
             tau_star=None,
             raw_dir=raw_dir,
-            checkpoint_dir=checkpoint_dir,
-            runs_csv_path=gpu_runs_csv,
+            checkpoint_dir=effective_checkpoint_dir,
+            runs_csv_path=effective_gpu_runs_csv,
             device=device,
             num_workers=num_workers,
             seed=seed,
@@ -3233,24 +3904,44 @@ def run_full_eda_vs_no_eda_comparison(
     all_rows = [dummy_row, *tabular_rows, *frozen_rows, *cnn_rows, ensemble_row]
     comparison_df = attach_track_deltas(all_rows)
 
-    # Sort to canonical order whenever the full 26-row suite is assembled.
-    if tuple(cnn_backbones) == CONTROLLED_CNN_ORDER:
-        order_idx = {eid: idx for idx, eid in enumerate(EXPECTED_EDA_COMPARISON_IDS)}
-        comparison_df = (
-            comparison_df.assign(_sort_key=comparison_df["experiment_id"].map(order_idx))
-            .sort_values("_sort_key", kind="stable")
-            .drop(columns=["_sort_key"])
-            .reset_index(drop=True)
+    order_idx = {eid: idx for idx, eid in enumerate(EXPECTED_EDA_COMPARISON_IDS)}
+    comparison_df = (
+        comparison_df.assign(_sort_key=comparison_df["experiment_id"].map(order_idx))
+        .sort_values("_sort_key", kind="stable")
+        .drop(columns=["_sort_key"])
+        .reset_index(drop=True)
+    )
+    validate_eda_comparison_table(comparison_df)
+    if not custom_splits:
+        assert initial_input_digests is not None
+        _assert_cpu_input_digests_unchanged(
+            expected=initial_input_digests,
+            labels_csv=Path(labels_csv),
+            embeddings_dir=Path(embeddings_dir),
         )
-        validate_eda_comparison_table(comparison_df)
-        save_comparison_csv_atomically(comparison_df, output_csv)
-        shared_ylim = _compute_shared_cnn_2x2_ylim(comparison_df)
-        plot_eda_vs_no_eda_comparison(comparison_df, figure_path, dpi=300, y_max_pct=shared_ylim)
-        plot_eda_vs_no_eda_macro_f1(comparison_df, macro_f1_figure_path, dpi=300, y_max_pct=shared_ylim)
-        logger.info("Saved %d-row comparison table to %s", len(comparison_df), format_display_path(output_csv))
-        logger.info("Saved 300 DPI Balanced Accuracy figure to %s", format_display_path(figure_path))
-        logger.info("Saved 300 DPI Macro-F1 figure to %s", format_display_path(macro_f1_figure_path))
-    else:
-        logger.info("Completed partial CNN subset %s (%d rows assembled).", list(cnn_backbones), len(comparison_df))
+    save_comparison_csv_atomically(comparison_df, effective_output_csv)
+    if not custom_splits:
+        assert initial_input_digests is not None
+        write_comparison_csv_provenance_atomically(
+            csv_path=effective_output_csv,
+            labels_csv=Path(labels_csv),
+            embeddings_dir=Path(embeddings_dir),
+            labels_df=labels_df,
+            seed=seed,
+            backbone_name=DEFAULT_BACKBONE,
+            input_digests=initial_input_digests,
+            partition_fingerprint=partition_fp,
+        )
+    shared_ylim = _compute_shared_cnn_2x2_ylim(comparison_df)
+    plot_eda_vs_no_eda_comparison(comparison_df, effective_figure_path, dpi=300, y_max_pct=shared_ylim)
+    plot_eda_vs_no_eda_macro_f1(comparison_df, effective_macro_f1_figure_path, dpi=300, y_max_pct=shared_ylim)
+    comparison_df.attrs["output_csv"] = str(effective_output_csv)
+    comparison_df.attrs["figure_path"] = str(effective_figure_path)
+    comparison_df.attrs["macro_f1_figure_path"] = str(effective_macro_f1_figure_path)
+    comparison_df.attrs["checkpoint_dir"] = str(effective_checkpoint_dir)
+    comparison_df.attrs["gpu_runs_csv"] = str(effective_gpu_runs_csv)
+    logger.info("Saved %d-row comparison table to %s", len(comparison_df), format_display_path(effective_output_csv))
+    logger.info("Saved 300 DPI Balanced Accuracy figure to %s", format_display_path(effective_figure_path))
+    logger.info("Saved 300 DPI Macro-F1 figure to %s", format_display_path(effective_macro_f1_figure_path))
 
     return comparison_df
