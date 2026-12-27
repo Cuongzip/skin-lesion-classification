@@ -32,7 +32,7 @@ def test_style_table_hides_range_index_and_locks_alignment() -> None:
     assert '<tr style="text-align: right;">' not in html
     assert "row_heading" not in html
 
-    # Column 0 (model) and Column 3 (argmax_preserved -> Có/Không) must align left.
+    # Column 0 (model) and Column 3 (argmax_preserved formatted as Vietnamese boolean labels) must align left.
     assert re.search(r"#T_[0-9a-f]+\s+th\.col0\s*\{[^}]*text-align:\s*left", html)
     assert re.search(r"#T_[0-9a-f]+\s+td\.col0\s*\{[^}]*text-align:\s*left", html)
     assert re.search(r"#T_[0-9a-f]+\s+th\.col3\s*\{[^}]*text-align:\s*left", html)
