@@ -693,7 +693,7 @@ def plot_three_architectures_tta(
     ax2.grid(axis="x", alpha=0.3, linestyle="--")
 
     fig.suptitle(
-        "Bước 4.1 - 4.2: So sánh 3 thế hệ kiến trúc (Single vs TTA 4x) và Ensemble vượt mốc 0.65 trên val",
+        "So sánh 3 thế hệ kiến trúc (Single vs TTA 4x) và Ensemble vượt mốc 0.65 trên tập thẩm định",
         fontsize=11.8,
         fontweight="bold",
     )
