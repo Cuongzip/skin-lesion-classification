@@ -1,4 +1,4 @@
-"""Train-only clinical metadata preprocessing and FE-1 feature engineering (H3 contract)."""
+"""Train-only clinical metadata preprocessing and FE-1 feature engineering."""
 
 from __future__ import annotations
 
@@ -326,6 +326,6 @@ def transform_metadata(
     *,
     preprocessor_path: Path = DEFAULT_PREPROCESSOR_PATH,
 ) -> NDArray[np.float32]:
-    """H3 entrypoint returning a contiguous float32 array of shape (N, d_meta)."""
+    """Transform clinical metadata into a contiguous float32 array of shape (N, d_meta)."""
     active = preprocessor if preprocessor is not None else MetadataPreprocessor.load(preprocessor_path)
     return active.transform(df_or_dict)

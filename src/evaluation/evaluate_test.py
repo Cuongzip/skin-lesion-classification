@@ -1,4 +1,4 @@
-"""Locked one-time H4 Step 2 evaluation on split == 'test' with Cluster Bootstrap 95% CIs."""
+"""Locked one-time evaluation on split == 'test' with Cluster Bootstrap 95% CIs."""
 
 from __future__ import annotations
 
@@ -383,7 +383,7 @@ def evaluate_locked_test(
     expected_test_labels = test_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
     test_clusters = build_cluster_ids_from_df(test_df)
 
-    # Gate 4: Load test_logits.npz and verify exact alignment with verified test image IDs and H1 targets.
+    # Gate 4: Load test_logits.npz and verify exact alignment with verified test image IDs and class targets.
     test_npz = load_h4_logits_npz(
         test_logits_path,
         expected_image_ids=expected_test_ids,
@@ -532,10 +532,8 @@ def evaluate_locked_test(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments for H4 Step 2 locked one-time test evaluation."""
-    parser = argparse.ArgumentParser(
-        description="Evaluate locked test logits using val-fitted T* and val-locked tau* (H4 Step 2)."
-    )
+    """Parse CLI arguments for locked one-time test evaluation."""
+    parser = argparse.ArgumentParser(description="Evaluate locked test logits using val-fitted T* and val-locked tau*.")
     parser.add_argument("--test-logits", type=Path, default=DEFAULT_TEST_LOGITS_PATH)
     parser.add_argument("--calibration-temp", type=Path, default=DEFAULT_CALIBRATION_TEMP_PATH)
     parser.add_argument("--referral-config", type=Path, default=DEFAULT_REFERRAL_CONFIG_PATH)
@@ -555,7 +553,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for H4 Step 2 locked test evaluation and Cluster Bootstrap reporting."""
+    """CLI entrypoint for locked test evaluation and Cluster Bootstrap reporting."""
     args = parse_args(argv)
     report = evaluate_locked_test(
         test_logits_path=args.test_logits,

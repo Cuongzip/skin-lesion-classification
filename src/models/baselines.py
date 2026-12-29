@@ -137,7 +137,7 @@ def _prepare_train_val_splits(
 
 
 def _validate_split_df_targets(split_df: pd.DataFrame) -> tuple[NDArray[np.str_], NDArray[np.int64]]:
-    """Validate required split_df columns and extract clean image IDs and H1 int64 labels."""
+    """Validate required split_df columns and extract clean image IDs and canonical int64 labels."""
     required_cols = {"image", "label"}
     missing_cols = sorted(required_cols - set(split_df.columns))
     if missing_cols:
@@ -173,7 +173,7 @@ def load_split_h2_embeddings(
     backbone_name: str = DEFAULT_BACKBONE,
     embeddings_dir: Path = EMBEDDINGS_DIR,
 ) -> tuple[str, NDArray[np.float32]]:
-    """Load and verify H2 train/val embeddings against split_df row order and H1 labels."""
+    """Load and verify train/val frozen embeddings against split_df row order and canonical labels."""
     if split == "test":
         raise ValueError("Test split embeddings are locked during baseline runs; only 'train' and 'val' are allowed.")
     if split not in ("train", "val"):
@@ -222,7 +222,7 @@ def _align_class_probabilities(
     probs: Any,
     classes: Any,
 ) -> NDArray[np.float64]:
-    """Align estimator probabilities into canonical (N, 8) columns matching H1 CLASS_NAMES."""
+    """Align estimator probabilities into canonical (N, 8) columns matching CLASS_NAMES."""
     raw = np.asarray(probs, dtype=np.float64)
     aligned = np.zeros((raw.shape[0], NUM_CLASSES), dtype=np.float64)
     for col_idx, cls_idx in enumerate(np.asarray(classes, dtype=np.int64).tolist()):
@@ -460,7 +460,7 @@ def run_frozen_embedding_lr_baseline(
     seed: int = DEFAULT_SEED,
     _verify_leakage: bool = True,
 ) -> BaselineResult:
-    """Screen LogisticRegression C via train-only StratifiedGroupKFold on frozen H2 embeddings (+ optional metadata)."""
+    """Screen LogisticRegression C via train-only StratifiedGroupKFold on frozen embeddings (+ optional metadata)."""
     seed_everything(seed)
     t0 = time.perf_counter()
     train_df, val_df, y_train, y_val = _prepare_train_val_splits(
@@ -605,7 +605,7 @@ def run_all_baselines(
     save_preprocessor_path: Path | None = None,
     seed: int = DEFAULT_SEED,
 ) -> tuple[list[BaselineResult], pd.DataFrame]:
-    """Run all four W2.1 baseline configurations on train/val and return results plus summary table."""
+    """Run all four baseline configurations on train/val and return results plus summary table."""
     seed_everything(seed)
     _assert_eval_split_allowed(eval_split)
     verify_zero_leakage(labels_df, expected_splits=expected_splits)
@@ -703,14 +703,14 @@ def _resolve_cli_paths(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments for W2.1 validation baseline evaluation."""
-    parser = argparse.ArgumentParser(description="Train and evaluate W2.1 baselines strictly on validation split.")
+    """Parse CLI arguments for validation baseline evaluation."""
+    parser = argparse.ArgumentParser(description="Fit baselines on training data and evaluate on the validation split.")
     parser.add_argument(
         "--data-dir", type=Path, default=None, help="Dataset root containing raw/labels.csv and embeddings/."
     )
     parser.add_argument("--labels-csv", type=Path, default=None, help="Explicit path to labels.csv.")
     parser.add_argument(
-        "--embeddings-dir", type=Path, default=None, help="Directory containing H2 <backbone>_<split>.npz files."
+        "--embeddings-dir", type=Path, default=None, help="Directory containing frozen <backbone>_<split>.npz files."
     )
     parser.add_argument("--backbone", type=str, default=DEFAULT_BACKBONE, help="Frozen embedding backbone name.")
     parser.add_argument(
@@ -746,7 +746,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for training and evaluating all four W2.1 baseline configurations on val."""
+    """CLI entrypoint for fitting all four baseline configurations on train and evaluating on val."""
     args = parse_args(argv)
     labels_path, emb_dir = _resolve_cli_paths(args.data_dir, args.labels_csv, args.embeddings_dir)
     if not labels_path.is_file():

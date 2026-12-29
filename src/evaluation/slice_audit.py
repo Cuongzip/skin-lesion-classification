@@ -432,7 +432,7 @@ def evaluate_locked_test_slices(
     expected_splits: Mapping[str, int] | None = EXPECTED_SPLIT_COUNTS,
     seed: int = DEFAULT_SEED,
 ) -> SliceAuditReport:
-    """Enforce H4 val-lock gates and compute stratified test slice metrics from cached test logits."""
+    """Enforce val-lock gates and compute stratified test slice metrics from cached test logits."""
     t_start = time.perf_counter()
     seed_everything(seed)
 
@@ -461,7 +461,7 @@ def evaluate_locked_test_slices(
     expected_test_labels = test_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
     test_clusters = build_cluster_ids_from_df(test_df)
 
-    # Gate 4: Validate H4 test_logits.npz alignment and apply val-fitted Temperature Scaling T*.
+    # Gate 4: Validate test_logits.npz alignment and apply val-fitted Temperature Scaling T*.
     test_npz = load_h4_logits_npz(
         test_logits_path,
         expected_image_ids=expected_test_ids,
@@ -504,9 +504,9 @@ def evaluate_locked_test_slices(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments for H4 stratified test-set slice evaluation."""
+    """Parse CLI arguments for stratified test-set slice evaluation."""
     parser = argparse.ArgumentParser(
-        description="Run stratified test slice evaluation (source, site, age, sex) using locked H4 artifacts."
+        description="Run stratified test slice evaluation (source, site, age, sex) using locked artifacts."
     )
     parser.add_argument("--test-logits", type=Path, default=DEFAULT_TEST_LOGITS_PATH)
     parser.add_argument("--calibration-temp", type=Path, default=DEFAULT_CALIBRATION_TEMP_PATH)
@@ -523,7 +523,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for locked H4 stratified test-set slice auditing."""
+    """CLI entrypoint for locked stratified test-set slice auditing."""
     args = parse_args(argv)
     expected_splits = None if args.allow_custom_splits else EXPECTED_SPLIT_COUNTS
     report = evaluate_locked_test_slices(

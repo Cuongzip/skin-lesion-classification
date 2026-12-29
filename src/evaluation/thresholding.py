@@ -735,8 +735,8 @@ def evaluate_referral_policy(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments for H4 Step 1 validation-only threshold selection."""
-    parser = argparse.ArgumentParser(description="Lock referral threshold tau* strictly on split == 'val' (H4 Step 1).")
+    """Parse CLI arguments for validation-only threshold selection."""
+    parser = argparse.ArgumentParser(description="Lock referral threshold tau* strictly on split == 'val'.")
     parser.add_argument("--val-logits", type=Path, default=DEFAULT_VAL_LOGITS_PATH)
     parser.add_argument("--calibration-temp", type=Path, default=DEFAULT_CALIBRATION_TEMP_PATH)
     parser.add_argument("--min-sensitivity", type=float, default=TARGET_REFERRAL_SENSITIVITY)

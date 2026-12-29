@@ -1,4 +1,4 @@
-"""Test error analysis, Grad-CAM/ROI localization audit, and palms/soles counterfactual audit (W7.1)."""
+"""Test error analysis, Grad-CAM/ROI localization audit, and palms/soles counterfactual audit."""
 
 from __future__ import annotations
 
@@ -128,7 +128,7 @@ class ImageArtifactCues:
 
 @dataclass(frozen=True)
 class ErrorAnalysisArtifacts:
-    """Output tables, figures, and summary metrics from the W7.1 test error audit."""
+    """Output tables, figures, and summary metrics from the locked test error audit."""
 
     breakdown_df: pd.DataFrame
     taxonomy_df: pd.DataFrame
@@ -1952,7 +1952,7 @@ def run_full_w71_error_and_shortcut_audit(
     seed: int = DEFAULT_SEED,
     dpi: int = 300,
 ) -> ErrorAnalysisArtifacts:
-    """Execute full W7.1 test error taxonomy, Grad-CAM/ROI audit, and palms/soles counterfactual audit."""
+    """Execute full test error taxonomy, Grad-CAM/ROI audit, and palms/soles counterfactual audit."""
     t0 = time.perf_counter()
     seed_everything(seed)
     apply_publication_style(figure_dpi=110, savefig_dpi=dpi)
@@ -2042,8 +2042,8 @@ def run_full_w71_error_and_shortcut_audit(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for running locked W7.1 test error, Grad-CAM/ROI, and palms/soles audits."""
-    parser = argparse.ArgumentParser(description="Run W7.1 test error analysis, Grad-CAM/ROI, and palms/soles audits.")
+    """CLI entrypoint for running locked test error, Grad-CAM/ROI, and palms/soles audits."""
+    parser = argparse.ArgumentParser(description="Run test error analysis, Grad-CAM/ROI, and palms/soles audits.")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--dpi", type=int, default=300)
     args = parser.parse_args(argv)

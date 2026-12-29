@@ -1,4 +1,4 @@
-"""Extract and cache frozen timm backbone embeddings following the H2 .npz contract."""
+"""Extract and cache frozen timm backbone embeddings into aligned .npz archives."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ from src.utils import ensure_dir, format_display_path, get_logger, seed_everythi
 
 logger = get_logger("src.features.extract_embeddings")
 
-# Default three-backbone suite required for the H2 contract (W0.3, UMAP, and Frozen + LR).
+# Default three-backbone suite shared by UMAP, frozen baselines, and OOD screening.
 DEFAULT_BACKBONES: Final[tuple[str, ...]] = (
     "mobilenetv3_large_100",
     "efficientnet_b0",
@@ -52,7 +52,7 @@ DEFAULT_CLI_WORKERS: Final[int] = 0 if os.name == "nt" else 4
 
 @dataclass(frozen=True)
 class EmbeddingCacheArtifact:
-    """Metadata summary emitted for each saved H2 <backbone>_<split>.npz cache."""
+    """Metadata summary emitted for each saved <backbone>_<split>.npz embedding cache."""
 
     backbone: str
     split: str
@@ -86,7 +86,7 @@ def get_embedding_cache_path(
     split: str,
     embeddings_dir: Path = EMBEDDINGS_DIR,
 ) -> Path:
-    """Build canonical H2 cache path <embeddings_dir>/<backbone>_<split>.npz."""
+    """Build canonical cache path <embeddings_dir>/<backbone>_<split>.npz."""
     if split not in SPLIT_NAMES:
         raise ValueError(f"Expected split in {SPLIT_NAMES}, got: {split!r}")
     canonical = canonicalize_backbone_name(backbone_name)
@@ -110,7 +110,7 @@ def build_frozen_feature_extractor(
 
 
 def _extract_expected_h2_targets(split_df: pd.DataFrame) -> tuple[NDArray[np.str_], NDArray[np.int64]]:
-    """Validate split_df columns and extract normalized image_ids and H1 int64 labels."""
+    """Validate split_df columns and extract normalized image_ids and canonical int64 labels."""
     required_cols = {"image", "label"}
     missing_cols = sorted(required_cols - set(split_df.columns))
     if missing_cols:
@@ -145,7 +145,7 @@ def validate_h2_arrays(
     expected_labels: NDArray[Any] | None = None,
     context: str = "H2 cache",
 ) -> None:
-    """Verify strict H2 dtypes, non-empty shapes, finiteness, label bounds, and row alignment."""
+    """Verify strict embedding dtypes, non-empty shapes, finiteness, label bounds, and row alignment."""
     if embeddings.dtype != np.float32:
         raise ValueError(f"{context}: expected embeddings dtype float32, got {embeddings.dtype}")
     if embeddings.ndim != 2 or embeddings.shape[0] < 1 or embeddings.shape[1] < 2:
@@ -193,7 +193,7 @@ def save_h2_npz(
     labels: NDArray[Any],
     compressed: bool = True,
 ) -> Path:
-    """Validate without lossy casting and atomically write H2 arrays to .npz."""
+    """Validate without lossy casting and atomically write embedding arrays to .npz."""
     emb_arr = np.asarray(embeddings)
     ids_arr = np.asarray(image_ids)
     labels_arr = np.asarray(labels)
@@ -228,7 +228,7 @@ def verify_h2_npz_file(
     npz_path: Path,
     split_df: pd.DataFrame,
 ) -> tuple[int, int]:
-    """Read an H2 .npz file with allow_pickle=False and verify alignment against split_df."""
+    """Read an embedding .npz file with allow_pickle=False and verify alignment against split_df."""
     if not npz_path.is_file():
         raise FileNotFoundError(f"Missing H2 embedding file: {npz_path}")
 
@@ -351,7 +351,7 @@ def extract_and_cache_embeddings(
     show_progress: bool = False,
     seed: int = DEFAULT_SEED,
 ) -> list[EmbeddingCacheArtifact]:
-    """Extract and validate H2 embedding caches across requested backbones and splits."""
+    """Extract and validate frozen embedding caches across requested backbones and splits."""
     seed_everything(seed)
     if not backbones:
         raise ValueError("backbones must contain at least one model name.")
@@ -478,7 +478,7 @@ def extract_and_cache_embeddings(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Extract frozen timm backbone embeddings into H2 .npz caches.")
+    parser = argparse.ArgumentParser(description="Extract frozen timm backbone embeddings into aligned .npz caches.")
     parser.add_argument(
         "--backbones",
         nargs="+",

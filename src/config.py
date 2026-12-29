@@ -1,4 +1,4 @@
-"""Project-wide relative paths, H1 class index contracts, and dataset invariants."""
+"""Project-wide relative paths, canonical 0..7 class ordering, and dataset invariants."""
 
 from pathlib import Path
 from typing import Final
@@ -26,7 +26,7 @@ SLIDES_DIR: Final[Path] = REPORTS_DIR / "slides"
 DEFAULT_SEED: Final[int] = 42
 KAGGLE_DATASET_SLUG: Final[str] = "sudarsan007r/isic-2019-preprocessed-leakage-free-split"
 
-# H1 handoff contract: fixed 0..7 class ordering shared by all models, logits, and app views.
+# Fixed 0..7 class ordering shared by all models, logits, and app views.
 CLASS_NAMES: Final[list[str]] = ["MEL", "NV", "BCC", "AK", "BKL", "DF", "VASC", "SCC"]
 NUM_CLASSES: Final[int] = len(CLASS_NAMES)
 CLASS_TO_IDX: Final[dict[str, int]] = {name: idx for idx, name in enumerate(CLASS_NAMES)}

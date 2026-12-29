@@ -409,7 +409,7 @@ def train_two_stage_visual_model(
     x_meta_val: NDArray[np.float32] | None = None
     metadata_preprocessor: MetadataPreprocessor | None = None
     if config.use_metadata:
-        # Fit clinical metadata preprocessor strictly on train rows (H3 anti-leakage contract).
+        # Fit clinical metadata preprocessor strictly on train rows to prevent leakage.
         metadata_preprocessor = MetadataPreprocessor(include_interactions=config.include_metadata_interactions).fit(
             train_df
         )
@@ -790,7 +790,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--use-metadata",
         action="store_true",
-        help="Train two-branch MultimodalLesionClassifier with train-fitted H3 clinical metadata.",
+        help="Train two-branch MultimodalLesionClassifier with train-fitted clinical metadata.",
     )
     parser.add_argument("--fusion-mode", choices=("gated", "concat"), default="gated")
     parser.add_argument("--modality-dropout-p", type=float, default=DEFAULT_MODALITY_DROPOUT_P)

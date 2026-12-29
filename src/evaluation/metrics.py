@@ -127,7 +127,7 @@ def validate_class_contract(
     class_names: Sequence[str] = CLASS_NAMES,
     referral_classes: Sequence[str] = REFERRAL_CLASSES,
 ) -> tuple[int, ...]:
-    """Verify H1 8-class column ordering and exact 4-class referral group membership."""
+    """Verify canonical 8-class column ordering and exact 4-class referral group membership."""
     names_list = list(class_names)
     if names_list != list(CLASS_NAMES):
         raise ValueError(f"class_names must match canonical H1 order {list(CLASS_NAMES)}, got {names_list}.")
@@ -177,7 +177,7 @@ def validate_multiclass_inputs(
     *,
     class_names: Sequence[str] = CLASS_NAMES,
 ) -> tuple[NDArray[np.int64], NDArray[np.float64]]:
-    """Validate integer targets, calibrated 8-class probability matrix, and H1 column order."""
+    """Validate integer targets, calibrated 8-class probability matrix, and canonical class column order."""
     validate_class_contract(class_names=class_names, referral_classes=REFERRAL_CLASSES)
     y_arr = _validate_y_true(y_true)
     p_arr = _validate_probs_array(probs, expected_rows=len(y_arr))

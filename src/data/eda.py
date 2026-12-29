@@ -1,4 +1,4 @@
-"""Reusable decision-oriented EDA analytics, statistical tests, and H2 UMAP helpers."""
+"""Reusable decision-oriented EDA analytics, statistical tests, and UMAP helpers."""
 
 from __future__ import annotations
 
@@ -74,7 +74,7 @@ def resolve_eda_paths(
     raw_dir: Path | None = None,
     embeddings_dir: Path | None = None,
 ) -> tuple[Path, Path]:
-    """Resolve raw data and H2 embedding directories with optional environment overrides."""
+    """Resolve raw data and frozen embedding directories with optional environment overrides."""
     resolved_raw = _resolve_optional_dir(raw_dir, ENV_RAW_DIR, RAW_DATA_DIR)
     resolved_emb = _resolve_optional_dir(embeddings_dir, ENV_EMBEDDINGS_DIR, EMBEDDINGS_DIR)
     return resolved_raw, resolved_emb
@@ -312,7 +312,7 @@ def infer_hospital_source(df: pd.DataFrame) -> pd.Series:
 
 
 def build_split_label_crosstab(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Build split-by-label count and row-percentage tables ordered by SPLIT_NAMES and H1 classes."""
+    """Build split-by-label count and row-percentage tables ordered by SPLIT_NAMES and CLASS_NAMES."""
     _require_columns(df, ("split", "label"), "build_split_label_crosstab")
     counts = pd.crosstab(df["split"], df["label"]).reindex(index=SPLIT_NAMES, columns=CLASS_NAMES, fill_value=0)
     row_totals = counts.sum(axis=1).replace(0, np.nan)
@@ -756,7 +756,7 @@ def discover_train_embedding_cache(
     *,
     backbone_priority: Sequence[str] = DEFAULT_UMAP_BACKBONE_PRIORITY,
 ) -> tuple[str, Path] | None:
-    """Locate the highest-priority existing H2 <backbone>_train.npz cache file, or None."""
+    """Locate the highest-priority existing <backbone>_train.npz embedding cache file, or None."""
     directory = Path(embeddings_dir)
     if not directory.is_dir():
         return None
@@ -771,7 +771,7 @@ def load_train_h2_embeddings(
     train_df: pd.DataFrame,
     npz_path: Path,
 ) -> NDArray[np.float32]:
-    """Load and validate an H2 train-split .npz cache against train_df order and H1 labels."""
+    """Load and validate a train-split .npz embedding cache against train_df order and canonical labels."""
     from src.features.extract_embeddings import validate_h2_arrays
 
     _require_columns(train_df, ("image", "label", "split"), "load_train_h2_embeddings")
@@ -938,8 +938,8 @@ def fit_train_dual_umap(
     metric: str = "cosine",
     seed: int = DEFAULT_SEED,
 ) -> UmapEmbeddingBundle | None:
-    """Fit unsupervised 2D UMAP strictly on a stratified train sample from an existing H2 cache."""
-    # Never trigger CPU embedding extraction when H2 caches are absent; return None to skip cleanly.
+    """Fit unsupervised 2D UMAP strictly on a stratified train sample from an existing embedding cache."""
+    # Never trigger CPU embedding extraction when caches are absent; return None to skip cleanly.
     discovered = discover_train_embedding_cache(embeddings_dir, backbone_priority=backbone_priority)
     if discovered is None:
         return None

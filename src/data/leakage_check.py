@@ -200,7 +200,7 @@ def load_verified_labels(
     *,
     expected_splits: Mapping[str, int] | None = EXPECTED_SPLIT_COUNTS,
 ) -> pd.DataFrame:
-    """Load labels.csv, enforce zero cross-split leakage, and attach cluster_id and H1 label_idx."""
+    """Load labels.csv, enforce zero cross-split leakage, and attach cluster_id and canonical label_idx."""
     enriched, _ = load_verified_labels_with_report(
         labels_path=labels_path,
         expected_splits=expected_splits,

@@ -1,4 +1,4 @@
-"""Colab T4 / GPU launcher for the SP 9 fine-tuned EfficientNet-B0 leaky-split control."""
+"""GPU launcher for the isolated fine-tuned EfficientNet-B0 leaky-split control."""
 
 from __future__ import annotations
 
@@ -109,7 +109,7 @@ def build_sp9_efficientnet_argv(
     seed: int = DEFAULT_SEED,
     allow_custom_splits: bool = False,
 ) -> list[str]:
-    """Build CLI arguments matching w3_3_effb0_weighted_sampler for SP 9 leaky_control."""
+    """Build CLI arguments matching the weighted-sampler EfficientNet-B0 leaky-split control."""
     if device not in ("cuda", "cpu"):
         raise ValueError(f"Expected device in ('cuda', 'cpu'), got {device!r}.")
     if num_workers < 0:
@@ -241,7 +241,7 @@ def validate_sp9_baseline_csv(
     expected_seed: int,
     expected_splits: Mapping[str, int] | None = None,
 ) -> dict[str, int | str]:
-    """Validate pre-existing SP 9 baseline rows before launching GPU training."""
+    """Validate pre-existing frozen-LR baseline rows before launching GPU training."""
     target = Path(csv_path)
     if not target.is_file():
         raise FileNotFoundError(f"Missing baseline leakage comparison CSV at {target}")
@@ -284,7 +284,7 @@ def verify_sp9_leakage_comparison_csv(
     expected_seed: int | None = None,
     expected_splits: Mapping[str, int] | None = None,
 ) -> pd.DataFrame:
-    """Verify leakage_comparison.csv contains all 3 isolated SP 9 rows on one identical partition."""
+    """Verify leakage_comparison.csv contains all 3 isolated control rows on one identical partition."""
     target = Path(csv_path)
     if not target.is_file():
         raise FileNotFoundError(f"Missing leakage comparison CSV at {target}")
@@ -322,9 +322,9 @@ def verify_sp9_leakage_comparison_csv(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments for the SP 9 GPU EfficientNet-B0 launcher."""
+    """Parse CLI arguments for the GPU EfficientNet-B0 leaky-split control launcher."""
     parser = argparse.ArgumentParser(
-        description="Run SP 9 fine-tuned EfficientNet-B0 leaky-split control on CUDA GPU and verify 3-row CSV."
+        description="Run fine-tuned EfficientNet-B0 leaky-split control on CUDA GPU and verify 3-row CSV."
     )
     parser.add_argument("--labels-csv", type=Path, default=LABELS_CSV_PATH)
     parser.add_argument("--raw-dir", type=Path, default=RAW_DATA_DIR)

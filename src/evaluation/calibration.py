@@ -1,4 +1,4 @@
-"""Symmetric 4x TTA inference, Temperature Scaling (T*) on val, Reliability Diagram, and H4 artifact I/O."""
+"""Symmetric 4x TTA inference, Temperature Scaling (T*) on val, Reliability Diagram, and logits I/O."""
 
 from __future__ import annotations
 
@@ -710,7 +710,7 @@ def save_h4_logits_npz(
     labels: NDArray[np.int64],
     temperature: float,
 ) -> Path:
-    """Atomically write H4 Step 1/2 logits artifact (.npz) with pre- and post-calibration arrays."""
+    """Atomically write locked logits archive (.npz) with pre- and post-calibration arrays."""
     logits_f32 = np.ascontiguousarray(np.asarray(logits, dtype=np.float32))
     ids_arr = np.asarray(image_ids, dtype=str)
     labels_i64 = np.asarray(labels, dtype=np.int64)
@@ -766,7 +766,7 @@ def load_h4_logits_npz(
     expected_image_ids: NDArray[np.str_] | None = None,
     expected_labels: NDArray[np.int64] | None = None,
 ) -> dict[str, Any]:
-    """Load and strictly verify an H4 logits .npz archive with allow_pickle=False."""
+    """Load and strictly verify a locked logits .npz archive with allow_pickle=False."""
     source = Path(npz_path)
     if not source.is_file():
         raise FileNotFoundError(f"Missing H4 logits archive at {source}")
@@ -823,7 +823,7 @@ def save_calibration_temp_json(
     weights: Sequence[float],
     use_tta: bool,
 ) -> Path:
-    """Atomically write models/calibration_temp.json for H4 Step 1 handoff."""
+    """Atomically write models/calibration_temp.json with val-fitted Temperature Scaling parameters."""
     target = Path(output_path)
     ensure_dir(target.parent)
     payload: dict[str, Any] = {
@@ -902,9 +902,9 @@ def _save_csv_atomically(df: pd.DataFrame, output_path: Path) -> Path:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments for validation-only TTA evaluation, Temperature Scaling, and H4 Step 1 export."""
+    """Parse CLI arguments for validation-only TTA evaluation, Temperature Scaling, and logits export."""
     parser = argparse.ArgumentParser(
-        description="Run symmetric 4x TTA and fit Temperature Scaling T* strictly on split == 'val' (H4 Step 1)."
+        description="Run symmetric 4x TTA and fit Temperature Scaling T* strictly on split == 'val'."
     )
     parser.add_argument(
         "--checkpoints",
@@ -939,7 +939,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for W3.2 validation TTA comparison, T* calibration, and H4 Step 1 export."""
+    """CLI entrypoint for validation TTA comparison, T* calibration, and val logits export."""
     args = parse_args(argv)
     seed_everything(args.seed)
 
@@ -947,7 +947,7 @@ def main(argv: list[str] | None = None) -> int:
     train_df = labels_df.loc[labels_df["split"] == "train"].reset_index(drop=True)
     val_df = labels_df.loc[labels_df["split"] == "val"].reset_index(drop=True)
 
-    # Fit clinical metadata preprocessor strictly on train rows (H3 anti-leakage contract).
+    # Fit clinical metadata preprocessor strictly on train rows to prevent leakage.
     prep_h3 = MetadataPreprocessor(include_interactions=True).fit(train_df)
     x_val_meta = prep_h3.transform(val_df)
     run_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

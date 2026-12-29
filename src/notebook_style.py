@@ -12,6 +12,8 @@ import numpy as np
 import pandas as pd
 from pandas.io.formats.style import Styler
 
+from src.config import CLASS_NAMES
+
 OKABE_ITO_PALETTE: Final[dict[str, str]] = {
     "blue": "#0072B2",
     "vermillion": "#D55E00",
@@ -112,6 +114,9 @@ DEFAULT_COLUMN_LABELS: Final[dict[str, str]] = {
     "brier": "Brier",
     "roi_bbox_iou_vs_gt": "ROI BBox IoU",
     "support_val": "Số mẫu (val)",
+    "support_images": "Số ảnh",
+    "support_lesions": "Số cụm tổn thương",
+    "class_name": "Lớp",
 }
 
 
@@ -186,6 +191,92 @@ def format_bool_vi(value: Any, *, na_rep: str = "-") -> str:
     except (TypeError, ValueError):
         pass
     return "Có" if bool(value) else "Không"
+
+
+def format_signed_pp(value: Any, *, decimals: int = 2, na_rep: str = "-") -> str:
+    """Format a percentage-point delta with an explicit sign while avoiding '-0.00'."""
+    if _is_missing_scalar(value):
+        return na_rep
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return na_rep
+    if not np.isfinite(num):
+        return na_rep
+    if abs(num) < 0.5 * (10.0 ** (-decimals)):
+        num = 0.0
+    return f"{num:+.{decimals}f}"
+
+
+def format_ci_interval(
+    point: float | None,
+    ci_low: float | None,
+    ci_high: float | None,
+    *,
+    as_percent: bool = False,
+    decimals: int | None = None,
+    na_rep: str = "-",
+) -> str:
+    """Format a point estimate alongside its confidence interval bounds."""
+    vals = (point, ci_low, ci_high)
+    if any(_is_missing_scalar(v) for v in vals):
+        return na_rep
+    try:
+        p_val = float(point)  # type: ignore[arg-type]
+        lo_val = float(ci_low)  # type: ignore[arg-type]
+        hi_val = float(ci_high)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return na_rep
+    if not (np.isfinite(p_val) and np.isfinite(lo_val) and np.isfinite(hi_val)):
+        return na_rep
+
+    scale = 100.0 if as_percent else 1.0
+    suffix = "%" if as_percent else ""
+    prec = (2 if as_percent else 4) if decimals is None else int(decimals)
+    return f"{p_val * scale:.{prec}f}{suffix} [{lo_val * scale:.{prec}f}{suffix}, {hi_val * scale:.{prec}f}{suffix}]"
+
+
+def compute_ba_drop_attribution(
+    val_recalls: Mapping[str, float],
+    test_recalls: Mapping[str, float],
+    *,
+    class_names: Sequence[str] = CLASS_NAMES,
+    support_images: Mapping[str, int] | None = None,
+    support_lesions: Mapping[str, int] | None = None,
+) -> pd.DataFrame:
+    """Decompose the validation-to-test Balanced Accuracy gap into additive per-class recall terms."""
+    ordered = [str(name) for name in class_names]
+    if not ordered:
+        raise ValueError("class_names must be non-empty.")
+
+    missing_val = [name for name in ordered if name not in val_recalls]
+    missing_test = [name for name in ordered if name not in test_recalls]
+    if missing_val or missing_test:
+        raise KeyError(f"Missing class recalls: val={missing_val}, test={missing_test}")
+
+    k = float(len(ordered))
+    val_vals = [float(val_recalls[name]) for name in ordered]
+    test_vals = [float(test_recalls[name]) for name in ordered]
+    if any(not np.isfinite(v) for v in (*val_vals, *test_vals)):
+        raise ValueError("All val_recalls and test_recalls must be finite.")
+
+    total_drop_pp = (float(np.mean(val_vals)) - float(np.mean(test_vals))) * 100.0
+    rows: list[dict[str, Any]] = []
+    for name, val_r, test_r in zip(ordered, val_vals, test_vals, strict=True):
+        drop_contrib_pp = (val_r - test_r) / k * 100.0
+        share_pct = (drop_contrib_pp / total_drop_pp * 100.0) if abs(total_drop_pp) > 1e-12 else float("nan")
+        row: dict[str, Any] = {"class_name": name}
+        if support_images is not None:
+            row["support_images"] = int(support_images[name])
+        if support_lesions is not None:
+            row["support_lesions"] = int(support_lesions[name])
+        row["val_recall"] = val_r
+        row["test_recall"] = test_r
+        row["recall_delta_pp"] = (test_r - val_r) * 100.0
+        row["ba_drop_contribution_pp"] = drop_contrib_pp
+        row["ba_drop_share_pct"] = share_pct
+        rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def _is_missing_scalar(value: Any) -> bool:
