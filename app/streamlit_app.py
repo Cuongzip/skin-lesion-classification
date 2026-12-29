@@ -1,4 +1,4 @@
-"""Streamlit dermoscopy screening workstation (ML13, W6.1)."""
+"""Streamlit dermoscopy screening workstation for ISIC 2019."""
 
 from __future__ import annotations
 

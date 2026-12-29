@@ -1,4 +1,4 @@
-"""Deterministic H5 curation and validation of 10 locked test sample cases for Streamlit."""
+"""Deterministic curation and validation of 10 locked test sample cases for Streamlit."""
 
 from __future__ import annotations
 
@@ -718,7 +718,7 @@ def export_sample_cases(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments for deterministic H5 sample case generation."""
+    """Parse CLI arguments for deterministic sample case generation."""
     parser = argparse.ArgumentParser(description="Export 10 curated test sample cases to app/sample_cases.json.")
     parser.add_argument("--test-logits", type=Path, default=DEFAULT_TEST_LOGITS_PATH)
     parser.add_argument("--calibration-temp", type=Path, default=DEFAULT_CALIBRATION_TEMP_PATH)

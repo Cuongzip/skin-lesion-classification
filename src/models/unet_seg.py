@@ -1,4 +1,4 @@
-"""Mini U-Net lesion segmentation (W5.1) for automatic ROI cropping without ground-truth masks."""
+"""Mini U-Net lesion segmentation for automatic ROI cropping without ground-truth masks."""
 
 from __future__ import annotations
 

@@ -29,7 +29,7 @@ VALID_IMBALANCE_STRATEGIES: Final[tuple[str, ...]] = (
 
 
 def compute_class_counts(y_train: NDArray[np.int64], num_classes: int = NUM_CLASSES) -> NDArray[np.int64]:
-    """Validate training labels and count samples per H1 class index strictly on y_train."""
+    """Validate training labels and count samples per canonical class index strictly on y_train."""
     labels = np.asarray(y_train, dtype=np.int64)
     if labels.ndim != 1 or labels.size == 0:
         raise ValueError(f"y_train must be a non-empty 1D array, got shape {labels.shape}.")

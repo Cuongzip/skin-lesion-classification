@@ -405,7 +405,7 @@ def predict_locked_ensemble_on_rgb_list(
     batch_size: int = 16,
     device: torch.device | str | None = None,
 ) -> NDArray[np.float32]:
-    """Run the exact locked H4/H5 ensemble with 4x TTA on an aligned sequence of RGB images."""
+    """Run the exact locked 4-model ensemble with 4x TTA on an aligned sequence of RGB images."""
     if len(images_rgb) != len(meta_df):
         raise ValueError(f"images_rgb length ({len(images_rgb)}) != meta_df rows ({len(meta_df)}).")
     if not images_rgb:

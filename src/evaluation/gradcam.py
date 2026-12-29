@@ -1,4 +1,4 @@
-"""Grad-CAM visual attribution and H5 error-analysis grid helpers for visual and multimodal models."""
+"""Grad-CAM visual attribution and error-analysis grid helpers for visual and multimodal models."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ class GradCAMResult:
 
 @dataclass(frozen=True)
 class GradCAMGridItem:
-    """H5 handoff item for plotting paired Original | Grad-CAM tiles in error analysis."""
+    """Container for plotting paired Original | Grad-CAM tiles in error analysis."""
 
     image_id: str
     image_rgb: NDArray[np.uint8]
@@ -335,7 +335,7 @@ def plot_gradcam_grid(
     ncols_pairs: int = 2,
     dpi: int = 300,
 ) -> Path:
-    """Render paired Original | Grad-CAM tiles into a high-resolution grid figure (H5 contract for 04_error_analysis)."""
+    """Render paired Original | Grad-CAM tiles into a high-resolution grid figure for 05_error_analysis."""
     if len(items) == 0:
         raise ValueError("items must contain at least one GradCAMGridItem.")
     if ncols_pairs < 1:

@@ -22,7 +22,7 @@ DEFAULT_HEAD_DROPOUT: Final[float] = 0.2
 
 
 class MetadataMLP(nn.Module):
-    """Two-layer clinical metadata encoder projecting H3 features to a 64-dim embedding."""
+    """Two-layer clinical metadata encoder projecting preprocessed features to a 64-dim embedding."""
 
     def __init__(
         self,

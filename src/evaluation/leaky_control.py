@@ -1,4 +1,4 @@
-"""Isolated image-level leaky-split control experiment (SP 9) separated from production workflows."""
+"""Isolated image-level leaky-split control experiment separated from production workflows."""
 
 from __future__ import annotations
 
@@ -431,7 +431,7 @@ def load_full_h2_embeddings(
     embeddings_dir: Path = EMBEDDINGS_DIR,
     expected_splits: Mapping[str, int] | None = EXPECTED_SPLIT_COUNTS,
 ) -> tuple[str, NDArray[np.float32]]:
-    """Load and verify train/val/test H2 embedding caches aligned row-for-row with labels_df."""
+    """Load and verify train/val/test frozen embedding caches aligned row-for-row with labels_df."""
     verify_zero_leakage(labels_df, expected_splits=expected_splits)
     canonical = canonicalize_backbone_name(backbone_name)
 
@@ -854,9 +854,9 @@ def run_leaky_control_suite(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments for the isolated SP 9 leaky-split control experiment."""
+    """Parse CLI arguments for the isolated leaky-split control experiment."""
     parser = argparse.ArgumentParser(
-        description="Run isolated SP 9 clean lesion-split vs leaky image-split control comparisons."
+        description="Run isolated clean lesion-split vs leaky image-split control comparisons."
     )
     parser.add_argument("--labels-csv", type=Path, default=LABELS_CSV_PATH)
     parser.add_argument("--embeddings-dir", type=Path, default=EMBEDDINGS_DIR)
@@ -924,7 +924,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for running SP 9 leaky-split comparisons and writing leakage_comparison.csv."""
+    """CLI entrypoint for running leaky-split comparisons and writing leakage_comparison.csv."""
     args = parse_args(argv)
     seed_everything(args.seed)
 

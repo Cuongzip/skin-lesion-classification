@@ -364,7 +364,7 @@ class ISICDataset(Dataset[dict[str, Any]]):
                 seed=seed,
             )
 
-        # Preserve exact DataFrame ordering for H2 embedding alignment and deterministic eval.
+        # Preserve exact DataFrame ordering for frozen embedding alignment and deterministic eval.
         self.image_ids: tuple[str, ...] = tuple(normalized_images.tolist())
         self.labels: NDArray[np.int64] = df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
         self.image_paths: tuple[Path, ...] = _resolve_column_paths(df["image_path"], self.raw_dir, "image_path")

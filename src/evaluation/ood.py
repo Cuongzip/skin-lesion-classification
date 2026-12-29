@@ -1,4 +1,4 @@
-"""Train-only Out-of-Distribution (OOD) and predictive-uncertainty detector for dermoscopy screening (W5.2)."""
+"""Train-only Out-of-Distribution (OOD) and predictive-uncertainty detector for dermoscopy screening."""
 
 from __future__ import annotations
 
@@ -383,7 +383,7 @@ def load_frozen_ood_backbone(
     pretrained: bool = True,
     device: torch.device | str | None = None,
 ) -> torch.nn.Module:
-    """Load a frozen ImageNet timm backbone matching H2 embeddings for OOD scoring without neural collapse."""
+    """Load a frozen ImageNet timm backbone matching cached embeddings for OOD scoring without neural collapse."""
     run_device = (
         torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     )
@@ -400,7 +400,7 @@ def load_h2_embedding_split(
     *,
     embeddings_dir: Path = EMBEDDINGS_DIR,
 ) -> tuple[NDArray[np.float32], NDArray[np.int64]]:
-    """Load cached W0.3/H2 frozen embeddings (.npz) strictly for train or val."""
+    """Load cached frozen embeddings (.npz) strictly for train or val."""
     if split not in ("train", "val"):
         raise ValueError(f"OOD fitting/validation supports split in ('train', 'val') only, got {split!r}.")
     npz_path = Path(embeddings_dir) / f"{backbone_name}_{split}.npz"
@@ -705,9 +705,9 @@ def plot_ood_separation(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments for train-only OOD fitting, val benchmarking, and H5 Grad-CAM sample grid."""
+    """Parse CLI arguments for train-only OOD fitting, val benchmarking, and Grad-CAM sample grid."""
     parser = argparse.ArgumentParser(
-        description="Fit train-only DermoscopyOODDetector, verify on val vs OOD probes, and generate H5 Grad-CAM grid."
+        description="Fit train-only DermoscopyOODDetector, verify on val vs OOD probes, and generate Grad-CAM grid."
     )
     parser.add_argument(
         "--embedding-source",
@@ -742,7 +742,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for W5.2: fit OOD strictly on train, benchmark on val + probes, and verify Grad-CAM grid."""
+    """CLI entrypoint to fit OOD strictly on train, benchmark on val + probes, and verify Grad-CAM grid."""
     plt.switch_backend("Agg")
     args = parse_args(argv)
     seed_everything(args.seed)
@@ -848,7 +848,7 @@ def main(argv: list[str] | None = None) -> int:
         flush=True,
     )
 
-    # Generate H5 verification Grad-CAM grid on 6 representative validation lesions (test strictly locked).
+    # Generate verification Grad-CAM grid on 6 representative validation lesions (test strictly locked).
     x_val_meta: NDArray[np.float32] | None = None
     if bool(payload.get("is_multimodal")):
         cfg_meta = payload.get("config")

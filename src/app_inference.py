@@ -1,4 +1,4 @@
-"""Inference, Grad-CAM, OOD screening, and optional Mini U-Net ROI helpers for the Streamlit demo (W6.1)."""
+"""Inference, Grad-CAM, OOD screening, and optional Mini U-Net ROI helpers for the Streamlit demo."""
 
 from __future__ import annotations
 
@@ -170,7 +170,7 @@ def load_rgb_image(source: Path | Image.Image) -> NDArray[np.uint8]:
 
 
 def load_sample_cases(sample_cases_path: Path = DEFAULT_SAMPLE_CASES_JSON_PATH) -> dict[str, Any]:
-    """Load and validate the curated 10-case H5 test sample file (app/sample_cases.json)."""
+    """Load and validate the curated 10-case test sample file (app/sample_cases.json)."""
     source = Path(sample_cases_path)
     if not source.is_file():
         raise FileNotFoundError(f"Thiếu tệp ca mẫu H5 tại {format_display_path(source)}")
@@ -236,7 +236,7 @@ def load_screening_bundle(
     allow_partial_ensemble: bool = False,
     project_root: Path = PROJECT_ROOT,
 ) -> LoadedScreeningBundle:
-    """Load locked H4/H5 model weights, temperature T*, referral threshold tau*, OOD detector, and Mini U-Net."""
+    """Load locked model weights, temperature T*, referral threshold tau*, OOD detector, and Mini U-Net."""
     seed_everything(DEFAULT_SEED)
     run_device = (
         torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -322,7 +322,7 @@ def load_screening_bundle(
         for entry in entries
     )
 
-    # Prefer highest-weight multimodal checkpoint (ConvNeXt-Tiny + Meta H3) for Grad-CAM attribution.
+    # Prefer highest-weight multimodal checkpoint (ConvNeXt-Tiny + metadata) for Grad-CAM attribution.
     multimodal_entries = [entry for entry in normalized_entries if entry.is_multimodal]
     gradcam_entry = max(multimodal_entries or list(normalized_entries), key=lambda e: e.weight)
 
@@ -512,7 +512,7 @@ def predict_single_image(
     p_refer = float(compute_referral_probabilities(cal_probs_1d[None, :])[0])
     refer_recommended = bool(p_refer >= bundle.tau_star)
 
-    # Grad-CAM on the primary multimodal model (ConvNeXt-Tiny + Meta H3).
+    # Grad-CAM on the primary multimodal model (ConvNeXt-Tiny + metadata).
     gradcam_res = compute_gradcam_for_rgb(
         bundle.gradcam_entry.model,
         effective_rgb,
@@ -523,7 +523,7 @@ def predict_single_image(
         device=bundle.device,
     )
 
-    # OOD + predictive uncertainty assessment strictly on original input RGB (frozen H2 encoder).
+    # OOD + predictive uncertainty assessment strictly on original input RGB (frozen encoder).
     ood_assessment: OODAssessment | None = None
     if bundle.ood_detector is not None and bundle.ood_encoder is not None:
         ood_emb = extract_visual_embedding_for_rgb(
