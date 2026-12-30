@@ -232,13 +232,27 @@ def test_predict_single_image_triggers_ood_warning_and_benign_below_threshold() 
 
 
 def test_streamlit_app_safety_contracts_paths_assets_and_isolation() -> None:
+    import app as app_pkg
+
     app_path = APP_DIR / "streamlit_app.py"
     infer_path = PROJECT_ROOT / "src" / "app_inference.py"
     assert app_path.is_file()
     assert infer_path.is_file()
+    # Guard against tests/app/ shadowing the top-level app package.
+    assert app_pkg.__file__ is not None
+    assert Path(app_pkg.__file__).resolve() == (APP_DIR / "__init__.py").resolve()
 
-    # Syntax compilation check.
-    py_compile.compile(str(app_path), doraise=True)
+    # Verify expected modular layout under app/ and app/ui/.
+    ui_dir = APP_DIR / "ui"
+    assert (APP_DIR / "state.py").is_file()
+    expected_ui_files = {"__init__.py", "inputs.py", "results.py", "settings.py", "styles.py", "viewer.py"}
+    assert {p.name for p in ui_dir.glob("*.py")} == expected_ui_files
+
+    # Syntax compilation check across all app/, app/ui/, and app/components/ Python modules.
+    app_py_files = sorted(APP_DIR.rglob("*.py"))
+    assert len(app_py_files) >= 12
+    for py_path in app_py_files:
+        py_compile.compile(str(py_path), doraise=True)
 
     app_src = app_path.read_text(encoding="utf-8")
     infer_src = infer_path.read_text(encoding="utf-8")
@@ -252,18 +266,64 @@ def test_streamlit_app_safety_contracts_paths_assets_and_isolation() -> None:
     assert "CLINICAL_DISCLAIMER_VI" in app_src
     assert "OOD_WARNING_MESSAGE" in app_src
 
-    # Anti-leakage: app/ and app_inference.py must never import leaky_control.
-    for path, src_text in ((app_path, app_src), (infer_path, infer_src)):
+    def _module_name_for(path: Path) -> str:
+        parts = list(path.relative_to(PROJECT_ROOT).with_suffix("").parts)
+        if parts and parts[-1] == "__init__":
+            parts.pop()
+        return ".".join(parts)
+
+    # Anti-leakage, relative-path, and clean DAG import checks across all app/ modules and app_inference.py.
+    check_files: list[tuple[Path, str]] = [(p, p.read_text(encoding="utf-8")) for p in app_py_files]
+    check_files.append((infer_path, infer_src))
+    app_edges: dict[str, set[str]] = {}
+    for path, src_text in check_files:
         tree = ast.parse(src_text, filename=str(path))
+        is_app_file = APP_DIR in path.parents
+        mod_name = _module_name_for(path) if is_app_file else None
+        if mod_name is not None:
+            app_edges[mod_name] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     assert "leaky_control" not in alias.name
+                    if mod_name is not None and alias.name.startswith("app."):
+                        if path != app_path:
+                            assert alias.name != "app.streamlit_app"
+                        app_edges[mod_name].add(alias.name)
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert "leaky_control" not in node.module
+                if is_app_file:
+                    assert all(alias.name != "*" for alias in node.names)
+                if mod_name is not None and (node.module == "app" or node.module.startswith("app.")):
+                    if path != app_path:
+                        assert node.module != "app.streamlit_app"
+                        if node.module == "app":
+                            assert all(alias.name != "streamlit_app" for alias in node.names)
+                    app_edges[mod_name].add(node.module)
+                    for alias in node.names:
+                        candidate = f"{node.module}.{alias.name}"
+                        if candidate != mod_name:
+                            app_edges[mod_name].add(candidate)
 
         # No hardcoded local or Colab absolute paths.
         assert not re.search(r"([A-Za-z]:\\\\|C:/Users|D:/Môn|/content/drive/)", src_text)
+
+    # Verify the internal app/ (including app/ui/ and app/components/) import graph is acyclic.
+    visited: set[str] = set()
+    active_stack: set[str] = set()
+
+    def _visit(node_name: str) -> None:
+        visited.add(node_name)
+        active_stack.add(node_name)
+        for nxt in sorted(app_edges.get(node_name, ())):
+            assert nxt not in active_stack, f"Circular import detected in app/: {node_name} -> {nxt}"
+            if nxt in app_edges and nxt not in visited:
+                _visit(nxt)
+        active_stack.remove(node_name)
+
+    for module_key in sorted(app_edges):
+        if module_key not in visited:
+            _visit(module_key)
 
     # Bundled non-dermoscopic OOD sample image exists and loads cleanly.
     assert DEFAULT_OOD_SAMPLE_IMAGE_PATH.is_file()
