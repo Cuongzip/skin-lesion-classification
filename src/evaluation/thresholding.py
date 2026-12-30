@@ -5,8 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
-import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -54,6 +52,7 @@ from src.evaluation.metrics import (
     validate_class_contract,
     validate_multiclass_inputs,
 )
+from src.io_utils import sanitize_json_value, save_csv_atomically, save_json_atomically
 from src.utils import ensure_dir, format_display_path, get_logger, seed_everything
 
 logger = get_logger("src.evaluation.thresholding")
@@ -111,70 +110,9 @@ class ReferralPolicyEvaluation:
     curve_figure_path: Path | None
 
 
-def _sanitize_json_value(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_json_value(v) for v in value]
-    if isinstance(value, Path):
-        return value.as_posix()
-    if isinstance(value, np.bool_):
-        return bool(value)
-    if isinstance(value, np.integer):
-        return int(value)
-    if isinstance(value, (float, np.floating)):
-        scalar = float(value)
-        return scalar if math.isfinite(scalar) else None
-    return value
-
-
-def _save_json_atomically(payload: Mapping[str, Any], output_path: Path) -> Path:
-    target = Path(output_path)
-    ensure_dir(target.parent)
-    clean_payload = _sanitize_json_value(payload)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            json.dump(clean_payload, handle, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
-            handle.write("\n")
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return target
-
-
-def _save_csv_atomically(df: pd.DataFrame, output_path: Path) -> Path:
-    target = Path(output_path)
-    ensure_dir(target.parent)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            df.to_csv(handle, index=False)
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return target
+_sanitize_json_value = sanitize_json_value
+_save_json_atomically = save_json_atomically
+_save_csv_atomically = save_csv_atomically
 
 
 def select_referral_threshold(
@@ -291,7 +229,7 @@ def save_referral_config(
         "source_val_logits": format_display_path(val_logits_path),
         "source_calibration_temp": format_display_path(calibration_temp_path),
     }
-    return _save_json_atomically(payload, output_path)
+    return save_json_atomically(payload, output_path)
 
 
 def load_referral_config(path: Path = DEFAULT_REFERRAL_CONFIG_PATH) -> dict[str, Any]:
@@ -764,7 +702,7 @@ def main(argv: list[str] | None = None) -> int:
         output_curve_path=args.output_figure,
         seed=args.seed,
     )
-    _save_csv_atomically(evaluation.tradeoff_curve, args.output_curve_csv)
+    save_csv_atomically(evaluation.tradeoff_curve, args.output_curve_csv)
 
     sel = evaluation.val_selection
     vm = sel.val_metrics

@@ -40,6 +40,7 @@ from src.config import (
 from src.data.dataset import ISICDataset, build_dataloader
 from src.data.leakage_check import load_verified_labels
 from src.features.metadata import MetadataPreprocessor
+from src.io_utils import save_csv_atomically, save_json_atomically
 from src.notebook_style import OKABE_ITO_PALETTE
 from src.training.trainer import load_model_from_checkpoint
 from src.utils import ensure_dir, format_display_path, get_logger, seed_everything
@@ -842,25 +843,15 @@ def save_calibration_temp_json(
         "metrics_after": result.metrics_after.to_scalar_dict(),
     }
 
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            json.dump(payload, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return target
+    return save_json_atomically(
+        payload,
+        target,
+        sanitize=False,
+        sort_keys=False,
+        ensure_ascii=False,
+        allow_nan=True,
+        trailing_newline=True,
+    )
 
 
 def load_calibration_temp_json(path: Path = DEFAULT_CALIBRATION_TEMP_PATH) -> dict[str, Any]:
@@ -877,28 +868,7 @@ def load_calibration_temp_json(path: Path = DEFAULT_CALIBRATION_TEMP_PATH) -> di
     return data
 
 
-def _save_csv_atomically(df: pd.DataFrame, output_path: Path) -> Path:
-    target = Path(output_path)
-    ensure_dir(target.parent)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            df.to_csv(handle, index=False)
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return target
+_save_csv_atomically = save_csv_atomically
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1106,7 +1076,7 @@ def main(argv: list[str] | None = None) -> int:
     cal_result = fit_temperature_scaling(winner_logits, val_labels, split="val")
 
     summary_df = pd.DataFrame(summary_rows)
-    _save_csv_atomically(summary_df, args.output_csv)
+    save_csv_atomically(summary_df, args.output_csv)
     save_h4_logits_npz(
         args.output_logits,
         logits=winner_logits,

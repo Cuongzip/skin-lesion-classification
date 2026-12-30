@@ -15,7 +15,6 @@ from PIL import Image
 
 from scripts import run_eda_vs_no_eda_gpu
 from src.config import CLASS_NAMES, CLASS_TO_IDX, LABELS_COLUMNS, NUM_CLASSES
-from src.evaluation import eda_impact
 from src.evaluation.calibration import apply_temperature_scaling, predict_checkpoint_logits
 from src.evaluation.eda_impact import (
     CNN_2X2_CHART_GROUPS,
@@ -44,6 +43,7 @@ from src.evaluation.eda_impact import (
     validate_cnn_group_invariants,
     validate_eda_comparison_table,
 )
+from src.evaluation.eda_impact import experiment as eda_impact_experiment
 from src.features.metadata import MetadataPreprocessor
 from src.training.trainer import (
     TrainConfig,
@@ -654,8 +654,8 @@ def test_end_to_end_synthetic_13_row_comparison(tmp_path: Path, monkeypatch: pyt
         meta_dim = 29 if cfg.include_metadata_interactions else 13
         return _synthetic_probs(y_v, acc_target), meta_dim
 
-    monkeypatch.setattr(eda_impact, "train_two_stage_visual_model", _fake_train)
-    monkeypatch.setattr(eda_impact, "_evaluate_cnn_checkpoint_val", _fake_eval)
+    monkeypatch.setattr(eda_impact_experiment, "train_two_stage_visual_model", _fake_train)
+    monkeypatch.setattr(eda_impact_experiment, "_evaluate_cnn_checkpoint_val", _fake_eval)
 
     result_df = run_full_eda_vs_no_eda_comparison(
         labels_csv=labels_csv,

@@ -38,9 +38,9 @@ from src.evaluation.evaluate_test import DEFAULT_TEST_LOGITS_PATH
 from src.evaluation.metrics import compute_referral_probabilities
 from src.evaluation.thresholding import (
     DEFAULT_REFERRAL_CONFIG_PATH,
-    _save_json_atomically,
     load_referral_config,
 )
+from src.io_utils import save_json_atomically
 from src.utils import format_display_path, get_logger, seed_everything
 
 logger = get_logger("src.evaluation.sample_cases")
@@ -713,7 +713,7 @@ def export_sample_cases(
         "cases": cases,
     }
     validate_sample_cases_payload(payload)
-    _save_json_atomically(payload, output_json_path)
+    save_json_atomically(payload, output_json_path)
     return payload
 
 

@@ -56,10 +56,9 @@ from src.evaluation.metrics import (
 )
 from src.evaluation.thresholding import (
     DEFAULT_REFERRAL_CONFIG_PATH,
-    _save_csv_atomically,
-    _save_json_atomically,
     load_referral_config,
 )
+from src.io_utils import save_csv_atomically, save_json_atomically
 from src.utils import ensure_dir, format_display_path, get_logger, seed_everything
 
 logger = get_logger("src.evaluation.evaluate_test")
@@ -196,7 +195,7 @@ def _save_dataframe_with_index_atomically(
     index_label: str,
 ) -> Path:
     df_with_index = df.reset_index(names=index_label)
-    return _save_csv_atomically(df_with_index, output_path)
+    return save_csv_atomically(df_with_index, output_path)
 
 
 def plot_bootstrap_ci_forest(
@@ -425,8 +424,8 @@ def evaluate_locked_test(
     cm_fig_path = figures_dir / DEFAULT_TEST_CM_FIG_NAME
     bootstrap_fig_path = figures_dir / DEFAULT_TEST_BOOTSTRAP_FIG_NAME
 
-    _save_csv_atomically(per_class_df, per_class_csv_path)
-    _save_csv_atomically(bootstrap_ci.to_dataframe(), bootstrap_csv_path)
+    save_csv_atomically(per_class_df, per_class_csv_path)
+    save_csv_atomically(bootstrap_ci.to_dataframe(), bootstrap_csv_path)
     _save_dataframe_with_index_atomically(
         confusion_matrices.counts_dataframe(),
         cm_counts_csv_path,
@@ -474,7 +473,7 @@ def evaluate_locked_test(
             tau_star=tau_star,
         )
         sensitivity_csv_path = tables_dir / DEFAULT_TEST_SENSITIVITY_CSV_NAME
-        _save_csv_atomically(duplicate_sensitivity_df, sensitivity_csv_path)
+        save_csv_atomically(duplicate_sensitivity_df, sensitivity_csv_path)
         output_paths["duplicate_sensitivity_csv"] = sensitivity_csv_path
         duplicate_sensitivity_payload = {
             "suspected_test_images": suspected_ids,
@@ -512,7 +511,7 @@ def evaluate_locked_test(
     }
     if duplicate_sensitivity_payload is not None:
         summary_payload["duplicate_sensitivity"] = duplicate_sensitivity_payload
-    _save_json_atomically(summary_payload, summary_json_path)
+    save_json_atomically(summary_payload, summary_json_path)
 
     return TestEvaluationReport(
         model_id=model_id,

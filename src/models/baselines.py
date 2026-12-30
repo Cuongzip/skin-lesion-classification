@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -35,7 +33,8 @@ from src.config import (
 )
 from src.data.leakage_check import make_train_cv_splits, verify_zero_leakage
 from src.features.metadata import DEFAULT_PREPROCESSOR_PATH, MetadataPreprocessor
-from src.utils import ensure_dir, get_logger, seed_everything
+from src.io_utils import save_csv_atomically
+from src.utils import get_logger, seed_everything
 
 logger = get_logger("src.models.baselines")
 
@@ -136,7 +135,7 @@ def _prepare_train_val_splits(
     return train_df, val_df, y_train, y_val
 
 
-def _validate_split_df_targets(split_df: pd.DataFrame) -> tuple[NDArray[np.str_], NDArray[np.int64]]:
+def validate_split_df_targets(split_df: pd.DataFrame) -> tuple[NDArray[np.str_], NDArray[np.int64]]:
     """Validate required split_df columns and extract clean image IDs and canonical int64 labels."""
     required_cols = {"image", "label"}
     missing_cols = sorted(required_cols - set(split_df.columns))
@@ -187,7 +186,7 @@ def load_split_h2_embeddings(
         if present_splits != {split}:
             raise ValueError(f"split_df contains rows outside '{split}': {sorted(present_splits)}")
 
-    expected_ids, expected_labels = _validate_split_df_targets(split_df)
+    expected_ids, expected_labels = validate_split_df_targets(split_df)
 
     from src.data.dataset import canonicalize_backbone_name
     from src.features.extract_embeddings import H2_REQUIRED_KEYS, get_embedding_cache_path, validate_h2_arrays
@@ -218,7 +217,7 @@ def load_split_h2_embeddings(
     return canonical, np.ascontiguousarray(embeddings, dtype=np.float32)
 
 
-def _align_class_probabilities(
+def align_class_probabilities(
     probs: Any,
     classes: Any,
 ) -> NDArray[np.float64]:
@@ -274,7 +273,8 @@ def compute_baseline_metrics(
     }
 
 
-def _build_embedding_normalizer(norm_mode: EmbeddingNorm) -> Any:
+def build_embedding_normalizer(norm_mode: EmbeddingNorm) -> Any:
+    """Build an L2, standard, or L2+standard normalizer for frozen image embeddings."""
     if norm_mode == "l2":
         return Normalizer(norm="l2")
     if norm_mode == "standard":
@@ -282,6 +282,11 @@ def _build_embedding_normalizer(norm_mode: EmbeddingNorm) -> Any:
     if norm_mode == "l2_standard":
         return Pipeline([("l2", Normalizer(norm="l2")), ("scaler", StandardScaler())])
     raise ValueError(f"Unsupported embedding_norm {norm_mode!r}; expected 'l2', 'standard', or 'l2_standard'.")
+
+
+_validate_split_df_targets = validate_split_df_targets
+_align_class_probabilities = align_class_probabilities
+_build_embedding_normalizer = build_embedding_normalizer
 
 
 def _build_result(
@@ -345,7 +350,7 @@ def run_dummy_baseline(
 
     clf = DummyClassifier(strategy="most_frequent", random_state=seed)
     clf.fit(dummy_x_train, y_train)
-    val_proba = _align_class_probabilities(clf.predict_proba(dummy_x_val), clf.classes_)
+    val_proba = align_class_probabilities(clf.predict_proba(dummy_x_val), clf.classes_)
     elapsed = time.perf_counter() - t0
 
     return _build_result(
@@ -426,7 +431,7 @@ def run_metadata_lightgbm_baseline(
 
     final_clf = lgb.LGBMClassifier(**{**base_params, **best_cfg})
     final_clf.fit(x_train, y_train)
-    val_proba = _align_class_probabilities(final_clf.predict_proba(x_val), final_clf.classes_)
+    val_proba = align_class_probabilities(final_clf.predict_proba(x_val), final_clf.classes_)
     elapsed = time.perf_counter() - t0
 
     best_params = {**best_cfg, "include_interactions": include_interactions}
@@ -489,7 +494,7 @@ def run_frozen_embedding_lr_baseline(
     folds = make_train_cv_splits(train_df, n_splits=cv_splits, shuffle=True, seed=seed)
     fold_matrices: list[tuple[NDArray[np.float32], NDArray[np.int64], NDArray[np.float32], NDArray[np.int64]]] = []
     for fold_tr_idx, fold_va_idx in folds:
-        fold_norm = _build_embedding_normalizer(embedding_norm)
+        fold_norm = build_embedding_normalizer(embedding_norm)
         x_emb_tr = np.asarray(fold_norm.fit_transform(emb_train[fold_tr_idx]), dtype=np.float32)
         x_emb_va = np.asarray(fold_norm.transform(emb_train[fold_va_idx]), dtype=np.float32)
         if include_metadata:
@@ -544,7 +549,7 @@ def run_frozen_embedding_lr_baseline(
         # Normalize only embedding columns so appended metadata stays in its fitted scale.
         feature_transformer = ColumnTransformer(
             transformers=[
-                ("embedding_norm", _build_embedding_normalizer(embedding_norm), slice(0, emb_dim)),
+                ("embedding_norm", build_embedding_normalizer(embedding_norm), slice(0, emb_dim)),
                 ("metadata", "passthrough", slice(emb_dim, emb_dim + meta_dim)),
             ],
             remainder="drop",
@@ -555,10 +560,10 @@ def run_frozen_embedding_lr_baseline(
     else:
         x_train = np.ascontiguousarray(emb_train, dtype=np.float32)
         x_val = np.ascontiguousarray(emb_val, dtype=np.float32)
-        estimator = Pipeline([("normalizer", _build_embedding_normalizer(embedding_norm)), ("classifier", final_clf)])
+        estimator = Pipeline([("normalizer", build_embedding_normalizer(embedding_norm)), ("classifier", final_clf)])
 
     estimator.fit(x_train, y_train)
-    val_proba = _align_class_probabilities(estimator.predict_proba(x_val), estimator.classes_)
+    val_proba = align_class_probabilities(estimator.predict_proba(x_val), estimator.classes_)
     elapsed = time.perf_counter() - t0
 
     model_name = "frozen_embedding_metadata_lr" if include_metadata else "frozen_embedding_lr"
@@ -660,27 +665,7 @@ def run_all_baselines(
     return results, results_to_dataframe(results)
 
 
-def _save_csv_atomically(df: pd.DataFrame, output_path: Path) -> Path:
-    ensure_dir(output_path.parent)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
-            dir=output_path.parent,
-            prefix=f".{output_path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            df.to_csv(handle, index=False)
-        os.replace(tmp_path, output_path)
-    except Exception:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return output_path
+_save_csv_atomically = save_csv_atomically
 
 
 def _resolve_cli_paths(
@@ -771,7 +756,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.output_csv is not None:
-        _save_csv_atomically(summary_df, args.output_csv)
+        save_csv_atomically(summary_df, args.output_csv)
         logger.info("Saved baseline summary CSV to %s", args.output_csv)
 
     display_cols = [
