@@ -307,7 +307,7 @@ def test_evaluate_roi_three_modes_locked_test_guard_and_schema(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import src.evaluation.raw_audit as raw_audit_mod
+    import src.evaluation.audits.raw_audit as raw_audit_mod
     from src.config import CLASS_TO_IDX, NUM_CLASSES
     from src.evaluation.calibration import (
         apply_temperature_scaling,
@@ -449,7 +449,7 @@ def test_evaluate_roi_three_modes_locked_test_rejects_npz_temperature_mismatch(
 ) -> None:
     from dataclasses import replace
 
-    import src.evaluation.raw_audit as raw_audit_mod
+    import src.evaluation.audits.raw_audit as raw_audit_mod
     from src.config import CLASS_TO_IDX, NUM_CLASSES
     from src.evaluation.calibration import (
         apply_temperature_scaling,

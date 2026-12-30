@@ -22,7 +22,7 @@ known-first-party = ["src", "app", "tests"]
 # Pre-existing W0.2 files fail ruff format --check; suppress import sorting rather than reformatting them.
 [tool.ruff.lint.per-file-ignores]
 "src/data/duplicate_audit.py" = ["I001"]
-"tests/test_duplicate_audit.py" = ["I001"]
+"tests/data/test_duplicate_audit.py" = ["I001"]
 
 [tool.ruff.format]
 quote-style = "double"

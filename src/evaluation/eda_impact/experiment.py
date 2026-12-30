@@ -4,15 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
-import os
-import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
@@ -22,7 +18,6 @@ from src.config import (
     CLASS_TO_IDX,
     DEFAULT_SEED,
     EXPECTED_SPLIT_COUNTS,
-    FIGURES_DIR,
     LABELS_CSV_PATH,
     LEAKY_CONTROL_PREFIX,
     MODELS_DIR,
@@ -39,24 +34,35 @@ from src.evaluation.calibration import (
     load_h4_logits_npz,
     predict_checkpoint_logits,
 )
+from src.evaluation.eda_impact.plots import (
+    CNN_2X2_BAR_SPECS as CNN_2X2_BAR_SPECS,
+)
+from src.evaluation.eda_impact.plots import (
+    CNN_2X2_CHART_GROUPS,
+    DEFAULT_EDA_COMPARISON_FIG_PATH,
+    DEFAULT_EDA_MACRO_F1_FIG_PATH,
+    compute_shared_cnn_2x2_ylim,
+    plot_cnn_2x2_metric_chart,
+)
+from src.evaluation.eda_impact.plots import (
+    Cnn2x2ChartSpec as Cnn2x2ChartSpec,
+)
 from src.evaluation.metrics import compute_per_class_metrics, compute_referral_metrics
 from src.features.metadata import MetadataPreprocessor
+from src.io_utils import save_csv_atomically, save_json_atomically
 from src.models.multimodal import FusionMode
-from src.notebook_style import OKABE_ITO_PALETTE, apply_publication_style
 from src.training.trainer import (
     EXPERIMENT_RUNS_COLUMNS,
     TrainConfig,
     TrainSummary,
     train_two_stage_visual_model,
 )
-from src.utils import ensure_dir, format_display_path, get_logger, seed_everything
+from src.utils import format_display_path, get_logger, seed_everything
 
 logger = get_logger("src.evaluation.eda_impact")
 
 DEFAULT_EDA_COMPARISON_CSV_PATH: Final[Path] = TABLES_DIR / "eda_vs_no_eda_comparison.csv"
 DEFAULT_EDA_GPU_RUNS_CSV_PATH: Final[Path] = TABLES_DIR / "eda_ctrl_gpu_runs.csv"
-DEFAULT_EDA_COMPARISON_FIG_PATH: Final[Path] = FIGURES_DIR / "eda_vs_no_eda_comparison.png"
-DEFAULT_EDA_MACRO_F1_FIG_PATH: Final[Path] = FIGURES_DIR / "eda_vs_no_eda_comparison_macro_f1.png"
 DEFAULT_REFERRAL_CONFIG_PATH: Final[Path] = MODELS_DIR / "referral_config.json"
 
 TRACK_DL_EFFB0: Final[str] = "cnn_efficientnet_b0_meta"
@@ -229,53 +235,6 @@ CONTROLLED_CNN_SPECS: Final[dict[str, ControlledCnnSpec]] = {
 }
 
 CONTROLLED_CNN_ORDER: Final[tuple[str, ...]] = ("efficientnet_b0", "resnet50", "convnext_tiny")
-
-
-@dataclass(frozen=True)
-class Cnn2x2ChartSpec:
-    """Explicit 4-bar 2x2 column mapping for one multimodal architecture on the 3x4 comparison charts."""
-
-    backbone_name: str
-    display_label: str
-    raw_default_id: str
-    raw_tuned_id: str
-    eda_default_id: str
-    eda_tuned_id: str
-
-
-CNN_2X2_CHART_GROUPS: Final[tuple[Cnn2x2ChartSpec, ...]] = (
-    Cnn2x2ChartSpec(
-        backbone_name="efficientnet_b0",
-        display_label="EfficientNet-B0 + Meta",
-        raw_default_id="dl_raw_effb0_meta_no_eda",
-        raw_tuned_id="dl_raw_effb0_meta_tuned",
-        eda_default_id="dl_eda_effb0_meta_balanced",
-        eda_tuned_id="dl_eda_effb0_meta_tuned",
-    ),
-    Cnn2x2ChartSpec(
-        backbone_name="resnet50",
-        display_label="ResNet-50 + Meta",
-        raw_default_id="dl_raw_resnet50_meta_no_eda",
-        raw_tuned_id="dl_raw_resnet50_meta_tuned",
-        eda_default_id="dl_eda_resnet50_meta_balanced",
-        eda_tuned_id="dl_eda_resnet50_meta_tuned",
-    ),
-    Cnn2x2ChartSpec(
-        backbone_name="convnext_tiny",
-        display_label="ConvNeXt-Tiny + Meta",
-        raw_default_id="dl_raw_convnext_meta_no_eda",
-        raw_tuned_id="dl_raw_convnext_meta_tuned",
-        eda_default_id="dl_eda_convnext_meta_balanced",
-        eda_tuned_id="dl_eda_convnext_meta_tuned",
-    ),
-)
-
-CNN_2X2_BAR_SPECS: Final[tuple[tuple[str, str, str, str | None], ...]] = (
-    ("raw_default_id", "Không EDA, không tinh chỉnh", "#64748B", None),
-    ("raw_tuned_id", "Không EDA, có tinh chỉnh", OKABE_ITO_PALETTE["orange"], "\\\\\\"),
-    ("eda_default_id", "Có EDA, không tinh chỉnh", OKABE_ITO_PALETTE["blue"], None),
-    ("eda_tuned_id", "Có EDA, có tinh chỉnh", OKABE_ITO_PALETTE["bluish_green"], "///"),
-)
 
 
 def _format_lr_token(lr_val: float) -> str:
@@ -886,26 +845,16 @@ def normalize_controlled_cnn_backbones(
 
 
 def _write_json_atomically(payload: Mapping[str, Any], path: Path) -> Path:
-    target = Path(path)
-    ensure_dir(target.parent)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp.json",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            json.dump(payload, handle, indent=2, sort_keys=True)
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return target
+    return save_json_atomically(
+        payload,
+        path,
+        sanitize=False,
+        sort_keys=True,
+        ensure_ascii=True,
+        allow_nan=True,
+        trailing_newline=False,
+        suffix=".tmp.json",
+    )
 
 
 def get_gpu_runs_provenance_path(runs_csv_path: Path) -> Path:
@@ -964,24 +913,7 @@ def _invalidate_completed_run_record(run_id: str, runs_csv_path: Path) -> None:
             ordered_cols = [c for c in EXPERIMENT_RUNS_COLUMNS if c in filtered.columns]
             extra_cols = [c for c in filtered.columns if c not in ordered_cols]
             filtered = filtered[[*ordered_cols, *extra_cols]]
-            tmp_path: Path | None = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    mode="w",
-                    encoding="utf-8",
-                    newline="",
-                    dir=target_csv.parent,
-                    prefix=f".{target_csv.name}.",
-                    suffix=".tmp.csv",
-                    delete=False,
-                ) as handle:
-                    tmp_path = Path(handle.name)
-                    filtered.to_csv(handle, index=False)
-                os.replace(tmp_path, target_csv)
-            except Exception:
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
-                raise
+            save_csv_atomically(filtered, target_csv, suffix=".tmp.csv")
 
     prov_path = get_gpu_runs_provenance_path(target_csv)
     if prov_path.is_file() and prov_path.stat().st_size > 0:
@@ -1998,41 +1930,11 @@ def save_comparison_csv_atomically(
     output_path: Path = DEFAULT_EDA_COMPARISON_CSV_PATH,
 ) -> Path:
     """Atomically write the 13-row multimodal EDA vs No-EDA comparison CSV."""
-    target = Path(output_path)
-    ensure_dir(target.parent)
     ordered = df[list(EDA_COMPARISON_COLUMNS)]
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp.csv",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            ordered.to_csv(handle, index=False)
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return target
+    return save_csv_atomically(ordered, output_path, suffix=".tmp.csv")
 
 
-def _compute_shared_cnn_2x2_ylim(df: pd.DataFrame) -> float:
-    """Compute a shared upper percentage axis limit (>= 75%) across Balanced Accuracy and Macro-F1."""
-    by_id = df.set_index("experiment_id")
-    values_pct: list[float] = []
-    for group in CNN_2X2_CHART_GROUPS:
-        for attr_name, _, _, _ in CNN_2X2_BAR_SPECS:
-            eid = getattr(group, attr_name)
-            values_pct.append(float(by_id.loc[eid, "val_balanced_accuracy"]) * 100.0)
-            values_pct.append(float(by_id.loc[eid, "val_macro_f1"]) * 100.0)
-    peak = max(values_pct)
-    return float(max(75.0, math.ceil((peak + 11.0) / 5.0) * 5.0))
+_compute_shared_cnn_2x2_ylim = compute_shared_cnn_2x2_ylim
 
 
 def _plot_cnn_2x2_metric_chart(
@@ -2045,79 +1947,17 @@ def _plot_cnn_2x2_metric_chart(
     dpi: int = 300,
     y_max_pct: float | None = None,
 ) -> Path:
-    """Render a standalone 300 DPI 3-model x 4-bar grouped percentage chart on val."""
-    validate_eda_comparison_table(df)
-    apply_publication_style(figure_dpi=150, savefig_dpi=max(int(dpi), 300))
-    by_id = df.set_index("experiment_id")
-
-    target = Path(output_path)
-    ensure_dir(target.parent)
-    export_dpi = max(int(dpi), 300)
-    upper_pct = _compute_shared_cnn_2x2_ylim(df) if y_max_pct is None else float(y_max_pct)
-
-    fig, ax = plt.subplots(figsize=(11.8, 5.9), dpi=export_dpi, layout="constrained")
-    try:
-        n_groups = len(CNN_2X2_CHART_GROUPS)
-        x = np.arange(n_groups, dtype=np.float64) * 1.18
-        bar_w = 0.215
-        offsets = (-1.5 * bar_w - 0.015, -0.5 * bar_w - 0.005, 0.5 * bar_w + 0.005, 1.5 * bar_w + 0.015)
-
-        for (attr_name, legend_label, color, hatch), offset in zip(CNN_2X2_BAR_SPECS, offsets, strict=True):
-            vals_pct = [float(by_id.loc[getattr(g, attr_name), metric_col]) * 100.0 for g in CNN_2X2_CHART_GROUPS]
-            bars = ax.bar(
-                x + offset,
-                vals_pct,
-                width=bar_w,
-                color=color,
-                edgecolor="#0F172A",
-                linewidth=0.75,
-                hatch=hatch,
-                label=legend_label,
-                zorder=3,
-            )
-            txt_color = (
-                "#1E293B"
-                if color == "#64748B"
-                else (
-                    "#9A5B00"
-                    if color == OKABE_ITO_PALETTE["orange"]
-                    else ("#005587" if color == OKABE_ITO_PALETTE["blue"] else "#006D5B")
-                )
-            )
-            for bar, pct_val in zip(bars, vals_pct, strict=True):
-                ax.text(
-                    bar.get_x() + bar.get_width() / 2.0,
-                    pct_val + 1.05,
-                    f"{pct_val:.2f}%",
-                    ha="center",
-                    va="bottom",
-                    fontsize=8.6,
-                    fontweight="bold",
-                    color=txt_color,
-                )
-
-        ax.set_xticks(x)
-        ax.set_xticklabels([g.display_label for g in CNN_2X2_CHART_GROUPS], fontsize=10.5, fontweight="bold")
-        ax.set_xlim(x[0] - 0.62, x[-1] + 0.62)
-        ax.set_ylim(0.0, upper_pct)
-        ax.set_ylabel(y_label_vi, fontsize=10.2)
-        ax.set_title(title_vi, fontsize=11.4, fontweight="bold", pad=44)
-        ax.legend(
-            loc="lower center",
-            bbox_to_anchor=(0.5, 1.015),
-            ncol=2,
-            frameon=False,
-            fontsize=9.2,
-            columnspacing=1.8,
-            handlelength=2.1,
-        )
-        ax.grid(axis="y", alpha=0.28, linestyle="--", zorder=1)
-        ax.set_axisbelow(True)
-        fig.savefig(target, dpi=export_dpi, bbox_inches="tight", facecolor="white")
-    finally:
-        plt.close(fig)
-
-    return target
+    """Render a validated standalone 300 DPI 3-model x 4-bar grouped percentage chart on val."""
+    return plot_cnn_2x2_metric_chart(
+        df,
+        output_path,
+        metric_col=metric_col,
+        y_label_vi=y_label_vi,
+        title_vi=title_vi,
+        dpi=dpi,
+        y_max_pct=y_max_pct,
+        validator=validate_eda_comparison_table,
+    )
 
 
 def plot_eda_vs_no_eda_comparison(

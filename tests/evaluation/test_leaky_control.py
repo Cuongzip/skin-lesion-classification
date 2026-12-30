@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 from sklearn.preprocessing import StandardScaler
 
-import src.evaluation.leaky_control as leaky_control_mod
+import src.evaluation.audits.leaky_control as leaky_control_mod
 from src.config import CLASS_NAMES, CLASS_TO_IDX, LABELS_COLUMNS, LEAKY_CONTROL_PREFIX, NUM_CLASSES, PROJECT_ROOT
 from src.data.leakage_check import LeakageAuditError
 from src.evaluation.leaky_control import (
