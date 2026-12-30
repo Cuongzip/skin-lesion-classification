@@ -99,6 +99,7 @@ class TrainConfig:
     meta_hidden_dim: int = DEFAULT_META_HIDDEN_DIM
     meta_dropout: float = DEFAULT_META_DROPOUT
     include_metadata_interactions: bool = True
+    include_age_missing: bool = True
     use_amp: bool = True
     pretrained: bool = True
     num_workers: int = 0
@@ -410,9 +411,10 @@ def train_two_stage_visual_model(
     metadata_preprocessor: MetadataPreprocessor | None = None
     if config.use_metadata:
         # Fit clinical metadata preprocessor strictly on train rows to prevent leakage.
-        metadata_preprocessor = MetadataPreprocessor(include_interactions=config.include_metadata_interactions).fit(
-            train_df
-        )
+        metadata_preprocessor = MetadataPreprocessor(
+            include_interactions=config.include_metadata_interactions,
+            include_age_missing=config.include_age_missing,
+        ).fit(train_df)
         x_meta_train = metadata_preprocessor.transform(train_df)
         x_meta_val = metadata_preprocessor.transform(val_df)
 
@@ -441,13 +443,17 @@ def train_two_stage_visual_model(
         shuffle=(train_sampler is None),
         sampler=train_sampler,
         num_workers=config.num_workers,
+        persistent_workers=(config.num_workers > 0),
+        prefetch_factor=(4 if config.num_workers > 0 else None),
         seed=config.seed,
     )
     val_loader = build_dataloader(
         val_ds,
         batch_size=max(config.batch_size, 32),
         shuffle=False,
-        num_workers=config.num_workers,
+        num_workers=min(config.num_workers, 2),
+        persistent_workers=(config.num_workers > 0),
+        prefetch_factor=(2 if config.num_workers > 0 else None),
         seed=config.seed,
     )
 
@@ -667,6 +673,8 @@ def train_two_stage_visual_model(
             params_dict["use_metadata"] = True
             params_dict["fusion_mode"] = config.fusion_mode
             params_dict["modality_dropout_p"] = config.modality_dropout_p
+            params_dict["include_metadata_interactions"] = config.include_metadata_interactions
+            params_dict["include_age_missing"] = config.include_age_missing
         params_summary = json.dumps(params_dict, sort_keys=True)
         model_label = f"{model.backbone_name}+meta_{config.fusion_mode}" if config.use_metadata else model.backbone_name
         append_experiment_run_csv(
@@ -687,6 +695,8 @@ def train_two_stage_visual_model(
             },
             csv_path=config.runs_csv_path,
         )
+
+    del train_loader, val_loader
 
     return TrainSummary(
         run_id=config.run_id,

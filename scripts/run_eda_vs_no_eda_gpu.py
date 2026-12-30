@@ -1,4 +1,4 @@
-"""CUDA GPU launcher for the extended No-EDA vs EDA -> Preprocessing -> Tuning comparison."""
+"""CUDA GPU launcher for the controlled multimodal No-EDA vs EDA 2x2 comparison."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ if str(_REPO_ROOT) not in sys.path:
 
 from src.config import (  # noqa: E402
     DEFAULT_SEED,
-    EMBEDDINGS_DIR,
     EXPECTED_SPLIT_COUNTS,
     LABELS_CSV_PATH,
     MODELS_DIR,
@@ -59,7 +58,7 @@ SUMMARY_DISPLAY_COLUMNS: Final[tuple[str, ...]] = (
 
 
 def verify_eda_comparison_csv(csv_path: Path = DEFAULT_EDA_COMPARISON_CSV_PATH) -> pd.DataFrame:
-    """Verify eda_vs_no_eda_comparison.csv satisfies the canonical 26-row schema and all 2x2 protocol invariants."""
+    """Verify eda_vs_no_eda_comparison.csv satisfies the canonical 13-row multimodal 2x2 schema."""
     target = Path(csv_path)
     if not target.is_file():
         raise FileNotFoundError(f"Missing EDA comparison CSV at {target}")
@@ -72,13 +71,12 @@ def verify_eda_comparison_csv(csv_path: Path = DEFAULT_EDA_COMPARISON_CSV_PATH) 
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments for the resumable GPU EDA vs No-EDA comparison runner."""
+    """Parse CLI arguments for the resumable GPU multimodal EDA vs No-EDA comparison runner."""
     parser = argparse.ArgumentParser(
-        description="Run controlled No-EDA vs EDA vs EDA + Tuning comparison strictly on val."
+        description="Run controlled multimodal No-EDA vs EDA 2x2 comparison strictly on val."
     )
     parser.add_argument("--labels-csv", type=Path, default=LABELS_CSV_PATH)
     parser.add_argument("--raw-dir", type=Path, default=RAW_DATA_DIR)
-    parser.add_argument("--embeddings-dir", type=Path, default=EMBEDDINGS_DIR)
     parser.add_argument("--checkpoint-dir", type=Path, default=MODELS_DIR)
     parser.add_argument("--val-logits", type=Path, default=DEFAULT_VAL_LOGITS_PATH)
     parser.add_argument("--calibration-temp", type=Path, default=DEFAULT_CALIBRATION_TEMP_PATH)
@@ -92,7 +90,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         nargs="+",
         choices=list(CONTROLLED_CNN_ORDER),
         default=list(CONTROLLED_CNN_ORDER),
-        help="Controlled CNN backbones to execute or resume sequentially.",
+        help="Controlled multimodal backbones to execute or resume sequentially.",
     )
     parser.add_argument(
         "--only-cnn-run",
@@ -116,12 +114,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--no-resume",
         action="store_true",
-        help="Retrain every CNN config from scratch instead of reusing protocol-verified checkpoints.",
-    )
-    parser.add_argument(
-        "--recompute-cpu",
-        action="store_true",
-        help="Recompute all CPU tabular/frozen rows even when verified rows already exist in output CSV.",
+        help="Retrain every multimodal config from scratch instead of reusing protocol-verified checkpoints.",
     )
     parser.add_argument(
         "--allow-cpu",
@@ -137,7 +130,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Validate CLI mode/backbones, guard CUDA, execute controlled experiments on val, and verify fresh outputs."""
+    """Validate CLI mode/backbones, guard CUDA, execute controlled multimodal experiments on val, and verify outputs."""
     args = parse_args(argv)
     # Fail fast on subsets/duplicates before CUDA checks, file I/O, or training.
     normalized_backbones = normalize_controlled_cnn_backbones(
@@ -183,14 +176,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             summary_df = pd.DataFrame(rows)
             cols = [c for c in SUMMARY_DISPLAY_COLUMNS if c in summary_df.columns]
-            print(f"Completed controlled CNN group {bb}:")
+            print(f"Completed controlled multimodal group {bb}:")
             print(summary_df[cols].to_string(index=False))
         return 0
 
     result_df = run_full_eda_vs_no_eda_comparison(
         labels_csv=args.labels_csv,
         raw_dir=args.raw_dir,
-        embeddings_dir=args.embeddings_dir,
         checkpoint_dir=args.checkpoint_dir,
         val_logits_path=args.val_logits,
         calibration_temp_path=args.calibration_temp,
@@ -205,7 +197,6 @@ def main(argv: list[str] | None = None) -> int:
         pretrained=True,
         use_amp=(device.type == "cuda"),
         resume=resume,
-        recompute_cpu=bool(args.recompute_cpu),
         cnn_backbones=normalized_backbones,
         batch_size_overrides=batch_overrides,
         expected_splits=expected_splits,
@@ -233,7 +224,8 @@ def main(argv: list[str] | None = None) -> int:
         raise FileNotFoundError(f"Expected Macro-F1 figure at {effective_macro_f1_figure_path}")
 
     print(
-        f"Verified {len(verified_df)}-row EDA vs No-EDA comparison table ({format_display_path(effective_output_csv)}):"
+        f"Verified {len(verified_df)}-row multimodal EDA vs No-EDA comparison table "
+        f"({format_display_path(effective_output_csv)}):"
     )
     print(verified_df[list(SUMMARY_DISPLAY_COLUMNS)].to_string(index=False))
     return 0
