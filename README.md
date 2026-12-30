@@ -188,9 +188,9 @@ Giới hạn và yêu cầu vận hành của ứng dụng demo:
 Các lệnh khớp cấu hình kiểm tra tự động trong `.github/workflows/ci.yml`:
 
 ```powershell
-ruff check src tests app/streamlit_app.py scripts
-ruff format --check src tests app/streamlit_app.py scripts
-mypy src app/streamlit_app.py scripts
+ruff check src tests app scripts
+ruff format --check src tests app scripts
+mypy src app scripts
 pytest -m "not slow"
 ```
 
