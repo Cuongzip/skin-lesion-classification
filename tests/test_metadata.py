@@ -236,3 +236,59 @@ def test_joblib_save_load_round_trip_and_unfitted_errors(tmp_path: Path) -> None
 
     with pytest.raises(FileNotFoundError):
         MetadataPreprocessor.load(tmp_path / "does_not_exist.joblib")
+
+
+def test_minimal_13dim_vs_eda_29dim_metadata_modes() -> None:
+    sites = (
+        "anterior torso",
+        "head/neck",
+        "lateral torso",
+        "lower extremity",
+        "oral/genital",
+        "palms/soles",
+        "posterior torso",
+        "upper extremity",
+    )
+    rows = []
+    for idx, site in enumerate(sites):
+        rows.append(
+            {
+                "image": f"ISIC_90{idx:02d}",
+                "label": config.CLASS_NAMES[idx % len(config.CLASS_NAMES)],
+                "split": "train",
+                "image_path": f"images/train/NV/ISIC_90{idx:02d}.jpg",
+                "mask_path": f"masks/train/NV/ISIC_90{idx:02d}.png",
+                "lesion_id": f"LES_90{idx:02d}",
+                "age_approx": float(20 + idx * 8) if idx > 0 else np.nan,
+                "sex": "female" if idx % 2 == 0 else "male",
+                "anatom_site_general": site,
+            }
+        )
+    train_df = pd.DataFrame(rows, columns=list(config.LABELS_COLUMNS))
+
+    prep_min = MetadataPreprocessor(include_interactions=False, include_age_missing=False).fit(train_df)
+    prep_eda = MetadataPreprocessor(include_interactions=True, include_age_missing=True).fit(train_df)
+
+    # 1 age_scaled + 3 sex (female/male/unknown) + 9 sites (8 + unknown) = 13 features.
+    assert prep_min.n_features_out_ == 13
+    min_names = prep_min.get_feature_names_out()
+    assert "age_missing" not in min_names
+    assert not any(name.startswith(("age_bin_", "age_x_")) for name in min_names)
+    assert "is_sun_exposed_site" not in min_names
+
+    # Full EDA mode adds age_missing (1) + age_bin (4) + is_sun_exposed_site (1) + age_x_site (9) + age_x_sun (1) = 29.
+    assert prep_eda.n_features_out_ == 29
+    x_min = prep_min.transform(train_df)
+    x_eda = prep_eda.transform(train_df)
+    assert x_min.shape == (len(train_df), 13)
+    assert x_eda.shape == (len(train_df), 29)
+    assert np.isfinite(x_min).all() and np.isfinite(x_eda).all()
+
+    prep_from_labels = fit_metadata_preprocessor_from_labels(
+        train_df,
+        include_interactions=False,
+        include_age_missing=False,
+        expected_splits=None,
+    )
+    assert prep_from_labels.n_features_out_ == 13
+    np.testing.assert_array_equal(prep_from_labels.transform(train_df), x_min)

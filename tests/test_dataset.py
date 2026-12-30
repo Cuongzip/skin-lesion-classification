@@ -559,6 +559,39 @@ def test_build_dataloader_enforces_eval_guards_and_supports_train_sampler(
     assert tuple(batch["image"].shape) == (2, 3, 224, 224)
 
 
+def test_build_dataloader_persistent_workers_and_prefetch_factor_guards(tmp_path: Path) -> None:
+    raw_dir, df = _create_synthetic_dataset(tmp_path / "raw")
+    train_df = df.loc[df["split"] == "train"].reset_index(drop=True)
+    train_ds = ISICDataset(train_df, split="train", raw_dir=raw_dir, aug_level="none")
+
+    # Safe no-op when num_workers == 0 (PyTorch forbids non-default values with 0 workers).
+    loader_zero = build_dataloader(
+        train_ds,
+        batch_size=1,
+        num_workers=0,
+        persistent_workers=True,
+        prefetch_factor=4,
+        seed=42,
+    )
+    assert loader_zero.persistent_workers is False
+    assert loader_zero.prefetch_factor is None
+
+    loader_one = build_dataloader(
+        train_ds,
+        batch_size=1,
+        num_workers=1,
+        persistent_workers=True,
+        prefetch_factor=4,
+        seed=42,
+    )
+    assert loader_one.persistent_workers is True
+    assert loader_one.prefetch_factor == 4
+    del loader_one
+
+    with pytest.raises(ValueError, match="prefetch_factor must be >= 1"):
+        build_dataloader(train_ds, batch_size=1, num_workers=1, prefetch_factor=0)
+
+
 def test_load_split_dataframe_enforces_zero_leakage(tmp_path: Path) -> None:
     clean_dir, _ = _create_synthetic_dataset(tmp_path / "clean")
     train_df = load_split_dataframe(

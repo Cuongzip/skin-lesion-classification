@@ -1,4 +1,4 @@
-"""Controlled validation-only comparison: No-EDA (Raw -> Model) vs EDA -> Preprocessing -> Tuning."""
+"""Controlled validation-only 2x2 comparison: No-EDA vs EDA on 3 multimodal (Image + Metadata) models."""
 
 from __future__ import annotations
 
@@ -7,43 +7,30 @@ import json
 import math
 import os
 import tempfile
-import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
 
-import lightgbm as lgb
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
 from numpy.typing import NDArray
-from sklearn.compose import ColumnTransformer
-from sklearn.dummy import DummyClassifier
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import balanced_accuracy_score
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import Normalizer, OrdinalEncoder
 
 from src.config import (
     CLASS_TO_IDX,
-    CLINICAL_METADATA_COLUMNS,
     DEFAULT_SEED,
-    EMBEDDINGS_DIR,
-    EXPECTED_CLASS_COUNTS,
     EXPECTED_SPLIT_COUNTS,
     FIGURES_DIR,
     LABELS_CSV_PATH,
     LEAKY_CONTROL_PREFIX,
     MODELS_DIR,
-    NUM_CLASSES,
     RAW_DATA_DIR,
     TABLES_DIR,
 )
 from src.data.dataset import canonicalize_backbone_name
-from src.data.leakage_check import assign_cluster_ids, load_verified_labels, make_train_cv_splits, verify_zero_leakage
+from src.data.leakage_check import assign_cluster_ids, load_verified_labels, verify_zero_leakage
 from src.evaluation.calibration import (
     DEFAULT_CALIBRATION_TEMP_PATH,
     DEFAULT_VAL_LOGITS_PATH,
@@ -54,12 +41,7 @@ from src.evaluation.calibration import (
 )
 from src.evaluation.metrics import compute_per_class_metrics, compute_referral_metrics
 from src.features.metadata import MetadataPreprocessor
-from src.models.baselines import (
-    DEFAULT_BACKBONE,
-    DEFAULT_LGBM_PARAM_GRID,
-    DEFAULT_LR_C_GRID,
-    load_split_h2_embeddings,
-)
+from src.models.multimodal import FusionMode
 from src.notebook_style import OKABE_ITO_PALETTE, apply_publication_style
 from src.training.trainer import (
     EXPERIMENT_RUNS_COLUMNS,
@@ -77,95 +59,31 @@ DEFAULT_EDA_COMPARISON_FIG_PATH: Final[Path] = FIGURES_DIR / "eda_vs_no_eda_comp
 DEFAULT_EDA_MACRO_F1_FIG_PATH: Final[Path] = FIGURES_DIR / "eda_vs_no_eda_comparison_macro_f1.png"
 DEFAULT_REFERRAL_CONFIG_PATH: Final[Path] = MODELS_DIR / "referral_config.json"
 
-TRACK_REFERENCE: Final[str] = "reference_baseline"
-TRACK_TABULAR: Final[str] = "tabular_metadata"
-TRACK_FROZEN: Final[str] = "frozen_embeddings"
-TRACK_FROZEN_MULTIMODAL: Final[str] = "frozen_multimodal_fe4"
-TRACK_DL_EFFB0: Final[str] = "cnn_efficientnet_b0"
-TRACK_DL_RESNET50: Final[str] = "cnn_resnet50"
-TRACK_DL_CONVNEXT: Final[str] = "cnn_convnext_tiny"
+TRACK_DL_EFFB0: Final[str] = "cnn_efficientnet_b0_meta"
+TRACK_DL_RESNET50: Final[str] = "cnn_resnet50_meta"
+TRACK_DL_CONVNEXT: Final[str] = "cnn_convnext_tiny_meta"
 TRACK_ENSEMBLE_REF: Final[str] = "ensemble_reference"
-# Preserve legacy constant alias for existing callers and tests.
-TRACK_DL: Final[str] = TRACK_DL_EFFB0
 
 TRACK_RAW_BASELINES: Final[dict[str, str]] = {
-    TRACK_TABULAR: "tabular_raw_default",
-    TRACK_FROZEN: "frozen_raw_default",
-    TRACK_FROZEN_MULTIMODAL: "frozen_raw_multimodal_default",
-    TRACK_DL_EFFB0: "dl_raw_effb0_no_eda",
-    TRACK_DL_RESNET50: "dl_raw_resnet50_no_eda",
-    TRACK_DL_CONVNEXT: "dl_raw_convnext_no_eda",
-    TRACK_ENSEMBLE_REF: "dl_raw_effb0_no_eda",
+    TRACK_DL_EFFB0: "dl_raw_effb0_meta_no_eda",
+    TRACK_DL_RESNET50: "dl_raw_resnet50_meta_no_eda",
+    TRACK_DL_CONVNEXT: "dl_raw_convnext_meta_no_eda",
+    TRACK_ENSEMBLE_REF: "dl_raw_effb0_meta_no_eda",
 }
 
-LEGACY_13_EDA_COMPARISON_IDS: Final[tuple[str, ...]] = (
-    "tabular_raw_default",
-    "tabular_raw_tuned",
-    "tabular_eda_default",
-    "tabular_eda_tuned",
-    "frozen_raw_default",
-    "frozen_raw_tuned",
-    "frozen_eda_default",
-    "frozen_eda_tuned",
-    "frozen_eda_multimodal_tuned",
-    "dl_raw_effb0_no_eda",
-    "dl_eda_effb0_aug_2stage_unweighted",
-    "dl_eda_effb0_aug_2stage_balanced",
-    "dl_eda_full_pipeline_tuned_ensemble",
-)
-
-LEGACY_23_EDA_COMPARISON_IDS: Final[tuple[str, ...]] = (
-    "dummy_most_frequent",
-    "tabular_raw_default",
-    "tabular_raw_tuned",
-    "tabular_eda_default",
-    "tabular_eda_tuned",
-    "frozen_raw_default",
-    "frozen_raw_tuned",
-    "frozen_eda_default",
-    "frozen_eda_tuned",
-    "frozen_raw_multimodal_default",
-    "frozen_eda_multimodal_default",
-    "frozen_eda_multimodal_tuned",
-    "dl_raw_effb0_no_eda",
-    "dl_eda_effb0_aug_2stage_unweighted",
-    "dl_eda_effb0_aug_2stage_balanced",
-    "dl_eda_effb0_tuned",
-    "dl_raw_resnet50_no_eda",
-    "dl_eda_resnet50_balanced",
-    "dl_eda_resnet50_tuned",
-    "dl_raw_convnext_no_eda",
-    "dl_eda_convnext_balanced",
-    "dl_eda_convnext_tuned",
-    "dl_eda_full_pipeline_tuned_ensemble",
-)
-
 EXPECTED_EDA_COMPARISON_IDS: Final[tuple[str, ...]] = (
-    "dummy_most_frequent",
-    "tabular_raw_default",
-    "tabular_raw_tuned",
-    "tabular_eda_default",
-    "tabular_eda_tuned",
-    "frozen_raw_default",
-    "frozen_raw_tuned",
-    "frozen_eda_default",
-    "frozen_eda_tuned",
-    "frozen_raw_multimodal_default",
-    "frozen_eda_multimodal_default",
-    "frozen_eda_multimodal_tuned",
-    "dl_raw_effb0_no_eda",
-    "dl_raw_effb0_tuned",
-    "dl_eda_effb0_aug_2stage_unweighted",
-    "dl_eda_effb0_aug_2stage_balanced",
-    "dl_eda_effb0_tuned",
-    "dl_raw_resnet50_no_eda",
-    "dl_raw_resnet50_tuned",
-    "dl_eda_resnet50_balanced",
-    "dl_eda_resnet50_tuned",
-    "dl_raw_convnext_no_eda",
-    "dl_raw_convnext_tuned",
-    "dl_eda_convnext_balanced",
-    "dl_eda_convnext_tuned",
+    "dl_raw_effb0_meta_no_eda",
+    "dl_raw_effb0_meta_tuned",
+    "dl_eda_effb0_meta_balanced",
+    "dl_eda_effb0_meta_tuned",
+    "dl_raw_resnet50_meta_no_eda",
+    "dl_raw_resnet50_meta_tuned",
+    "dl_eda_resnet50_meta_balanced",
+    "dl_eda_resnet50_meta_tuned",
+    "dl_raw_convnext_meta_no_eda",
+    "dl_raw_convnext_meta_tuned",
+    "dl_eda_convnext_meta_balanced",
+    "dl_eda_convnext_meta_tuned",
     "dl_eda_full_pipeline_tuned_ensemble",
 )
 
@@ -210,15 +128,7 @@ EDA_COMPARISON_COLUMNS: Final[tuple[str, ...]] = (
     "source_origin",
 )
 
-DEFAULT_LGBM_UNTUNED_PARAMS: Final[dict[str, Any]] = {
-    "learning_rate": 0.1,
-    "num_leaves": 31,
-    "n_estimators": 100,
-    "min_child_samples": 20,
-}
-
 CONTROLLED_DL_SHARED_HPARAMS: Final[dict[str, Any]] = {
-    "backbone_name": "efficientnet_b0",
     "batch_size": 32,
     "effective_batch_size": 32,
     "total_epochs": 8,
@@ -230,38 +140,37 @@ CONTROLLED_DL_SHARED_HPARAMS: Final[dict[str, Any]] = {
     "drop_path_rate": 0.1,
     "sampler_power": 0.5,
     "use_amp": True,
-    "use_metadata": False,
+    "use_metadata": True,
 }
 
-# Pre-specified backbone LR tuning grid matching PLAN.md (default 1e-4 first for deterministic tie-breaking).
+# Default 1e-4 comes first for deterministic tie-breaking in select_best_tuning_trial.
 CONTROLLED_CNN_TUNE_LR_GRID: Final[tuple[float, ...]] = (1e-4, 5e-5, 3e-4)
 
 CONTROLLED_DL_CHECKPOINT_NAMES: Final[dict[str, str]] = {
-    "dl_raw_effb0_no_eda": "eda_ctrl_effb0_raw.pt",
-    "dl_raw_effb0_tune_lr5e5": "eda_ctrl_effb0_raw_tune_lr5e5.pt",
-    "dl_raw_effb0_tune_lr3e4": "eda_ctrl_effb0_raw_tune_lr3e4.pt",
-    "dl_eda_effb0_aug_2stage_unweighted": "eda_ctrl_effb0_aug_unweighted.pt",
-    "dl_eda_effb0_aug_2stage_balanced": "eda_ctrl_effb0_eda_balanced.pt",
-    "dl_eda_effb0_tune_lr5e5": "eda_ctrl_effb0_tune_lr5e5.pt",
-    "dl_eda_effb0_tune_lr3e4": "eda_ctrl_effb0_tune_lr3e4.pt",
-    "dl_raw_resnet50_no_eda": "eda_ctrl_resnet50_raw.pt",
-    "dl_raw_resnet50_tune_lr5e5": "eda_ctrl_resnet50_raw_tune_lr5e5.pt",
-    "dl_raw_resnet50_tune_lr3e4": "eda_ctrl_resnet50_raw_tune_lr3e4.pt",
-    "dl_eda_resnet50_balanced": "eda_ctrl_resnet50_eda_balanced.pt",
-    "dl_eda_resnet50_tune_lr5e5": "eda_ctrl_resnet50_tune_lr5e5.pt",
-    "dl_eda_resnet50_tune_lr3e4": "eda_ctrl_resnet50_tune_lr3e4.pt",
-    "dl_raw_convnext_no_eda": "eda_ctrl_convnext_raw.pt",
-    "dl_raw_convnext_tune_lr5e5": "eda_ctrl_convnext_raw_tune_lr5e5.pt",
-    "dl_raw_convnext_tune_lr3e4": "eda_ctrl_convnext_raw_tune_lr3e4.pt",
-    "dl_eda_convnext_balanced": "eda_ctrl_convnext_eda_balanced.pt",
-    "dl_eda_convnext_tune_lr5e5": "eda_ctrl_convnext_tune_lr5e5.pt",
-    "dl_eda_convnext_tune_lr3e4": "eda_ctrl_convnext_tune_lr3e4.pt",
+    "dl_raw_effb0_meta_no_eda": "eda_ctrl_mm_effb0_raw.pt",
+    "dl_raw_effb0_meta_tune_lr5e5": "eda_ctrl_mm_effb0_raw_tune_lr5e5.pt",
+    "dl_raw_effb0_meta_tune_lr3e4": "eda_ctrl_mm_effb0_raw_tune_lr3e4.pt",
+    "dl_eda_effb0_meta_balanced": "eda_ctrl_mm_effb0_eda_balanced.pt",
+    "dl_eda_effb0_meta_tune_lr5e5": "eda_ctrl_mm_effb0_tune_lr5e5.pt",
+    "dl_eda_effb0_meta_tune_lr3e4": "eda_ctrl_mm_effb0_tune_lr3e4.pt",
+    "dl_raw_resnet50_meta_no_eda": "eda_ctrl_mm_resnet50_raw.pt",
+    "dl_raw_resnet50_meta_tune_lr5e5": "eda_ctrl_mm_resnet50_raw_tune_lr5e5.pt",
+    "dl_raw_resnet50_meta_tune_lr3e4": "eda_ctrl_mm_resnet50_raw_tune_lr3e4.pt",
+    "dl_eda_resnet50_meta_balanced": "eda_ctrl_mm_resnet50_eda_balanced.pt",
+    "dl_eda_resnet50_meta_tune_lr5e5": "eda_ctrl_mm_resnet50_tune_lr5e5.pt",
+    "dl_eda_resnet50_meta_tune_lr3e4": "eda_ctrl_mm_resnet50_tune_lr3e4.pt",
+    "dl_raw_convnext_meta_no_eda": "eda_ctrl_mm_convnext_raw.pt",
+    "dl_raw_convnext_meta_tune_lr5e5": "eda_ctrl_mm_convnext_raw_tune_lr5e5.pt",
+    "dl_raw_convnext_meta_tune_lr3e4": "eda_ctrl_mm_convnext_raw_tune_lr3e4.pt",
+    "dl_eda_convnext_meta_balanced": "eda_ctrl_mm_convnext_eda_balanced.pt",
+    "dl_eda_convnext_meta_tune_lr5e5": "eda_ctrl_mm_convnext_tune_lr5e5.pt",
+    "dl_eda_convnext_meta_tune_lr3e4": "eda_ctrl_mm_convnext_tune_lr3e4.pt",
 }
 
 
 @dataclass(frozen=True)
 class ControlledCnnSpec:
-    """Controlled single-backbone visual 2x2 protocol shared across Raw/EDA and Untuned/Tuned."""
+    """Controlled multimodal (Image + Metadata) 2x2 protocol shared across Raw/EDA and Untuned/Tuned."""
 
     backbone_name: str
     display_name: str
@@ -273,7 +182,6 @@ class ControlledCnnSpec:
     raw_tuned_run_id: str
     eda_run_id: str
     tuned_run_id: str
-    intermediate_run_id: str | None = None
 
     @property
     def effective_batch_size(self) -> int:
@@ -284,40 +192,39 @@ class ControlledCnnSpec:
 CONTROLLED_CNN_SPECS: Final[dict[str, ControlledCnnSpec]] = {
     "efficientnet_b0": ControlledCnnSpec(
         backbone_name="efficientnet_b0",
-        display_name="EfficientNet-B0",
+        display_name="EfficientNet-B0 + Meta",
         track=TRACK_DL_EFFB0,
-        model_group="efficientnet_b0",
+        model_group="efficientnet_b0_meta",
         batch_size=32,
         grad_accum_steps=1,
-        raw_run_id="dl_raw_effb0_no_eda",
-        raw_tuned_run_id="dl_raw_effb0_tuned",
-        intermediate_run_id="dl_eda_effb0_aug_2stage_unweighted",
-        eda_run_id="dl_eda_effb0_aug_2stage_balanced",
-        tuned_run_id="dl_eda_effb0_tuned",
+        raw_run_id="dl_raw_effb0_meta_no_eda",
+        raw_tuned_run_id="dl_raw_effb0_meta_tuned",
+        eda_run_id="dl_eda_effb0_meta_balanced",
+        tuned_run_id="dl_eda_effb0_meta_tuned",
     ),
     "resnet50": ControlledCnnSpec(
         backbone_name="resnet50",
-        display_name="ResNet-50",
+        display_name="ResNet-50 + Meta",
         track=TRACK_DL_RESNET50,
-        model_group="resnet50",
+        model_group="resnet50_meta",
         batch_size=16,
         grad_accum_steps=2,
-        raw_run_id="dl_raw_resnet50_no_eda",
-        raw_tuned_run_id="dl_raw_resnet50_tuned",
-        eda_run_id="dl_eda_resnet50_balanced",
-        tuned_run_id="dl_eda_resnet50_tuned",
+        raw_run_id="dl_raw_resnet50_meta_no_eda",
+        raw_tuned_run_id="dl_raw_resnet50_meta_tuned",
+        eda_run_id="dl_eda_resnet50_meta_balanced",
+        tuned_run_id="dl_eda_resnet50_meta_tuned",
     ),
     "convnext_tiny": ControlledCnnSpec(
         backbone_name="convnext_tiny",
-        display_name="ConvNeXt-Tiny",
+        display_name="ConvNeXt-Tiny + Meta",
         track=TRACK_DL_CONVNEXT,
-        model_group="convnext_tiny",
+        model_group="convnext_tiny_meta",
         batch_size=16,
         grad_accum_steps=2,
-        raw_run_id="dl_raw_convnext_no_eda",
-        raw_tuned_run_id="dl_raw_convnext_tuned",
-        eda_run_id="dl_eda_convnext_balanced",
-        tuned_run_id="dl_eda_convnext_tuned",
+        raw_run_id="dl_raw_convnext_meta_no_eda",
+        raw_tuned_run_id="dl_raw_convnext_meta_tuned",
+        eda_run_id="dl_eda_convnext_meta_balanced",
+        tuned_run_id="dl_eda_convnext_meta_tuned",
     ),
 }
 
@@ -326,7 +233,7 @@ CONTROLLED_CNN_ORDER: Final[tuple[str, ...]] = ("efficientnet_b0", "resnet50", "
 
 @dataclass(frozen=True)
 class Cnn2x2ChartSpec:
-    """Explicit 4-bar 2x2 column mapping for one CNN architecture on the 3x4 comparison charts."""
+    """Explicit 4-bar 2x2 column mapping for one multimodal architecture on the 3x4 comparison charts."""
 
     backbone_name: str
     display_label: str
@@ -339,27 +246,27 @@ class Cnn2x2ChartSpec:
 CNN_2X2_CHART_GROUPS: Final[tuple[Cnn2x2ChartSpec, ...]] = (
     Cnn2x2ChartSpec(
         backbone_name="efficientnet_b0",
-        display_label="EfficientNet-B0",
-        raw_default_id="dl_raw_effb0_no_eda",
-        raw_tuned_id="dl_raw_effb0_tuned",
-        eda_default_id="dl_eda_effb0_aug_2stage_balanced",
-        eda_tuned_id="dl_eda_effb0_tuned",
+        display_label="EfficientNet-B0 + Meta",
+        raw_default_id="dl_raw_effb0_meta_no_eda",
+        raw_tuned_id="dl_raw_effb0_meta_tuned",
+        eda_default_id="dl_eda_effb0_meta_balanced",
+        eda_tuned_id="dl_eda_effb0_meta_tuned",
     ),
     Cnn2x2ChartSpec(
         backbone_name="resnet50",
-        display_label="ResNet-50",
-        raw_default_id="dl_raw_resnet50_no_eda",
-        raw_tuned_id="dl_raw_resnet50_tuned",
-        eda_default_id="dl_eda_resnet50_balanced",
-        eda_tuned_id="dl_eda_resnet50_tuned",
+        display_label="ResNet-50 + Meta",
+        raw_default_id="dl_raw_resnet50_meta_no_eda",
+        raw_tuned_id="dl_raw_resnet50_meta_tuned",
+        eda_default_id="dl_eda_resnet50_meta_balanced",
+        eda_tuned_id="dl_eda_resnet50_meta_tuned",
     ),
     Cnn2x2ChartSpec(
         backbone_name="convnext_tiny",
-        display_label="ConvNeXt-Tiny",
-        raw_default_id="dl_raw_convnext_no_eda",
-        raw_tuned_id="dl_raw_convnext_tuned",
-        eda_default_id="dl_eda_convnext_balanced",
-        eda_tuned_id="dl_eda_convnext_tuned",
+        display_label="ConvNeXt-Tiny + Meta",
+        raw_default_id="dl_raw_convnext_meta_no_eda",
+        raw_tuned_id="dl_raw_convnext_meta_tuned",
+        eda_default_id="dl_eda_convnext_meta_balanced",
+        eda_tuned_id="dl_eda_convnext_meta_tuned",
     ),
 )
 
@@ -368,87 +275,6 @@ CNN_2X2_BAR_SPECS: Final[tuple[tuple[str, str, str, str | None], ...]] = (
     ("raw_tuned_id", "Không EDA, có tinh chỉnh", OKABE_ITO_PALETTE["orange"], "\\\\\\"),
     ("eda_default_id", "Có EDA, không tinh chỉnh", OKABE_ITO_PALETTE["blue"], None),
     ("eda_tuned_id", "Có EDA, có tinh chỉnh", OKABE_ITO_PALETTE["bluish_green"], "///"),
-)
-
-
-@dataclass(frozen=True)
-class MainChartGroupSpec:
-    """Explicit 3-bar column mapping for one model family on the main grouped bar chart."""
-
-    group_key: str
-    display_label_vi: str
-    no_eda_id: str
-    eda_id: str
-    eda_tuned_id: str
-    expected_backbone: str | None = None
-    is_cnn: bool = False
-    is_multimodal_fe4: bool = False
-
-
-MAIN_CHART_GROUPS: Final[tuple[MainChartGroupSpec, ...]] = (
-    MainChartGroupSpec(
-        group_key="lightgbm_metadata",
-        display_label_vi="LightGBM\n(siêu dữ liệu)",
-        no_eda_id="tabular_raw_default",
-        eda_id="tabular_eda_default",
-        eda_tuned_id="tabular_eda_tuned",
-    ),
-    MainChartGroupSpec(
-        group_key="mobilenetv3_frozen_lr",
-        display_label_vi="MobileNetV3-Large\nđóng băng + Logistic\nRegression (chỉ ảnh)",
-        no_eda_id="frozen_raw_default",
-        eda_id="frozen_eda_default",
-        eda_tuned_id="frozen_eda_tuned",
-        expected_backbone=DEFAULT_BACKBONE,
-    ),
-    MainChartGroupSpec(
-        group_key="mobilenetv3_metadata_fe4_lr",
-        display_label_vi="MobileNetV3-Large\n+ siêu dữ liệu + Logistic\nRegression (FE-4)",
-        no_eda_id="frozen_raw_multimodal_default",
-        eda_id="frozen_eda_multimodal_default",
-        eda_tuned_id="frozen_eda_multimodal_tuned",
-        expected_backbone=DEFAULT_BACKBONE,
-        is_multimodal_fe4=True,
-    ),
-    MainChartGroupSpec(
-        group_key="efficientnet_b0",
-        display_label_vi="EfficientNet-B0\n(chỉ ảnh)",
-        no_eda_id="dl_raw_effb0_no_eda",
-        eda_id="dl_eda_effb0_aug_2stage_balanced",
-        eda_tuned_id="dl_eda_effb0_tuned",
-        expected_backbone="efficientnet_b0",
-        is_cnn=True,
-    ),
-    MainChartGroupSpec(
-        group_key="resnet50",
-        display_label_vi="ResNet-50\n(chỉ ảnh)",
-        no_eda_id="dl_raw_resnet50_no_eda",
-        eda_id="dl_eda_resnet50_balanced",
-        eda_tuned_id="dl_eda_resnet50_tuned",
-        expected_backbone="resnet50",
-        is_cnn=True,
-    ),
-    MainChartGroupSpec(
-        group_key="convnext_tiny",
-        display_label_vi="ConvNeXt-Tiny\n(chỉ ảnh)",
-        no_eda_id="dl_raw_convnext_no_eda",
-        eda_id="dl_eda_convnext_balanced",
-        eda_tuned_id="dl_eda_convnext_tuned",
-        expected_backbone="convnext_tiny",
-        is_cnn=True,
-    ),
-)
-
-AUXILIARY_RAW_TUNED_PAIRS: Final[tuple[tuple[str, str, str], ...]] = (
-    ("LightGBM\n(siêu dữ liệu)", "tabular_raw_default", "tabular_raw_tuned"),
-    ("MobileNetV3-Large\nđóng băng + LR", "frozen_raw_default", "frozen_raw_tuned"),
-)
-
-AUXILIARY_LADDER_AND_ENSEMBLE_IDS: Final[tuple[tuple[str, str], ...]] = (
-    ("dl_raw_effb0_no_eda", "EfficientNet-B0\nKhông EDA"),
-    ("dl_eda_effb0_aug_2stage_unweighted", "EfficientNet-B0\n+Aug & 2 giai đoạn\n(chưa cân bằng)"),
-    ("dl_eda_effb0_aug_2stage_balanced", "EfficientNet-B0\n+WeightedSampler\n(Có EDA)"),
-    ("dl_eda_full_pipeline_tuned_ensemble", "Tổ hợp 3 thế hệ\n+ siêu dữ liệu\n+ TTA 4x + T*"),
 )
 
 
@@ -478,7 +304,7 @@ def _tune_trial_run_id(
         "convnext_tiny": "convnext",
     }
     branch_tag = "raw" if branch == "raw" else "eda"
-    return f"dl_{branch_tag}_{prefix_map[spec.backbone_name]}_tune_lr{_format_lr_token(lr_backbone)}"
+    return f"dl_{branch_tag}_{prefix_map[spec.backbone_name]}_meta_tune_lr{_format_lr_token(lr_backbone)}"
 
 
 def _tune_trial_checkpoint_name(
@@ -496,90 +322,7 @@ def _tune_trial_checkpoint_name(
         "convnext_tiny": "convnext",
     }
     branch_suffix = "raw_tune" if branch == "raw" else "tune"
-    return f"eda_ctrl_{short_map[spec.backbone_name]}_{branch_suffix}_lr{_format_lr_token(lr_backbone)}.pt"
-
-
-@dataclass(frozen=True)
-class RawTabularEncoder:
-    """Minimal train-only encoder for the No-EDA tabular branch (3 raw clinical columns, NaN age preserved)."""
-
-    cat_encoder: OrdinalEncoder
-
-    @classmethod
-    def fit_on_train(cls, train_df: pd.DataFrame) -> RawTabularEncoder:
-        """Fit OrdinalEncoder on sex and anatom_site_general strictly on split == 'train'."""
-        if "split" in train_df.columns:
-            splits = set(train_df["split"].dropna().astype(str).unique())
-            if train_df["split"].isna().any() or splits != {"train"}:
-                raise ValueError(f"RawTabularEncoder must fit strictly on split == 'train', got {sorted(splits)}.")
-        missing_cols = sorted(set(CLINICAL_METADATA_COLUMNS) - set(train_df.columns))
-        if missing_cols:
-            raise ValueError(f"Missing required clinical metadata columns: {missing_cols}")
-
-        cat_frame = cls._extract_cat_frame(train_df)
-        encoder = OrdinalEncoder(
-            handle_unknown="use_encoded_value",
-            unknown_value=-1,
-            encoded_missing_value=-1,
-        )
-        encoder.fit(cat_frame)
-        return cls(cat_encoder=encoder)
-
-    @staticmethod
-    def _extract_cat_frame(df: pd.DataFrame) -> pd.DataFrame:
-        sex_col = df["sex"].replace("", np.nan).astype(object)
-        site_col = df["anatom_site_general"].replace("", np.nan).astype(object)
-        return pd.DataFrame({"sex": sex_col, "anatom_site_general": site_col})
-
-    def transform(self, df: pd.DataFrame) -> NDArray[np.float32]:
-        """Emit (N, 3) float32 array [age_approx (NaN kept), sex_ord, site_ord] without FE-1 features."""
-        age_vals = pd.to_numeric(df["age_approx"], errors="coerce").to_numpy(dtype=np.float32)[:, None]
-        cat_vals = np.asarray(self.cat_encoder.transform(self._extract_cat_frame(df)), dtype=np.float32)
-        return np.ascontiguousarray(np.hstack([age_vals, cat_vals]), dtype=np.float32)
-
-
-@dataclass(frozen=True)
-class MinimalLinearMetadataEncoder:
-    """Minimal train-only numeric encoder for No-EDA linear models that cannot consume NaN values."""
-
-    age_imputer: SimpleImputer
-    cat_encoder: OrdinalEncoder
-
-    @classmethod
-    def fit_on_train(cls, train_df: pd.DataFrame) -> MinimalLinearMetadataEncoder:
-        """Fit median age imputer and OrdinalEncoder strictly on split == 'train' without scaling or FE-1."""
-        if "split" in train_df.columns:
-            splits = set(train_df["split"].dropna().astype(str).unique())
-            if train_df["split"].isna().any() or splits != {"train"}:
-                raise ValueError(
-                    f"MinimalLinearMetadataEncoder must fit strictly on split == 'train', got {sorted(splits)}."
-                )
-        missing_cols = sorted(set(CLINICAL_METADATA_COLUMNS) - set(train_df.columns))
-        if missing_cols:
-            raise ValueError(f"Missing required clinical metadata columns: {missing_cols}")
-
-        age_arr = pd.to_numeric(train_df["age_approx"], errors="coerce").to_numpy(dtype=np.float64)[:, None]
-        imputer = SimpleImputer(strategy="median")
-        imputer.fit(age_arr)
-
-        cat_frame = RawTabularEncoder._extract_cat_frame(train_df)
-        encoder = OrdinalEncoder(
-            handle_unknown="use_encoded_value",
-            unknown_value=-1,
-            encoded_missing_value=-1,
-        )
-        encoder.fit(cat_frame)
-        return cls(age_imputer=imputer, cat_encoder=encoder)
-
-    def transform(self, df: pd.DataFrame) -> NDArray[np.float32]:
-        """Emit finite (N, 3) float32 array [age_median_imputed, sex_ord, site_ord] without scaling or FE-1."""
-        age_raw = pd.to_numeric(df["age_approx"], errors="coerce").to_numpy(dtype=np.float64)[:, None]
-        age_vals = np.asarray(self.age_imputer.transform(age_raw), dtype=np.float32)
-        cat_vals = np.asarray(
-            self.cat_encoder.transform(RawTabularEncoder._extract_cat_frame(df)),
-            dtype=np.float32,
-        )
-        return np.ascontiguousarray(np.hstack([age_vals, cat_vals]), dtype=np.float32)
+    return f"eda_ctrl_mm_{short_map[spec.backbone_name]}_{branch_suffix}_lr{_format_lr_token(lr_backbone)}.pt"
 
 
 def _assert_val_only_split(eval_split: str) -> None:
@@ -594,16 +337,6 @@ def _assert_non_leaky_checkpoint_path(path: Path) -> None:
         raise ValueError(
             f"Refusing to load isolated leaky-control checkpoint {path.name!r} inside fair EDA comparison."
         )
-
-
-def _align_class_probabilities(probs: Any, classes: Any) -> NDArray[np.float64]:
-    raw = np.asarray(probs, dtype=np.float64)
-    aligned = np.zeros((raw.shape[0], NUM_CLASSES), dtype=np.float64)
-    for col_idx, cls_idx in enumerate(np.asarray(classes, dtype=np.int64).tolist()):
-        if not 0 <= cls_idx < NUM_CLASSES:
-            raise ValueError(f"Class index {cls_idx} outside [0, {NUM_CLASSES - 1}].")
-        aligned[:, cls_idx] = raw[:, col_idx]
-    return aligned
 
 
 def _prepare_train_val(
@@ -657,7 +390,7 @@ def compute_comparison_row(
     notes: str,
     model_group: str = "",
     stage_role: str = "",
-    source_origin: str = "fresh_cpu_run",
+    source_origin: str = "fresh_gpu_run",
 ) -> dict[str, Any]:
     """Evaluate 8-class probabilities on val; apply locked tau* only when explicitly calibrated."""
     probs_f64 = np.asarray(val_probs, dtype=np.float64)
@@ -730,12 +463,6 @@ def attach_track_deltas(rows: Sequence[Mapping[str, Any]]) -> pd.DataFrame:
     if "source_origin" not in df.columns:
         df["source_origin"] = ""
 
-    ref_mask = df["track"] == TRACK_REFERENCE
-    if ref_mask.any():
-        df.loc[ref_mask, "delta_bal_acc_vs_track_raw"] = np.nan
-        df.loc[ref_mask, "delta_macro_f1_vs_track_raw"] = np.nan
-        df.loc[ref_mask, "delta_accuracy_vs_track_raw"] = np.nan
-
     for track_name, raw_id in TRACK_RAW_BASELINES.items():
         track_mask = df["track"] == track_name
         if not track_mask.any():
@@ -759,780 +486,6 @@ def attach_track_deltas(rows: Sequence[Mapping[str, Any]]) -> pd.DataFrame:
     return df[list(EDA_COMPARISON_COLUMNS)]
 
 
-def run_dummy_reference_experiment(
-    labels_df: pd.DataFrame,
-    *,
-    eval_split: str = "val",
-    expected_splits: Mapping[str, int] | None = None,
-    seed: int = DEFAULT_SEED,
-    verify_leakage: bool = True,
-) -> dict[str, Any]:
-    """Evaluate the majority-class DummyClassifier reference strictly on val without tuning."""
-    seed_everything(seed)
-    train_df, _, y_train, y_val = _prepare_train_val(
-        labels_df,
-        eval_split=eval_split,
-        expected_splits=expected_splits,
-        verify_leakage=verify_leakage,
-    )
-    t0 = time.perf_counter()
-    dummy = DummyClassifier(strategy="most_frequent")
-    dummy.fit(np.zeros((len(train_df), 1), dtype=np.float32), y_train)
-    probs = _align_class_probabilities(
-        dummy.predict_proba(np.zeros((len(y_val), 1), dtype=np.float32)),
-        dummy.classes_,
-    )
-    return compute_comparison_row(
-        experiment_id="dummy_most_frequent",
-        track=TRACK_REFERENCE,
-        label_vi="Dummy đa số lớp NV (tham chiếu chung, không tuning)",
-        has_eda_preprocessing=False,
-        has_imbalance_handling=False,
-        has_tuning=False,
-        model_family="DummyClassifier (most_frequent)",
-        hardware="CPU",
-        seed=seed,
-        best_epoch=None,
-        train_time_sec=time.perf_counter() - t0,
-        params={"strategy": "most_frequent"},
-        y_val=y_val,
-        val_probs=probs,
-        tau_star=None,
-        notes="Shared majority-class reference baseline predicting NV; no tuning applied.",
-        model_group="dummy_reference",
-        stage_role="reference",
-        source_origin="fresh_cpu_run",
-    )
-
-
-def run_tabular_2x2_experiments(
-    labels_df: pd.DataFrame,
-    *,
-    tau_star: float | None = None,
-    eval_split: str = "val",
-    param_grid: Sequence[Mapping[str, Any]] | None = None,
-    cv_splits: int = 5,
-    expected_splits: Mapping[str, int] | None = None,
-    seed: int = DEFAULT_SEED,
-    verify_leakage: bool = True,
-) -> list[dict[str, Any]]:
-    """Run the 2x2 factorial LightGBM experiment on tabular clinical metadata (CPU, val-only)."""
-    seed_everything(seed)
-    train_df, val_df, y_train, y_val = _prepare_train_val(
-        labels_df,
-        eval_split=eval_split,
-        expected_splits=expected_splits,
-        verify_leakage=verify_leakage,
-    )
-    grid = [dict(cfg) for cfg in (param_grid if param_grid is not None else DEFAULT_LGBM_PARAM_GRID)]
-    if not grid:
-        raise ValueError("param_grid must contain at least one LightGBM configuration.")
-
-    folds = make_train_cv_splits(train_df, n_splits=cv_splits, shuffle=True, seed=seed)
-
-    common_base: dict[str, Any] = {
-        "random_state": seed,
-        "deterministic": True,
-        "force_col_wise": True,
-        "n_jobs": 1,
-        "verbosity": -1,
-    }
-    tuned_extra: dict[str, Any] = {
-        "subsample": 0.8,
-        "subsample_freq": 1,
-        "colsample_bytree": 0.8,
-    }
-
-    rows: list[dict[str, Any]] = []
-
-    raw_fold_matrices: list[tuple[NDArray[np.float32], NDArray[np.int64], NDArray[np.float32], NDArray[np.int64]]] = []
-    eda_fold_matrices: list[tuple[NDArray[np.float32], NDArray[np.int64], NDArray[np.float32], NDArray[np.int64]]] = []
-    for tr_idx, va_idx in folds:
-        tr_sub = train_df.iloc[tr_idx].reset_index(drop=True)
-        va_sub = train_df.iloc[va_idx].reset_index(drop=True)
-
-        raw_enc = RawTabularEncoder.fit_on_train(tr_sub)
-        raw_fold_matrices.append(
-            (raw_enc.transform(tr_sub), y_train[tr_idx], raw_enc.transform(va_sub), y_train[va_idx])
-        )
-
-        eda_prep = MetadataPreprocessor(include_interactions=True).fit(tr_sub)
-        eda_fold_matrices.append(
-            (eda_prep.transform(tr_sub), y_train[tr_idx], eda_prep.transform(va_sub), y_train[va_idx])
-        )
-
-    raw_encoder = RawTabularEncoder.fit_on_train(train_df)
-    x_raw_train = raw_encoder.transform(train_df)
-    x_raw_val = raw_encoder.transform(val_df)
-
-    eda_preprocessor = MetadataPreprocessor(include_interactions=True).fit(train_df)
-    x_eda_train = eda_preprocessor.transform(train_df)
-    x_eda_val = eda_preprocessor.transform(val_df)
-
-    t0 = time.perf_counter()
-    raw_def_params = {**common_base, **DEFAULT_LGBM_UNTUNED_PARAMS, "class_weight": None}
-    clf_raw_def = lgb.LGBMClassifier(**raw_def_params)
-    clf_raw_def.fit(x_raw_train, y_train)
-    probs_raw_def = _align_class_probabilities(clf_raw_def.predict_proba(x_raw_val), clf_raw_def.classes_)
-    rows.append(
-        compute_comparison_row(
-            experiment_id="tabular_raw_default",
-            track=TRACK_TABULAR,
-            label_vi="Siêu dữ liệu thô + LightGBM mặc định (Không EDA)",
-            has_eda_preprocessing=False,
-            has_imbalance_handling=False,
-            has_tuning=False,
-            model_family="LightGBM",
-            hardware="CPU",
-            seed=seed,
-            best_epoch=None,
-            train_time_sec=time.perf_counter() - t0,
-            params={**DEFAULT_LGBM_UNTUNED_PARAMS, "class_weight": None, "features": "raw_3cols"},
-            y_val=y_val,
-            val_probs=probs_raw_def,
-            tau_star=tau_star,
-            notes="Raw 3 clinical columns, OrdinalEncoder only (train-only), no age_missing/FE-1, no class_weight.",
-            model_group="lightgbm_metadata",
-            stage_role="no_eda",
-            source_origin="fresh_cpu_run",
-        )
-    )
-
-    t0 = time.perf_counter()
-    best_raw_score = -1.0
-    best_raw_cfg = dict(grid[0])
-    for cfg in grid:
-        scores: list[float] = []
-        for x_tr, y_tr, x_va, y_va in raw_fold_matrices:
-            clf = lgb.LGBMClassifier(**{**common_base, **tuned_extra, "class_weight": None, **cfg})
-            clf.fit(x_tr, y_tr)
-            preds = np.asarray(clf.predict(x_va), dtype=np.int64)
-            scores.append(float(balanced_accuracy_score(y_va, preds)))
-        mean_score = float(np.mean(scores))
-        if mean_score > best_raw_score:
-            best_raw_score = mean_score
-            best_raw_cfg = dict(cfg)
-    clf_raw_tuned = lgb.LGBMClassifier(**{**common_base, **tuned_extra, "class_weight": None, **best_raw_cfg})
-    clf_raw_tuned.fit(x_raw_train, y_train)
-    probs_raw_tuned = _align_class_probabilities(clf_raw_tuned.predict_proba(x_raw_val), clf_raw_tuned.classes_)
-    rows.append(
-        compute_comparison_row(
-            experiment_id="tabular_raw_tuned",
-            track=TRACK_TABULAR,
-            label_vi="Siêu dữ liệu thô + LightGBM tinh chỉnh 5-fold CV",
-            has_eda_preprocessing=False,
-            has_imbalance_handling=False,
-            has_tuning=True,
-            model_family="LightGBM",
-            hardware="CPU",
-            seed=seed,
-            best_epoch=None,
-            train_time_sec=time.perf_counter() - t0,
-            params={
-                **best_raw_cfg,
-                "class_weight": None,
-                "cv_bal_acc": round(best_raw_score, 4),
-                "features": "raw_3cols",
-            },
-            y_val=y_val,
-            val_probs=probs_raw_tuned,
-            tau_star=tau_star,
-            notes="Raw 3 clinical columns tuned with 5-fold StratifiedGroupKFold (no class_weight).",
-            model_group="lightgbm_metadata",
-            stage_role="auxiliary_raw_tuned",
-            source_origin="fresh_cpu_run",
-        )
-    )
-
-    t0 = time.perf_counter()
-    eda_def_params = {**common_base, **DEFAULT_LGBM_UNTUNED_PARAMS, "class_weight": "balanced"}
-    clf_eda_def = lgb.LGBMClassifier(**eda_def_params)
-    clf_eda_def.fit(x_eda_train, y_train)
-    probs_eda_def = _align_class_probabilities(clf_eda_def.predict_proba(x_eda_val), clf_eda_def.classes_)
-    rows.append(
-        compute_comparison_row(
-            experiment_id="tabular_eda_default",
-            track=TRACK_TABULAR,
-            label_vi="Siêu dữ liệu EDA (FE-1 + Balanced) + LightGBM mặc định",
-            has_eda_preprocessing=True,
-            has_imbalance_handling=True,
-            has_tuning=False,
-            model_family="LightGBM",
-            hardware="CPU",
-            seed=seed,
-            best_epoch=None,
-            train_time_sec=time.perf_counter() - t0,
-            params={**DEFAULT_LGBM_UNTUNED_PARAMS, "class_weight": "balanced", "include_interactions": True},
-            y_val=y_val,
-            val_probs=probs_eda_def,
-            tau_star=tau_star,
-            notes="MetadataPreprocessor(include_interactions=True) + class_weight=balanced, default LightGBM.",
-            model_group="lightgbm_metadata",
-            stage_role="eda",
-            source_origin="fresh_cpu_run",
-        )
-    )
-
-    t0 = time.perf_counter()
-    best_eda_score = -1.0
-    best_eda_cfg = dict(grid[0])
-    for cfg in grid:
-        scores = []
-        for x_tr, y_tr, x_va, y_va in eda_fold_matrices:
-            clf = lgb.LGBMClassifier(**{**common_base, **tuned_extra, "class_weight": "balanced", **cfg})
-            clf.fit(x_tr, y_tr)
-            preds = np.asarray(clf.predict(x_va), dtype=np.int64)
-            scores.append(float(balanced_accuracy_score(y_va, preds)))
-        mean_score = float(np.mean(scores))
-        if mean_score > best_eda_score:
-            best_eda_score = mean_score
-            best_eda_cfg = dict(cfg)
-    clf_eda_tuned = lgb.LGBMClassifier(**{**common_base, **tuned_extra, "class_weight": "balanced", **best_eda_cfg})
-    clf_eda_tuned.fit(x_eda_train, y_train)
-    probs_eda_tuned = _align_class_probabilities(clf_eda_tuned.predict_proba(x_eda_val), clf_eda_tuned.classes_)
-    rows.append(
-        compute_comparison_row(
-            experiment_id="tabular_eda_tuned",
-            track=TRACK_TABULAR,
-            label_vi="Siêu dữ liệu EDA (FE-1 + Balanced) + LightGBM tinh chỉnh 5-fold CV",
-            has_eda_preprocessing=True,
-            has_imbalance_handling=True,
-            has_tuning=True,
-            model_family="LightGBM",
-            hardware="CPU",
-            seed=seed,
-            best_epoch=None,
-            train_time_sec=time.perf_counter() - t0,
-            params={
-                **best_eda_cfg,
-                "class_weight": "balanced",
-                "cv_bal_acc": round(best_eda_score, 4),
-                "include_interactions": True,
-            },
-            y_val=y_val,
-            val_probs=probs_eda_tuned,
-            tau_star=tau_star,
-            notes="Matches W2.1 metadata_lightgbm benchmark via 5-fold StratifiedGroupKFold on FE-1.",
-            model_group="lightgbm_metadata",
-            stage_role="eda_tuned",
-            source_origin="fresh_cpu_run",
-        )
-    )
-    return rows
-
-
-def run_frozen_2x2_experiments(
-    labels_df: pd.DataFrame,
-    *,
-    tau_star: float | None = None,
-    backbone_name: str = DEFAULT_BACKBONE,
-    embeddings_dir: Path = EMBEDDINGS_DIR,
-    eval_split: str = "val",
-    c_grid: Sequence[float] = DEFAULT_LR_C_GRID,
-    max_iter: int = 500,
-    cv_splits: int = 5,
-    expected_splits: Mapping[str, int] | None = None,
-    seed: int = DEFAULT_SEED,
-    verify_leakage: bool = True,
-) -> list[dict[str, Any]]:
-    """Run image-only 2x2 and FE-4 multimodal 3-stage LogisticRegression suites on frozen embeddings (CPU, val-only)."""
-    seed_everything(seed)
-    train_df, val_df, y_train, y_val = _prepare_train_val(
-        labels_df,
-        eval_split=eval_split,
-        expected_splits=expected_splits,
-        verify_leakage=verify_leakage,
-    )
-    c_values = [float(c) for c in c_grid]
-    if not c_values or any(c <= 0.0 for c in c_values):
-        raise ValueError(f"c_grid must contain positive floats, got {c_values}.")
-
-    canonical_backbone, emb_train = load_split_h2_embeddings(
-        train_df,
-        split="train",
-        backbone_name=backbone_name,
-        embeddings_dir=embeddings_dir,
-    )
-    _, emb_val = load_split_h2_embeddings(
-        val_df,
-        split=eval_split,
-        backbone_name=canonical_backbone,
-        embeddings_dir=embeddings_dir,
-    )
-
-    folds = make_train_cv_splits(train_df, n_splits=cv_splits, shuffle=True, seed=seed)
-    rows: list[dict[str, Any]] = []
-
-    def _fit_eval_lr(
-        x_tr: NDArray[np.float32],
-        x_va: NDArray[np.float32],
-        *,
-        c_val: float,
-        class_weight: str | None,
-    ) -> NDArray[np.float64]:
-        clf = LogisticRegression(
-            C=c_val,
-            class_weight=class_weight,
-            solver="lbfgs",
-            max_iter=max_iter,
-            tol=1e-3,
-            random_state=seed,
-        )
-        clf.fit(x_tr, y_train)
-        return _align_class_probabilities(clf.predict_proba(x_va), clf.classes_)
-
-    t0 = time.perf_counter()
-    probs_raw_def = _fit_eval_lr(emb_train, emb_val, c_val=1.0, class_weight=None)
-    rows.append(
-        compute_comparison_row(
-            experiment_id="frozen_raw_default",
-            track=TRACK_FROZEN,
-            label_vi="Ảnh đóng băng thô + LogisticRegression mặc định (Không EDA)",
-            has_eda_preprocessing=False,
-            has_imbalance_handling=False,
-            has_tuning=False,
-            model_family=f"{canonical_backbone} + LR",
-            hardware="CPU",
-            seed=seed,
-            best_epoch=None,
-            train_time_sec=time.perf_counter() - t0,
-            params={
-                "C": 1.0,
-                "backbone_name": canonical_backbone,
-                "class_weight": None,
-                "embedding_norm": "none",
-                "include_metadata": False,
-            },
-            y_val=y_val,
-            val_probs=probs_raw_def,
-            tau_star=tau_star,
-            notes="Raw frozen embeddings without L2 normalization and without class_weight=balanced.",
-            model_group="mobilenetv3_frozen_lr",
-            stage_role="no_eda",
-            source_origin="fresh_cpu_run",
-        )
-    )
-
-    t0 = time.perf_counter()
-    best_raw_c = c_values[0]
-    best_raw_cv = -1.0
-    for c_val in c_values:
-        scores: list[float] = []
-        for tr_idx, va_idx in folds:
-            clf = LogisticRegression(
-                C=c_val,
-                class_weight=None,
-                solver="lbfgs",
-                max_iter=max_iter,
-                tol=1e-3,
-                random_state=seed,
-            )
-            clf.fit(emb_train[tr_idx], y_train[tr_idx])
-            preds = np.asarray(clf.predict(emb_train[va_idx]), dtype=np.int64)
-            scores.append(float(balanced_accuracy_score(y_train[va_idx], preds)))
-        mean_score = float(np.mean(scores))
-        if mean_score > best_raw_cv:
-            best_raw_cv = mean_score
-            best_raw_c = c_val
-    probs_raw_tuned = _fit_eval_lr(emb_train, emb_val, c_val=best_raw_c, class_weight=None)
-    rows.append(
-        compute_comparison_row(
-            experiment_id="frozen_raw_tuned",
-            track=TRACK_FROZEN,
-            label_vi="Ảnh đóng băng thô + LogisticRegression tinh chỉnh 5-fold CV",
-            has_eda_preprocessing=False,
-            has_imbalance_handling=False,
-            has_tuning=True,
-            model_family=f"{canonical_backbone} + LR",
-            hardware="CPU",
-            seed=seed,
-            best_epoch=None,
-            train_time_sec=time.perf_counter() - t0,
-            params={
-                "C": best_raw_c,
-                "backbone_name": canonical_backbone,
-                "class_weight": None,
-                "cv_bal_acc": round(best_raw_cv, 4),
-                "embedding_norm": "none",
-                "include_metadata": False,
-            },
-            y_val=y_val,
-            val_probs=probs_raw_tuned,
-            tau_star=tau_star,
-            notes="Raw frozen embeddings tuned over C grid via 5-fold StratifiedGroupKFold (no class_weight).",
-            model_group="mobilenetv3_frozen_lr",
-            stage_role="auxiliary_raw_tuned",
-            source_origin="fresh_cpu_run",
-        )
-    )
-
-    l2_norm = Normalizer(norm="l2")
-    emb_l2_train = np.ascontiguousarray(l2_norm.fit_transform(emb_train), dtype=np.float32)
-    emb_l2_val = np.ascontiguousarray(l2_norm.transform(emb_val), dtype=np.float32)
-
-    t0 = time.perf_counter()
-    probs_eda_def = _fit_eval_lr(emb_l2_train, emb_l2_val, c_val=1.0, class_weight="balanced")
-    rows.append(
-        compute_comparison_row(
-            experiment_id="frozen_eda_default",
-            track=TRACK_FROZEN,
-            label_vi="Ảnh đóng băng EDA (L2 + Balanced) + LogisticRegression mặc định",
-            has_eda_preprocessing=True,
-            has_imbalance_handling=True,
-            has_tuning=False,
-            model_family=f"{canonical_backbone} + LR",
-            hardware="CPU",
-            seed=seed,
-            best_epoch=None,
-            train_time_sec=time.perf_counter() - t0,
-            params={
-                "C": 1.0,
-                "backbone_name": canonical_backbone,
-                "class_weight": "balanced",
-                "embedding_norm": "l2",
-                "include_metadata": False,
-            },
-            y_val=y_val,
-            val_probs=probs_eda_def,
-            tau_star=tau_star,
-            notes="L2-normalized embeddings + class_weight=balanced at default C=1.0.",
-            model_group="mobilenetv3_frozen_lr",
-            stage_role="eda",
-            source_origin="fresh_cpu_run",
-        )
-    )
-
-    t0 = time.perf_counter()
-    best_eda_c = c_values[0]
-    best_eda_cv = -1.0
-    for c_val in c_values:
-        scores = []
-        for tr_idx, va_idx in folds:
-            clf = LogisticRegression(
-                C=c_val,
-                class_weight="balanced",
-                solver="lbfgs",
-                max_iter=max_iter,
-                tol=1e-3,
-                random_state=seed,
-            )
-            clf.fit(emb_l2_train[tr_idx], y_train[tr_idx])
-            preds = np.asarray(clf.predict(emb_l2_train[va_idx]), dtype=np.int64)
-            scores.append(float(balanced_accuracy_score(y_train[va_idx], preds)))
-        mean_score = float(np.mean(scores))
-        if mean_score > best_eda_cv:
-            best_eda_cv = mean_score
-            best_eda_c = c_val
-    probs_eda_tuned = _fit_eval_lr(emb_l2_train, emb_l2_val, c_val=best_eda_c, class_weight="balanced")
-    rows.append(
-        compute_comparison_row(
-            experiment_id="frozen_eda_tuned",
-            track=TRACK_FROZEN,
-            label_vi="Ảnh đóng băng EDA (L2 + Balanced) + LogisticRegression tinh chỉnh 5-fold CV",
-            has_eda_preprocessing=True,
-            has_imbalance_handling=True,
-            has_tuning=True,
-            model_family=f"{canonical_backbone} + LR",
-            hardware="CPU",
-            seed=seed,
-            best_epoch=None,
-            train_time_sec=time.perf_counter() - t0,
-            params={
-                "C": best_eda_c,
-                "backbone_name": canonical_backbone,
-                "class_weight": "balanced",
-                "cv_bal_acc": round(best_eda_cv, 4),
-                "embedding_norm": "l2",
-                "include_metadata": False,
-            },
-            y_val=y_val,
-            val_probs=probs_eda_tuned,
-            tau_star=tau_star,
-            notes="Matches W2.1 frozen_embedding_lr benchmark (0.4902) via 5-fold StratifiedGroupKFold.",
-            model_group="mobilenetv3_frozen_lr",
-            stage_role="eda_tuned",
-            source_origin="fresh_cpu_run",
-        )
-    )
-
-    # FE-4 multimodal triplet sharing identical image + clinical metadata inputs across all 3 columns.
-    rows.extend(
-        run_frozen_multimodal_triplet_experiments(
-            labels_df,
-            tau_star=tau_star,
-            backbone_name=canonical_backbone,
-            embeddings_dir=embeddings_dir,
-            eval_split=eval_split,
-            c_grid=c_values,
-            max_iter=max_iter,
-            cv_splits=cv_splits,
-            expected_splits=expected_splits,
-            seed=seed,
-            verify_leakage=False,
-            preloaded_embeddings=(emb_train, emb_val),
-            precomputed_folds=folds,
-        )
-    )
-    return rows
-
-
-def run_frozen_multimodal_triplet_experiments(
-    labels_df: pd.DataFrame,
-    *,
-    tau_star: float | None = None,
-    backbone_name: str = DEFAULT_BACKBONE,
-    embeddings_dir: Path = EMBEDDINGS_DIR,
-    eval_split: str = "val",
-    c_grid: Sequence[float] = DEFAULT_LR_C_GRID,
-    max_iter: int = 500,
-    cv_splits: int = 5,
-    expected_splits: Mapping[str, int] | None = None,
-    seed: int = DEFAULT_SEED,
-    verify_leakage: bool = True,
-    preloaded_embeddings: tuple[NDArray[np.float32], NDArray[np.float32]] | None = None,
-    precomputed_folds: list[tuple[NDArray[np.int64], NDArray[np.int64]]] | None = None,
-    skip_tuned: bool = False,
-) -> list[dict[str, Any]]:
-    """Run controlled No-EDA, EDA, and EDA + Tuning triplet for MobileNetV3 + metadata + LR (FE-4)."""
-    seed_everything(seed)
-    train_df, val_df, y_train, y_val = _prepare_train_val(
-        labels_df,
-        eval_split=eval_split,
-        expected_splits=expected_splits,
-        verify_leakage=verify_leakage,
-    )
-    c_values = [float(c) for c in c_grid]
-    if not c_values or any(c <= 0.0 for c in c_values):
-        raise ValueError(f"c_grid must contain positive floats, got {c_values}.")
-
-    canonical_backbone = canonicalize_backbone_name(backbone_name)
-    if preloaded_embeddings is not None:
-        emb_train, emb_val = preloaded_embeddings
-    else:
-        canonical_backbone, emb_train = load_split_h2_embeddings(
-            train_df,
-            split="train",
-            backbone_name=canonical_backbone,
-            embeddings_dir=embeddings_dir,
-        )
-        _, emb_val = load_split_h2_embeddings(
-            val_df,
-            split=eval_split,
-            backbone_name=canonical_backbone,
-            embeddings_dir=embeddings_dir,
-        )
-
-    rows: list[dict[str, Any]] = []
-
-    # 1. No-EDA multimodal baseline: minimal train-only finite encoding, no L2 norm, no FE-1, no class_weight.
-    t0 = time.perf_counter()
-    raw_meta_enc = MinimalLinearMetadataEncoder.fit_on_train(train_df)
-    x_raw_mm_tr = np.ascontiguousarray(np.hstack([emb_train, raw_meta_enc.transform(train_df)]), dtype=np.float32)
-    x_raw_mm_va = np.ascontiguousarray(np.hstack([emb_val, raw_meta_enc.transform(val_df)]), dtype=np.float32)
-    clf_raw_mm = LogisticRegression(
-        C=1.0,
-        class_weight=None,
-        solver="lbfgs",
-        max_iter=max_iter,
-        tol=1e-3,
-        random_state=seed,
-    )
-    clf_raw_mm.fit(x_raw_mm_tr, y_train)
-    probs_raw_mm = _align_class_probabilities(clf_raw_mm.predict_proba(x_raw_mm_va), clf_raw_mm.classes_)
-    rows.append(
-        compute_comparison_row(
-            experiment_id="frozen_raw_multimodal_default",
-            track=TRACK_FROZEN_MULTIMODAL,
-            label_vi="Ảnh đóng băng thô + Siêu dữ liệu thô + LR mặc định (Không EDA)",
-            has_eda_preprocessing=False,
-            has_imbalance_handling=False,
-            has_tuning=False,
-            model_family=f"{canonical_backbone} + Meta FE-4 + LR",
-            hardware="CPU",
-            seed=seed,
-            best_epoch=None,
-            train_time_sec=time.perf_counter() - t0,
-            params={
-                "C": 1.0,
-                "backbone_name": canonical_backbone,
-                "class_weight": None,
-                "embedding_norm": "none",
-                "features": "raw_emb_plus_minimal_raw_3cols",
-                "include_interactions": False,
-                "include_metadata": True,
-            },
-            y_val=y_val,
-            val_probs=probs_raw_mm,
-            tau_star=tau_star,
-            notes=(
-                "No-EDA multimodal control: raw embeddings + train-only median age/ordinal 3 clinical cols, "
-                "no L2 norm, no scaling/FE-1, no class_weight."
-            ),
-            model_group="mobilenetv3_metadata_fe4_lr",
-            stage_role="no_eda",
-            source_origin="fresh_cpu_run",
-        )
-    )
-
-    # 2. EDA multimodal default (C=1.0): L2 embedding norm + FE-1 MetadataPreprocessor + class_weight=balanced.
-    t0 = time.perf_counter()
-    full_prep = MetadataPreprocessor(include_interactions=True).fit(train_df)
-    x_meta_tr = full_prep.transform(train_df)
-    x_meta_va = full_prep.transform(val_df)
-    emb_dim = int(emb_train.shape[1])
-    meta_dim = int(x_meta_tr.shape[1])
-    x_mm_tr = np.ascontiguousarray(np.hstack([emb_train, x_meta_tr]), dtype=np.float32)
-    x_mm_va = np.ascontiguousarray(np.hstack([emb_val, x_meta_va]), dtype=np.float32)
-
-    def _fit_eval_eda_mm(c_val: float) -> NDArray[np.float64]:
-        mm_pipe = Pipeline(
-            [
-                (
-                    "features",
-                    ColumnTransformer(
-                        transformers=[
-                            ("embedding_norm", Normalizer(norm="l2"), slice(0, emb_dim)),
-                            ("metadata", "passthrough", slice(emb_dim, emb_dim + meta_dim)),
-                        ],
-                        remainder="drop",
-                        sparse_threshold=0.0,
-                        verbose_feature_names_out=False,
-                    ),
-                ),
-                (
-                    "classifier",
-                    LogisticRegression(
-                        C=c_val,
-                        class_weight="balanced",
-                        solver="lbfgs",
-                        max_iter=max_iter,
-                        tol=1e-3,
-                        random_state=seed,
-                    ),
-                ),
-            ]
-        )
-        mm_pipe.fit(x_mm_tr, y_train)
-        return _align_class_probabilities(mm_pipe.predict_proba(x_mm_va), mm_pipe.classes_)
-
-    probs_eda_mm_def = _fit_eval_eda_mm(1.0)
-    rows.append(
-        compute_comparison_row(
-            experiment_id="frozen_eda_multimodal_default",
-            track=TRACK_FROZEN_MULTIMODAL,
-            label_vi="Ảnh đóng băng EDA + Siêu dữ liệu FE-4 + LR mặc định",
-            has_eda_preprocessing=True,
-            has_imbalance_handling=True,
-            has_tuning=False,
-            model_family=f"{canonical_backbone} + Meta FE-4 + LR",
-            hardware="CPU",
-            seed=seed,
-            best_epoch=None,
-            train_time_sec=time.perf_counter() - t0,
-            params={
-                "C": 1.0,
-                "backbone_name": canonical_backbone,
-                "class_weight": "balanced",
-                "embedding_norm": "l2",
-                "include_interactions": True,
-                "include_metadata": True,
-            },
-            y_val=y_val,
-            val_probs=probs_eda_mm_def,
-            tau_star=tau_star,
-            notes="L2-normalized embeddings + FE-1 MetadataPreprocessor + class_weight=balanced at default C=1.0.",
-            model_group="mobilenetv3_metadata_fe4_lr",
-            stage_role="eda",
-            source_origin="fresh_cpu_run",
-        )
-    )
-
-    if skip_tuned:
-        return rows
-
-    # 3. EDA + Tuning multimodal (5-fold StratifiedGroupKFold fitting MetadataPreprocessor inside each fold).
-    t0 = time.perf_counter()
-    folds = (
-        precomputed_folds
-        if precomputed_folds is not None
-        else make_train_cv_splits(train_df, n_splits=cv_splits, shuffle=True, seed=seed)
-    )
-    l2_norm = Normalizer(norm="l2")
-    emb_l2_train = np.ascontiguousarray(l2_norm.fit_transform(emb_train), dtype=np.float32)
-    mm_fold_matrices: list[tuple[NDArray[np.float32], NDArray[np.int64], NDArray[np.float32], NDArray[np.int64]]] = []
-    for tr_idx, va_idx in folds:
-        tr_sub = train_df.iloc[tr_idx].reset_index(drop=True)
-        va_sub = train_df.iloc[va_idx].reset_index(drop=True)
-        fold_prep = MetadataPreprocessor(include_interactions=True).fit(tr_sub)
-        x_m_tr = fold_prep.transform(tr_sub)
-        x_m_va = fold_prep.transform(va_sub)
-        mm_fold_matrices.append(
-            (
-                np.ascontiguousarray(np.hstack([emb_l2_train[tr_idx], x_m_tr]), dtype=np.float32),
-                y_train[tr_idx],
-                np.ascontiguousarray(np.hstack([emb_l2_train[va_idx], x_m_va]), dtype=np.float32),
-                y_train[va_idx],
-            )
-        )
-    best_mm_c = c_values[0]
-    best_mm_cv = -1.0
-    cv_trials: list[dict[str, float]] = []
-    for c_val in c_values:
-        scores = []
-        for x_tr, y_tr, x_va, y_va in mm_fold_matrices:
-            clf = LogisticRegression(
-                C=c_val,
-                class_weight="balanced",
-                solver="lbfgs",
-                max_iter=max_iter,
-                tol=1e-3,
-                random_state=seed,
-            )
-            clf.fit(x_tr, y_tr)
-            preds = np.asarray(clf.predict(x_va), dtype=np.int64)
-            scores.append(float(balanced_accuracy_score(y_va, preds)))
-        mean_score = float(np.mean(scores))
-        cv_trials.append({"C": float(c_val), "cv_bal_acc": round(mean_score, 4)})
-        if mean_score > best_mm_cv:
-            best_mm_cv = mean_score
-            best_mm_c = c_val
-
-    probs_mm = _fit_eval_eda_mm(best_mm_c)
-    rows.append(
-        compute_comparison_row(
-            experiment_id="frozen_eda_multimodal_tuned",
-            track=TRACK_FROZEN_MULTIMODAL,
-            label_vi="Ảnh đóng băng EDA + Siêu dữ liệu FE-4 + LR tinh chỉnh 5-fold CV",
-            has_eda_preprocessing=True,
-            has_imbalance_handling=True,
-            has_tuning=True,
-            model_family=f"{canonical_backbone} + Meta FE-4 + LR",
-            hardware="CPU",
-            seed=seed,
-            best_epoch=None,
-            train_time_sec=time.perf_counter() - t0,
-            params={
-                "C": best_mm_c,
-                "backbone_name": canonical_backbone,
-                "class_weight": "balanced",
-                "cv_bal_acc": round(best_mm_cv, 4),
-                "cv_trials": cv_trials,
-                "embedding_norm": "l2",
-                "include_interactions": True,
-                "include_metadata": True,
-            },
-            y_val=y_val,
-            val_probs=probs_mm,
-            tau_star=tau_star,
-            notes="Matches W2.1 frozen_embedding_metadata_lr benchmark (0.5303) via FE-4 concat.",
-            model_group="mobilenetv3_metadata_fe4_lr",
-            stage_role="eda_tuned",
-            source_origin="fresh_cpu_run",
-        )
-    )
-    return rows
-
-
 def build_cnn_controlled_configs(
     backbone_name: str,
     *,
@@ -1545,7 +498,7 @@ def build_cnn_controlled_configs(
     batch_size_override: int | None = None,
     tune_lr_grid: Sequence[float] = CONTROLLED_CNN_TUNE_LR_GRID,
 ) -> dict[str, Any]:
-    """Build controlled Raw, optional intermediate, EDA, and EDA-tuning TrainConfigs for one CNN backbone."""
+    """Build controlled multimodal (Image + Metadata) 2x2 TrainConfigs for one backbone."""
     canonical = canonicalize_backbone_name(backbone_name)
     if canonical not in CONTROLLED_CNN_SPECS:
         raise ValueError(f"Unsupported controlled CNN backbone {backbone_name!r}; expected {CONTROLLED_CNN_ORDER}.")
@@ -1581,6 +534,10 @@ def build_cnn_controlled_configs(
         stage1_epochs: int,
         stage2_epochs: int,
         lr_backbone: float,
+        fusion_mode: FusionMode,
+        modality_dropout_p: float,
+        include_metadata_interactions: bool,
+        include_age_missing: bool,
         notes: str,
     ) -> TrainConfig:
         return TrainConfig(
@@ -1600,7 +557,11 @@ def build_cnn_controlled_configs(
             weight_decay=float(CONTROLLED_DL_SHARED_HPARAMS["weight_decay"]),
             head_dropout=float(CONTROLLED_DL_SHARED_HPARAMS["head_dropout"]),
             drop_path_rate=float(CONTROLLED_DL_SHARED_HPARAMS["drop_path_rate"]),
-            use_metadata=False,
+            use_metadata=True,
+            fusion_mode=fusion_mode,
+            modality_dropout_p=float(modality_dropout_p),
+            include_metadata_interactions=bool(include_metadata_interactions),
+            include_age_missing=bool(include_age_missing),
             use_amp=use_amp,
             pretrained=pretrained,
             num_workers=num_workers,
@@ -1618,27 +579,15 @@ def build_cnn_controlled_configs(
         stage1_epochs=0,
         stage2_epochs=8,
         lr_backbone=default_lr,
+        fusion_mode="concat",
+        modality_dropout_p=0.0,
+        include_metadata_interactions=False,
+        include_age_missing=False,
         notes=(
-            f"Controlled Step 0 (No EDA, {spec.display_name}): raw 224x224 images, "
-            f"no aug, 1-stage 8 ep, unweighted CE, eff_bs={eff_bs}."
+            f"Controlled No-EDA ({spec.display_name}): raw 224x224 + 13-dim minimal metadata, "
+            f"concat fusion, modality_dropout=0.0, no aug, 1-stage 8 ep, unweighted CE, eff_bs={eff_bs}."
         ),
     )
-
-    cfg_intermediate: TrainConfig | None = None
-    if spec.intermediate_run_id is not None:
-        cfg_intermediate = _make_cfg(
-            run_id=spec.intermediate_run_id,
-            ckpt_name=CONTROLLED_DL_CHECKPOINT_NAMES[spec.intermediate_run_id],
-            imbalance_strategy="unweighted_ce",
-            aug_level="medium",
-            stage1_epochs=2,
-            stage2_epochs=6,
-            lr_backbone=default_lr,
-            notes=(
-                f"Controlled Step 1 (+EDA Aug & 2-Stage, {spec.display_name}): "
-                f"dermoscopy medium aug, 2+6 ep, unweighted CE, eff_bs={eff_bs}."
-            ),
-        )
 
     cfg_eda = _make_cfg(
         run_id=spec.eda_run_id,
@@ -1648,9 +597,13 @@ def build_cnn_controlled_configs(
         stage1_epochs=2,
         stage2_epochs=6,
         lr_backbone=default_lr,
+        fusion_mode="gated",
+        modality_dropout_p=0.3,
+        include_metadata_interactions=True,
+        include_age_missing=True,
         notes=(
-            f"Controlled Step 2 (+EDA WeightedSampler power=0.5, {spec.display_name}): "
-            f"dermoscopy aug, 2+6 ep, balanced sampling, lr_bb={default_lr:g}, eff_bs={eff_bs}."
+            f"Controlled EDA ({spec.display_name}): dermoscopy aug + 29-dim EDA metadata, "
+            f"gated fusion, modality_dropout=0.3, 2+6 ep, weighted_sampler power=0.5, lr_bb={default_lr:g}, eff_bs={eff_bs}."
         ),
     )
 
@@ -1670,9 +623,13 @@ def build_cnn_controlled_configs(
                     stage1_epochs=0,
                     stage2_epochs=8,
                     lr_backbone=lr_val,
+                    fusion_mode="concat",
+                    modality_dropout_p=0.0,
+                    include_metadata_interactions=False,
+                    include_age_missing=False,
                     notes=(
                         f"Controlled No-EDA + Tuning trial ({spec.display_name}, lr_bb={lr_val:g}): "
-                        f"raw 224x224 images, no aug, 1-stage 8 ep, unweighted CE, eff_bs={eff_bs}."
+                        f"raw 224x224 + 13-dim minimal metadata, concat fusion, no aug, 0+8 ep, unweighted CE, eff_bs={eff_bs}."
                     ),
                 )
             )
@@ -1693,9 +650,14 @@ def build_cnn_controlled_configs(
                     stage1_epochs=2,
                     stage2_epochs=6,
                     lr_backbone=lr_val,
+                    fusion_mode="gated",
+                    modality_dropout_p=0.3,
+                    include_metadata_interactions=True,
+                    include_age_missing=True,
                     notes=(
                         f"Controlled EDA + Tuning trial ({spec.display_name}, lr_bb={lr_val:g}): "
-                        f"dermoscopy aug, 2+6 ep, weighted_sampler power=0.5, eff_bs={eff_bs}."
+                        f"dermoscopy aug + 29-dim EDA metadata, gated fusion, modality_dropout=0.3, 2+6 ep, "
+                        f"weighted_sampler power=0.5, eff_bs={eff_bs}."
                     ),
                 )
             )
@@ -1704,7 +666,6 @@ def build_cnn_controlled_configs(
         "spec": spec,
         "raw": cfg_raw,
         "raw_tune_trials": tuple(raw_tune_trials),
-        "intermediate": cfg_intermediate,
         "eda": cfg_eda,
         "tune_trials": tuple(tune_trials),
     }
@@ -1713,17 +674,14 @@ def build_cnn_controlled_configs(
 
 
 def validate_cnn_group_invariants(bundle: Mapping[str, Any]) -> None:
-    """Assert same backbone, image-only, pretrained, seed, epoch budget, eff_bs, and isolated Raw/EDA trials."""
+    """Assert shared budget and strict multimodal Raw vs EDA protocol invariants across 2x2 configs."""
     spec: ControlledCnnSpec = bundle["spec"]
     cfg_raw: TrainConfig = bundle["raw"]
     raw_tune_trials: Sequence[TrainConfig] = bundle["raw_tune_trials"]
-    cfg_intermediate: TrainConfig | None = bundle.get("intermediate")
     cfg_eda: TrainConfig = bundle["eda"]
     tune_trials: Sequence[TrainConfig] = bundle["tune_trials"]
 
     all_configs: list[TrainConfig] = [cfg_raw, *raw_tune_trials, cfg_eda, *tune_trials]
-    if cfg_intermediate is not None:
-        all_configs.append(cfg_intermediate)
 
     expected_eff_bs = int(CONTROLLED_DL_SHARED_HPARAMS["effective_batch_size"])
     expected_epochs = int(CONTROLLED_DL_SHARED_HPARAMS["total_epochs"])
@@ -1749,8 +707,8 @@ def validate_cnn_group_invariants(bundle: Mapping[str, Any]) -> None:
             raise ValueError(f"{cfg.run_id}: optimizer head LR or weight decay deviates from shared control budget.")
         if cfg.head_dropout != expected_drop or cfg.drop_path_rate != expected_dp:
             raise ValueError(f"{cfg.run_id}: regularization hyperparameters deviate from shared control budget.")
-        if cfg.use_metadata:
-            raise ValueError(f"{cfg.run_id}: controlled visual CNN protocol forbids metadata inputs.")
+        if not cfg.use_metadata:
+            raise ValueError(f"{cfg.run_id}: controlled multimodal protocol requires use_metadata=True.")
         if cfg.checkpoint_path is not None:
             _assert_non_leaky_checkpoint_path(cfg.checkpoint_path)
 
@@ -1760,9 +718,14 @@ def validate_cnn_group_invariants(bundle: Mapping[str, Any]) -> None:
             or raw_cfg.stage1_epochs != 0
             or raw_cfg.stage2_epochs != expected_epochs
             or raw_cfg.imbalance_strategy != "unweighted_ce"
+            or raw_cfg.fusion_mode != "concat"
+            or not np.isclose(raw_cfg.modality_dropout_p, 0.0)
+            or raw_cfg.include_metadata_interactions
+            or raw_cfg.include_age_missing
         ):
             raise ValueError(
-                f"{raw_cfg.run_id}: raw branch config must keep aug='none', 0+{expected_epochs} ep, unweighted_ce."
+                f"{raw_cfg.run_id}: raw branch must keep aug='none', 0+{expected_epochs} ep, unweighted_ce, "
+                "concat fusion, modality_dropout_p=0.0, include_metadata_interactions=False, include_age_missing=False."
             )
 
     for eda_cfg in (cfg_eda, *tune_trials):
@@ -1771,9 +734,14 @@ def validate_cnn_group_invariants(bundle: Mapping[str, Any]) -> None:
             or eda_cfg.stage1_epochs != 2
             or eda_cfg.stage2_epochs != expected_epochs - 2
             or eda_cfg.imbalance_strategy != "weighted_sampler"
+            or eda_cfg.fusion_mode != "gated"
+            or not np.isclose(eda_cfg.modality_dropout_p, 0.3)
+            or not eda_cfg.include_metadata_interactions
+            or not eda_cfg.include_age_missing
         ):
             raise ValueError(
-                f"{eda_cfg.run_id}: EDA branch config must keep aug='medium', 2+{expected_epochs - 2} ep, weighted_sampler."
+                f"{eda_cfg.run_id}: EDA branch must keep aug='medium', 2+{expected_epochs - 2} ep, weighted_sampler, "
+                "gated fusion, modality_dropout_p=0.3, include_metadata_interactions=True, include_age_missing=True."
             )
 
     raw_ids = {cfg.run_id for cfg in raw_tune_trials}
@@ -1789,63 +757,16 @@ def validate_cnn_group_invariants(bundle: Mapping[str, Any]) -> None:
         )
 
     if len({cfg.seed for cfg in all_configs}) != 1:
-        raise ValueError(f"{spec.backbone_name}: all controlled CNN configs must share the same random seed.")
+        raise ValueError(f"{spec.backbone_name}: all controlled multimodal configs must share the same random seed.")
     if len({cfg.pretrained for cfg in all_configs}) != 1:
-        raise ValueError(f"{spec.backbone_name}: all controlled CNN configs must share the same pretrained flag.")
+        raise ValueError(
+            f"{spec.backbone_name}: all controlled multimodal configs must share the same pretrained flag."
+        )
 
     if len({round(cfg.lr_backbone, 10) for cfg in raw_tune_trials}) < 2:
         raise ValueError(f"{spec.backbone_name}: raw tuning search requires >= 2 distinct lr_backbone candidates.")
     if len({round(cfg.lr_backbone, 10) for cfg in tune_trials}) < 2:
         raise ValueError(f"{spec.backbone_name}: EDA tuning search requires >= 2 distinct lr_backbone candidates.")
-
-
-def build_controlled_dl_train_configs(
-    *,
-    checkpoint_dir: Path = MODELS_DIR,
-    runs_csv_path: Path = DEFAULT_EDA_GPU_RUNS_CSV_PATH,
-    num_workers: int = 2,
-    seed: int = DEFAULT_SEED,
-    pretrained: bool = True,
-    use_amp: bool = True,
-) -> tuple[TrainConfig, TrainConfig, TrainConfig]:
-    """Build the 3 legacy EfficientNet-B0 ladder configs (Raw, Step 1 Aug+2-stage, Step 2 EDA Balanced)."""
-    bundle = build_cnn_controlled_configs(
-        "efficientnet_b0",
-        checkpoint_dir=checkpoint_dir,
-        runs_csv_path=runs_csv_path,
-        num_workers=num_workers,
-        seed=seed,
-        pretrained=pretrained,
-        use_amp=use_amp,
-    )
-    cfg_intermediate = bundle["intermediate"]
-    assert cfg_intermediate is not None
-    return bundle["raw"], cfg_intermediate, bundle["eda"]
-
-
-def validate_controlled_dl_invariants(configs: Sequence[TrainConfig]) -> None:
-    """Assert the 3 EfficientNet-B0 ladder configs share identical backbone, epoch budget, and optimizer hparams."""
-    if len(configs) != 3:
-        raise ValueError(f"Expected exactly 3 controlled DL configs, got {len(configs)}.")
-
-    for cfg in configs:
-        if cfg.backbone_name != "efficientnet_b0":
-            raise ValueError(f"{cfg.run_id}: expected backbone efficientnet_b0, got {cfg.backbone_name}.")
-        if cfg.stage1_epochs + cfg.stage2_epochs != 8:
-            raise ValueError(f"{cfg.run_id}: expected total epochs == 8, got {cfg.stage1_epochs + cfg.stage2_epochs}.")
-        if cfg.batch_size * cfg.grad_accum_steps != 32:
-            raise ValueError(f"{cfg.run_id}: expected effective batch_size == 32, got {cfg.batch_size}.")
-        if cfg.lr_backbone != 1e-4 or cfg.lr_head != 5e-4 or cfg.weight_decay != 1e-2:
-            raise ValueError(f"{cfg.run_id}: optimizer hyperparameters deviate from shared control budget.")
-        if cfg.head_dropout != 0.2 or cfg.drop_path_rate != 0.1:
-            raise ValueError(f"{cfg.run_id}: regularization hyperparameters deviate from shared control budget.")
-        if cfg.use_metadata:
-            raise ValueError(f"{cfg.run_id}: controlled visual ladder must keep use_metadata=False.")
-        if cfg.checkpoint_path is not None:
-            _assert_non_leaky_checkpoint_path(cfg.checkpoint_path)
-
-    if len({cfg.seed for cfg in configs}) != 1:
-        raise ValueError("All 3 controlled DL configs must share the same random seed.")
 
 
 def _load_completed_gpu_run_log(runs_csv_path: Path) -> dict[str, dict[str, Any]]:
@@ -2025,7 +946,11 @@ def _expected_checkpoint_protocol_config(cfg: TrainConfig) -> dict[str, Any]:
         "sampler_power": float(cfg.sampler_power) if cfg.imbalance_strategy == "weighted_sampler" else None,
         "seed": int(cfg.seed),
         "pretrained": bool(cfg.pretrained),
-        "use_metadata": False,
+        "use_metadata": bool(cfg.use_metadata),
+        "fusion_mode": str(cfg.fusion_mode),
+        "modality_dropout_p": float(cfg.modality_dropout_p),
+        "include_metadata_interactions": bool(cfg.include_metadata_interactions),
+        "include_age_missing": bool(cfg.include_age_missing),
     }
 
 
@@ -2072,7 +997,7 @@ def _record_completed_run_provenance(
     *,
     partition_fingerprint: str,
 ) -> Path:
-    """Atomically attest a completed CNN checkpoint after training succeeds."""
+    """Atomically attest a completed multimodal checkpoint after training succeeds."""
     if cfg.checkpoint_path is None or not cfg.checkpoint_path.is_file():
         raise FileNotFoundError(f"Cannot attest completed run {cfg.run_id}: missing checkpoint {cfg.checkpoint_path}")
     prov_path = get_gpu_runs_provenance_path(cfg.runs_csv_path)
@@ -2118,7 +1043,7 @@ def _parse_optional_finite_float(mapping: Mapping[str, Any], key: str) -> float 
 
 
 def _verify_protocol_config_dict(actual: Mapping[str, Any], expected: Mapping[str, Any]) -> str | None:
-    float_keys = ("lr_backbone", "lr_head", "weight_decay", "head_dropout", "drop_path_rate")
+    float_keys = ("lr_backbone", "lr_head", "weight_decay", "head_dropout", "drop_path_rate", "modality_dropout_p")
     for key, exp_val in expected.items():
         if key not in actual:
             return f"missing:{key}"
@@ -2145,7 +1070,7 @@ def check_reusable_checkpoint(
     completed_provenance: Mapping[str, Mapping[str, Any]] | None = None,
     expected_partition_fingerprint: str | None = None,
 ) -> tuple[bool, dict[str, Any] | None, str]:
-    """Verify checkpoint, completed log, and provenance evidence all bind to cfg and the current split."""
+    """Verify multimodal checkpoint, completed log, and provenance all bind to cfg and the current split."""
     if cfg.checkpoint_path is None or not cfg.checkpoint_path.is_file():
         return False, None, "checkpoint_missing"
     _assert_non_leaky_checkpoint_path(cfg.checkpoint_path)
@@ -2194,8 +1119,10 @@ def check_reusable_checkpoint(
     expected_bb = canonicalize_backbone_name(cfg.backbone_name)
     if saved_bb != expected_bb:
         return False, None, f"backbone_mismatch ({saved_bb} != {cfg.backbone_name})"
-    if bool(payload.get("is_multimodal", False)):
-        return False, None, "checkpoint_is_multimodal"
+    if not bool(payload.get("is_multimodal", False)):
+        return False, None, "checkpoint_not_multimodal"
+    if str(payload.get("fusion_mode", "")) != cfg.fusion_mode:
+        return False, None, f"fusion_mode_mismatch:{payload.get('fusion_mode')}"
 
     saved_cfg = payload.get("config", {})
     if not isinstance(saved_cfg, dict):
@@ -2216,7 +1143,18 @@ def check_reusable_checkpoint(
         (str(saved_cfg.get("imbalance_strategy", "")) == cfg.imbalance_strategy, "imbalance_strategy"),
         (int(saved_cfg.get("seed", -1)) == cfg.seed, "seed"),
         (bool(saved_cfg.get("pretrained", True)) == cfg.pretrained, "pretrained"),
-        (not bool(saved_cfg.get("use_metadata", False)), "use_metadata"),
+        (bool(saved_cfg.get("use_metadata", False)) == cfg.use_metadata, "use_metadata"),
+        (str(saved_cfg.get("fusion_mode", "")) == cfg.fusion_mode, "fusion_mode"),
+        (np.isclose(float(saved_cfg.get("modality_dropout_p", -1.0)), cfg.modality_dropout_p), "modality_dropout_p"),
+        (
+            "include_metadata_interactions" in saved_cfg
+            and bool(saved_cfg["include_metadata_interactions"]) == cfg.include_metadata_interactions,
+            "include_metadata_interactions",
+        ),
+        (
+            "include_age_missing" in saved_cfg and bool(saved_cfg["include_age_missing"]) == cfg.include_age_missing,
+            "include_age_missing",
+        ),
     ]
     if cfg.imbalance_strategy == "weighted_sampler":
         checks.append((np.isclose(float(saved_cfg.get("sampler_power", -1.0)), cfg.sampler_power), "sampler_power"))
@@ -2235,10 +1173,11 @@ def check_reusable_checkpoint(
         return False, None, f"best_epoch_mismatch:ckpt={ckpt_epoch},log={log_epoch},prov={prov_epoch}"
 
     log_model = str(run_record.get("model", "")).strip()
+    expected_log_model = f"{expected_bb}+meta_{cfg.fusion_mode}"
     if not log_model:
         return False, None, "missing_log_model"
-    if canonicalize_backbone_name(log_model) != expected_bb:
-        return False, None, "log_model_mismatch"
+    if log_model != expected_log_model:
+        return False, None, f"log_model_mismatch:{log_model}"
 
     raw_log_params = run_record.get("params")
     if raw_log_params is None or (isinstance(raw_log_params, float) and not np.isfinite(raw_log_params)):
@@ -2260,6 +1199,21 @@ def check_reusable_checkpoint(
         (np.isclose(float(log_params.get("lr_head", -1.0)), cfg.lr_head), "lr_head"),
         (np.isclose(float(log_params.get("drop_path_rate", -1.0)), cfg.drop_path_rate), "drop_path_rate"),
         (int(log_params.get("seed", -1)) == cfg.seed, "seed"),
+        (bool(log_params.get("use_metadata", False)) == cfg.use_metadata, "use_metadata"),
+        (str(log_params.get("fusion_mode", "")) == cfg.fusion_mode, "fusion_mode"),
+        (
+            np.isclose(float(log_params.get("modality_dropout_p", -1.0)), cfg.modality_dropout_p),
+            "modality_dropout_p",
+        ),
+        (
+            "include_metadata_interactions" in log_params
+            and bool(log_params["include_metadata_interactions"]) == cfg.include_metadata_interactions,
+            "include_metadata_interactions",
+        ),
+        (
+            "include_age_missing" in log_params and bool(log_params["include_age_missing"]) == cfg.include_age_missing,
+            "include_age_missing",
+        ),
     ]
     if cfg.imbalance_strategy == "weighted_sampler":
         log_sp = log_params.get("sampler_power")
@@ -2319,6 +1273,7 @@ def check_reusable_checkpoint(
 
 def _evaluate_cnn_checkpoint_val(
     cfg: TrainConfig,
+    train_df: pd.DataFrame,
     val_df: pd.DataFrame,
     y_val: NDArray[np.int64],
     *,
@@ -2327,14 +1282,21 @@ def _evaluate_cnn_checkpoint_val(
     num_workers: int,
     use_amp: bool,
     seed: int,
-) -> NDArray[np.float64]:
+) -> tuple[NDArray[np.float64], int]:
+    """Evaluate a saved multimodal checkpoint on val using train-fitted metadata matching cfg."""
     assert cfg.checkpoint_path is not None
     _assert_non_leaky_checkpoint_path(cfg.checkpoint_path)
+    meta_prep = MetadataPreprocessor(
+        include_interactions=cfg.include_metadata_interactions,
+        include_age_missing=cfg.include_age_missing,
+    ).fit(train_df)
+    x_val_meta = meta_prep.transform(val_df)
     logits, _, eval_labels, _ = predict_checkpoint_logits(
         cfg.checkpoint_path,
         val_df,
         split="val",
         raw_dir=raw_dir,
+        metadata_features=x_val_meta,
         batch_size=max(cfg.batch_size, 32),
         num_workers=num_workers,
         use_tta=False,
@@ -2345,7 +1307,7 @@ def _evaluate_cnn_checkpoint_val(
     )
     if not np.array_equal(eval_labels, y_val):
         raise ValueError(f"Validation label alignment mismatch for {cfg.run_id}.")
-    return apply_temperature_scaling(logits, 1.0)
+    return apply_temperature_scaling(logits, 1.0), int(meta_prep.n_features_out_)
 
 
 def _train_or_reuse_cnn_config(
@@ -2362,7 +1324,7 @@ def _train_or_reuse_cnn_config(
     resume: bool,
     partition_fingerprint: str,
 ) -> dict[str, Any]:
-    """Train a single CNN TrainConfig or reuse its protocol-verified checkpoint, returning val probs and metadata."""
+    """Train a single multimodal TrainConfig or reuse its protocol-verified checkpoint."""
     completed_runs = _load_completed_gpu_run_log(cfg.runs_csv_path) if resume else {}
     completed_provenance = _load_completed_gpu_run_provenance(cfg.runs_csv_path) if resume else {}
     reusable, payload, reason = (
@@ -2373,11 +1335,7 @@ def _train_or_reuse_cnn_config(
             expected_partition_fingerprint=partition_fingerprint,
         )
         if resume
-        else (
-            False,
-            None,
-            "resume_disabled",
-        )
+        else (False, None, "resume_disabled")
     )
 
     if reusable and payload is not None:
@@ -2387,9 +1345,8 @@ def _train_or_reuse_cnn_config(
         train_time_sec = float(run_record.get("train_time_min", np.nan)) * 60.0
         source_origin = "reused_checkpoint"
     else:
-        # Durably invalidate any prior completed record before writing new checkpoints for this run_id.
         _invalidate_completed_run_record(cfg.run_id, cfg.runs_csv_path)
-        logger.info("[%s] Training fresh CNN run (%s) on %s...", cfg.run_id, reason, device)
+        logger.info("[%s] Training fresh multimodal run (%s) on %s...", cfg.run_id, reason, device)
         summary: TrainSummary = train_two_stage_visual_model(
             train_df,
             val_df,
@@ -2407,8 +1364,9 @@ def _train_or_reuse_cnn_config(
         train_time_sec = float(summary.train_time_min) * 60.0
         source_origin = "fresh_gpu_run" if device.type == "cuda" else "fresh_cpu_run"
 
-    val_probs = _evaluate_cnn_checkpoint_val(
+    val_probs, metadata_dim = _evaluate_cnn_checkpoint_val(
         cfg,
+        train_df,
         val_df,
         y_val,
         raw_dir=raw_dir,
@@ -2428,18 +1386,23 @@ def _train_or_reuse_cnn_config(
         "checkpoint": format_display_path(cfg.checkpoint_path),
         "drop_path_rate": cfg.drop_path_rate,
         "effective_batch_size": cfg.batch_size * cfg.grad_accum_steps,
+        "fusion_mode": cfg.fusion_mode,
         "grad_accum_steps": cfg.grad_accum_steps,
         "head_dropout": cfg.head_dropout,
         "imbalance_strategy": cfg.imbalance_strategy,
+        "include_age_missing": cfg.include_age_missing,
+        "include_metadata_interactions": cfg.include_metadata_interactions,
         "lr_backbone": cfg.lr_backbone,
         "lr_head": cfg.lr_head,
+        "metadata_dim": metadata_dim,
+        "modality_dropout_p": cfg.modality_dropout_p,
         "pretrained": cfg.pretrained,
         "sampler_power": cfg.sampler_power if cfg.imbalance_strategy == "weighted_sampler" else None,
         "stage1_epochs": cfg.stage1_epochs,
         "stage2_epochs": cfg.stage2_epochs,
         "total_epochs": cfg.stage1_epochs + cfg.stage2_epochs,
         "tta_views": 1,
-        "use_metadata": False,
+        "use_metadata": True,
         "weight_decay": cfg.weight_decay,
     }
     return {
@@ -2489,7 +1452,7 @@ def run_controlled_cnn_group(
     expected_splits: Mapping[str, int] | None = None,
     verify_leakage: bool = True,
 ) -> list[dict[str, Any]]:
-    """Run controlled 2x2 (Raw default, Raw + Tuning, optional Step 1, EDA default, EDA + Tuning) for one visual CNN."""
+    """Run controlled multimodal 2x2 (Raw default, Raw + Tuning, EDA default, EDA + Tuning) for one backbone."""
     seed_everything(seed)
     train_df, val_df, _, y_val = _prepare_train_val(
         labels_df,
@@ -2531,7 +1494,6 @@ def run_controlled_cnn_group(
     spec: ControlledCnnSpec = bundle["spec"]
     cfg_raw: TrainConfig = bundle["raw"]
     raw_tune_trials: tuple[TrainConfig, ...] = bundle["raw_tune_trials"]
-    cfg_intermediate: TrainConfig | None = bundle["intermediate"]
     cfg_eda: TrainConfig = bundle["eda"]
     tune_trials: tuple[TrainConfig, ...] = bundle["tune_trials"]
 
@@ -2550,16 +1512,11 @@ def run_controlled_cnn_group(
         resume=effective_resume,
         partition_fingerprint=partition_fp,
     )
-    raw_label = (
-        "Bước 0: EfficientNet-B0 thô (Không EDA, 1 giai đoạn, Unweighted CE)"
-        if spec.backbone_name == "efficientnet_b0"
-        else f"{spec.display_name} thô (Không EDA, 1 giai đoạn, Unweighted CE)"
-    )
     rows.append(
         compute_comparison_row(
             experiment_id=cfg_raw.run_id,
             track=spec.track,
-            label_vi=raw_label,
+            label_vi=f"{spec.display_name}: Không EDA, không tinh chỉnh (concat, 1 giai đoạn, Unweighted CE)",
             has_eda_preprocessing=False,
             has_imbalance_handling=False,
             has_tuning=False,
@@ -2579,7 +1536,6 @@ def run_controlled_cnn_group(
         )
     )
 
-    # Execute real hyperparameter tuning search on the No-EDA (Raw) branch across pre-specified lr_backbone grid.
     raw_trial_results: list[dict[str, Any]] = []
     raw_trial_log: list[dict[str, Any]] = []
     raw_total_search_sec = 0.0
@@ -2628,12 +1584,12 @@ def run_controlled_cnn_group(
         "selected_lr_backbone": float(raw_winner_entry["lr_backbone"]),
         "selected_run_id": str(raw_winner_entry["run_id"]),
         "selection_criterion": "val_balanced_accuracy",
-        "selection_note": "Selected on val (n=2448) over pre-specified raw lr_backbone grid; test remains locked.",
+        "selection_note": "Selected on val over pre-specified raw lr_backbone grid; test remains locked.",
         "trial_log": raw_trial_log,
     }
     raw_lr_grid_str = ", ".join(f"{float(t['lr_backbone']):g}" for t in raw_trial_log)
     raw_tuned_notes = (
-        f"Controlled No-EDA + Tuning ({spec.display_name}, image-only, no aug, 0+8 ep, unweighted_ce, "
+        f"Controlled No-EDA + Tuning ({spec.display_name}, concat, 13-dim meta, no aug, 0+8 ep, unweighted_ce, "
         f"eff_bs={spec.effective_batch_size}): val-selected over lr_backbone in {{{raw_lr_grid_str}}}; "
         f"winner={raw_winner_entry['run_id']} (lr_bb={float(raw_winner_entry['lr_backbone']):g}, "
         f"default_won={raw_default_won})."
@@ -2646,7 +1602,7 @@ def run_controlled_cnn_group(
         compute_comparison_row(
             experiment_id=spec.raw_tuned_run_id,
             track=spec.track,
-            label_vi=f"{spec.display_name} thô + Tinh chỉnh siêu tham số (Không EDA, chọn trên val)",
+            label_vi=f"{spec.display_name}: Không EDA, có tinh chỉnh tốc độ học (chọn trên val)",
             has_eda_preprocessing=False,
             has_imbalance_handling=False,
             has_tuning=True,
@@ -2669,44 +1625,6 @@ def run_controlled_cnn_group(
     if only_raw_tuning:
         return rows
 
-    if cfg_intermediate is not None:
-        inter_res = _train_or_reuse_cnn_config(
-            train_df,
-            val_df,
-            y_val,
-            cfg_intermediate,
-            raw_dir=raw_dir,
-            device=run_device,
-            num_workers=num_workers,
-            use_amp=use_amp,
-            seed=seed,
-            resume=effective_resume,
-            partition_fingerprint=partition_fp,
-        )
-        rows.append(
-            compute_comparison_row(
-                experiment_id=cfg_intermediate.run_id,
-                track=spec.track,
-                label_vi="Bước 1: +Augmentation soi da & Khởi động 2 giai đoạn (Unweighted CE)",
-                has_eda_preprocessing=True,
-                has_imbalance_handling=False,
-                has_tuning=False,
-                model_family=spec.display_name,
-                hardware=hw_name,
-                seed=seed,
-                best_epoch=inter_res["best_epoch"],
-                train_time_sec=inter_res["train_time_sec"],
-                params=inter_res["params"],
-                y_val=y_val,
-                val_probs=inter_res["val_probs"],
-                tau_star=tau_star,
-                notes=cfg_intermediate.notes,
-                model_group=spec.model_group,
-                stage_role="auxiliary_effb0_step1",
-                source_origin=inter_res["source_origin"],
-            )
-        )
-
     eda_res = _train_or_reuse_cnn_config(
         train_df,
         val_df,
@@ -2720,42 +1638,36 @@ def run_controlled_cnn_group(
         resume=effective_resume,
         partition_fingerprint=partition_fp,
     )
-    eda_label = (
-        "Bước 2: +Xử lý lệch lớp WeightedRandomSampler từ EDA (chưa Tuning)"
-        if spec.backbone_name == "efficientnet_b0"
-        else f"{spec.display_name} + EDA (Aug soi da, 2 giai đoạn, WeightedSampler)"
+    rows.append(
+        compute_comparison_row(
+            experiment_id=cfg_eda.run_id,
+            track=spec.track,
+            label_vi=f"{spec.display_name}: Có EDA, không tinh chỉnh (Gated Fusion, 2 giai đoạn, WeightedSampler)",
+            has_eda_preprocessing=True,
+            has_imbalance_handling=True,
+            has_tuning=False,
+            model_family=spec.display_name,
+            hardware=hw_name,
+            seed=seed,
+            best_epoch=eda_res["best_epoch"],
+            train_time_sec=eda_res["train_time_sec"],
+            params=eda_res["params"],
+            y_val=y_val,
+            val_probs=eda_res["val_probs"],
+            tau_star=tau_star,
+            notes=cfg_eda.notes,
+            model_group=spec.model_group,
+            stage_role="eda",
+            source_origin=eda_res["source_origin"],
+        )
     )
-    eda_row = compute_comparison_row(
-        experiment_id=cfg_eda.run_id,
-        track=spec.track,
-        label_vi=eda_label,
-        has_eda_preprocessing=True,
-        has_imbalance_handling=True,
-        has_tuning=False,
-        model_family=spec.display_name,
-        hardware=hw_name,
-        seed=seed,
-        best_epoch=eda_res["best_epoch"],
-        train_time_sec=eda_res["train_time_sec"],
-        params=eda_res["params"],
-        y_val=y_val,
-        val_probs=eda_res["val_probs"],
-        tau_star=tau_star,
-        notes=cfg_eda.notes,
-        model_group=spec.model_group,
-        stage_role="eda",
-        source_origin=eda_res["source_origin"],
-    )
-    rows.append(eda_row)
 
-    # Execute real hyperparameter tuning search across pre-specified lr_backbone candidates on EDA branch.
     trial_results: list[dict[str, Any]] = []
     trial_log: list[dict[str, Any]] = []
     total_search_sec = 0.0
     for trial_cfg in tune_trials:
         if trial_cfg.run_id == cfg_eda.run_id:
             res = eda_res
-            cal_metrics = compute_calibration_metrics(y_val, res["val_probs"])
         else:
             res = _train_or_reuse_cnn_config(
                 train_df,
@@ -2770,8 +1682,7 @@ def run_controlled_cnn_group(
                 resume=effective_resume,
                 partition_fingerprint=partition_fp,
             )
-            cal_metrics = compute_calibration_metrics(y_val, res["val_probs"])
-
+        cal_metrics = compute_calibration_metrics(y_val, res["val_probs"])
         trial_time = float(res["train_time_sec"]) if np.isfinite(res["train_time_sec"]) else 0.0
         total_search_sec += trial_time
         trial_entry = {
@@ -2799,12 +1710,12 @@ def run_controlled_cnn_group(
         "selected_lr_backbone": float(winner_entry["lr_backbone"]),
         "selected_run_id": str(winner_entry["run_id"]),
         "selection_criterion": "val_balanced_accuracy",
-        "selection_note": "Selected on val (n=2448) over pre-specified lr_backbone grid; test remains locked.",
+        "selection_note": "Selected on val over pre-specified EDA lr_backbone grid; test remains locked.",
         "trial_log": trial_log,
     }
     lr_grid_str = ", ".join(f"{float(t['lr_backbone']):g}" for t in trial_log)
     tuned_notes = (
-        f"Controlled EDA + Tuning ({spec.display_name}, image-only, 2+6 ep, eff_bs={spec.effective_batch_size}): "
+        f"Controlled EDA + Tuning ({spec.display_name}, gated, 29-dim meta, 2+6 ep, eff_bs={spec.effective_batch_size}): "
         f"val-selected over lr_backbone in {{{lr_grid_str}}}; winner={winner_entry['run_id']} "
         f"(lr_bb={float(winner_entry['lr_backbone']):g}, default_won={default_won})."
     )
@@ -2816,7 +1727,7 @@ def run_controlled_cnn_group(
         compute_comparison_row(
             experiment_id=spec.tuned_run_id,
             track=spec.track,
-            label_vi=f"{spec.display_name} + EDA + Tinh chỉnh siêu tham số (chọn trên val)",
+            label_vi=f"{spec.display_name}: Có EDA, có tinh chỉnh tốc độ học (chọn trên val)",
             has_eda_preprocessing=True,
             has_imbalance_handling=True,
             has_tuning=True,
@@ -2838,142 +1749,6 @@ def run_controlled_cnn_group(
     return rows
 
 
-def run_controlled_dl_experiments(
-    labels_df: pd.DataFrame,
-    *,
-    tau_star: float | None = None,
-    raw_dir: Path = RAW_DATA_DIR,
-    checkpoint_dir: Path = MODELS_DIR,
-    runs_csv_path: Path = DEFAULT_EDA_GPU_RUNS_CSV_PATH,
-    device: torch.device | None = None,
-    num_workers: int = 2,
-    seed: int = DEFAULT_SEED,
-    pretrained: bool = True,
-    use_amp: bool = True,
-    hardware_label: str | None = None,
-    expected_splits: Mapping[str, int] | None = None,
-    verify_leakage: bool = True,
-) -> tuple[list[dict[str, Any]], tuple[TrainSummary, TrainSummary, TrainSummary]]:
-    """Train and evaluate the 3 legacy controlled EfficientNet-B0 ladder runs strictly on train/val."""
-    seed_everything(seed)
-    train_df, val_df, _, y_val = _prepare_train_val(
-        labels_df,
-        eval_split="val",
-        expected_splits=expected_splits,
-        verify_leakage=verify_leakage,
-    )
-    partition_fp = compute_train_val_fingerprint(labels_df)
-    custom_splits = is_custom_splits_mode(expected_splits, labels_df)
-    effective_checkpoint_dir = resolve_partition_artifact_dir(
-        checkpoint_dir,
-        partition_fingerprint=partition_fp,
-        is_custom_split=custom_splits,
-    )
-    effective_runs_csv_path = resolve_partition_artifact_file(
-        runs_csv_path,
-        partition_fingerprint=partition_fp,
-        is_custom_split=custom_splits,
-    )
-    run_device = device if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    hw_name = hardware_label or (
-        torch.cuda.get_device_name(0) if run_device.type == "cuda" and torch.cuda.is_available() else "CPU"
-    )
-
-    configs = build_controlled_dl_train_configs(
-        checkpoint_dir=effective_checkpoint_dir,
-        runs_csv_path=effective_runs_csv_path,
-        num_workers=num_workers,
-        seed=seed,
-        pretrained=pretrained,
-        use_amp=use_amp,
-    )
-    validate_controlled_dl_invariants(configs)
-
-    meta_specs: tuple[tuple[str, bool, bool, str], ...] = (
-        ("Bước 0: EfficientNet-B0 thô (Không EDA, 1 giai đoạn, Unweighted CE)", False, False, "no_eda"),
-        ("Bước 1: +Augmentation soi da & Khởi động 2 giai đoạn (Unweighted CE)", True, False, "auxiliary_effb0_step1"),
-        ("Bước 2: +Xử lý lệch lớp WeightedRandomSampler từ EDA (chưa Tuning)", True, True, "eda"),
-    )
-
-    rows: list[dict[str, Any]] = []
-    summaries: list[TrainSummary] = []
-
-    for cfg, (label_vi, has_eda, has_imb, role) in zip(configs, meta_specs, strict=True):
-        _invalidate_completed_run_record(cfg.run_id, cfg.runs_csv_path)
-        summary = train_two_stage_visual_model(
-            train_df,
-            val_df,
-            cfg,
-            raw_dir=raw_dir,
-            device=run_device,
-            log_to_csv=True,
-        )
-        _record_completed_run_provenance(
-            cfg,
-            summary,
-            partition_fingerprint=partition_fp,
-        )
-        summaries.append(summary)
-
-        val_probs = _evaluate_cnn_checkpoint_val(
-            cfg,
-            val_df,
-            y_val,
-            raw_dir=raw_dir,
-            device=run_device,
-            num_workers=num_workers,
-            use_amp=use_amp,
-            seed=seed,
-        )
-        assert summary.checkpoint_path is not None
-        params_payload: dict[str, Any] = {
-            "aug_level": cfg.aug_level,
-            "backbone_name": "efficientnet_b0",
-            "batch_size": cfg.batch_size,
-            "checkpoint": format_display_path(summary.checkpoint_path),
-            "drop_path_rate": cfg.drop_path_rate,
-            "effective_batch_size": cfg.batch_size * cfg.grad_accum_steps,
-            "grad_accum_steps": cfg.grad_accum_steps,
-            "head_dropout": cfg.head_dropout,
-            "imbalance_strategy": cfg.imbalance_strategy,
-            "lr_backbone": cfg.lr_backbone,
-            "lr_head": cfg.lr_head,
-            "pretrained": cfg.pretrained,
-            "sampler_power": cfg.sampler_power if cfg.imbalance_strategy == "weighted_sampler" else None,
-            "stage1_epochs": cfg.stage1_epochs,
-            "stage2_epochs": cfg.stage2_epochs,
-            "total_epochs": cfg.stage1_epochs + cfg.stage2_epochs,
-            "tta_views": 1,
-            "use_metadata": False,
-            "weight_decay": cfg.weight_decay,
-        }
-        rows.append(
-            compute_comparison_row(
-                experiment_id=cfg.run_id,
-                track=TRACK_DL_EFFB0,
-                label_vi=label_vi,
-                has_eda_preprocessing=has_eda,
-                has_imbalance_handling=has_imb,
-                has_tuning=False,
-                model_family="EfficientNet-B0",
-                hardware=hw_name,
-                seed=seed,
-                best_epoch=summary.best_epoch,
-                train_time_sec=summary.train_time_min * 60.0,
-                params=params_payload,
-                y_val=y_val,
-                val_probs=val_probs,
-                tau_star=tau_star,
-                notes=cfg.notes,
-                model_group="efficientnet_b0",
-                stage_role=role,
-                source_origin="fresh_gpu_run" if run_device.type == "cuda" else "fresh_cpu_run",
-            )
-        )
-
-    return rows, (summaries[0], summaries[1], summaries[2])
-
-
 def evaluate_locked_ensemble_val_row(
     labels_df: pd.DataFrame,
     *,
@@ -2984,7 +1759,7 @@ def evaluate_locked_ensemble_val_row(
     expected_splits: Mapping[str, int] | None = None,
     verify_leakage: bool = True,
 ) -> dict[str, Any]:
-    """Evaluate the locked H4 3-generation ensemble + TTA 4x + T* directly from models/val_logits.npz."""
+    """Evaluate the locked 3-generation ensemble + TTA 4x + T* directly from models/val_logits.npz."""
     _, val_df, _, y_val = _prepare_train_val(
         labels_df,
         eval_split="val",
@@ -3019,7 +1794,7 @@ def evaluate_locked_ensemble_val_row(
         has_imbalance_handling=True,
         has_tuning=True,
         model_family="Tổ hợp 3 thế hệ (TTA 4x + T*)",
-        hardware="RTX 2050 (locked H4 val_logits)",
+        hardware="GPU (locked val_logits)",
         seed=seed,
         best_epoch=None,
         train_time_sec=None,
@@ -3027,7 +1802,7 @@ def evaluate_locked_ensemble_val_row(
         y_val=y_val,
         val_probs=cal_probs,
         tau_star=tau_star,
-        notes="Loaded directly from locked models/val_logits.npz with T*=0.974349 and tau*=0.323234.",
+        notes="Loaded directly from locked models/val_logits.npz with locked T* and tau*.",
         model_group="ensemble_reference",
         stage_role="auxiliary_ensemble",
         source_origin="locked_h4_val_logits",
@@ -3035,7 +1810,7 @@ def evaluate_locked_ensemble_val_row(
 
 
 def validate_eda_comparison_table(df: pd.DataFrame) -> None:
-    """Validate schema, preserved 13/23 milestones, 26-row uniqueness, and isolated 2x2 CNN invariants."""
+    """Validate canonical 13-row schema, uniqueness, and isolated 2x2 multimodal invariants."""
     if tuple(df.columns) != EDA_COMPARISON_COLUMNS:
         raise ValueError(
             f"Schema mismatch: expected {len(EDA_COMPARISON_COLUMNS)} canonical columns, got {list(df.columns)}."
@@ -3045,58 +1820,15 @@ def validate_eda_comparison_table(df: pd.DataFrame) -> None:
         dups = sorted({eid for eid in exp_ids if exp_ids.count(eid) > 1})
         raise ValueError(f"Duplicate experiment_id entries found: {dups}")
 
-    id_set = set(exp_ids)
-    missing_legacy = [eid for eid in LEGACY_13_EDA_COMPARISON_IDS if eid not in id_set]
-    if missing_legacy:
-        raise ValueError(f"Missing preserved legacy 13 milestones: {missing_legacy}")
-
-    missing_23 = [eid for eid in LEGACY_23_EDA_COMPARISON_IDS if eid not in id_set]
-    if missing_23:
-        raise ValueError(f"Missing preserved 23 milestones: {missing_23}")
-
-    missing_expected = [eid for eid in EXPECTED_EDA_COMPARISON_IDS if eid not in id_set]
-    if missing_expected:
-        raise ValueError(f"Missing required 26-row comparison milestones: {missing_expected}")
+    if tuple(exp_ids) != EXPECTED_EDA_COMPARISON_IDS:
+        missing = [eid for eid in EXPECTED_EDA_COMPARISON_IDS if eid not in set(exp_ids)]
+        extra = [eid for eid in exp_ids if eid not in set(EXPECTED_EDA_COMPARISON_IDS)]
+        raise ValueError(
+            f"Comparison table must match exact 13-row schema (missing={missing}, extra={extra}, count={len(exp_ids)})."
+        )
 
     by_id = df.set_index("experiment_id")
 
-    dummy_row = by_id.loc["dummy_most_frequent"]
-    if bool(dummy_row["has_tuning"]):
-        raise ValueError("dummy_most_frequent must not have fake tuning (has_tuning=True).")
-
-    for group in MAIN_CHART_GROUPS:
-        triplet_ids = (group.no_eda_id, group.eda_id, group.eda_tuned_id)
-        parsed_params: list[dict[str, Any]] = []
-        seeds: set[int] = set()
-        for eid in triplet_ids:
-            row = by_id.loc[eid]
-            bal_acc = float(row["val_balanced_accuracy"])
-            macro_f1 = float(row["val_macro_f1"])
-            if not np.isfinite(bal_acc) or not (0.0 < bal_acc <= 1.0):
-                raise ValueError(f"{eid}: invalid val_balanced_accuracy={bal_acc}")
-            if not np.isfinite(macro_f1) or not (0.0 < macro_f1 <= 1.0):
-                raise ValueError(f"{eid}: invalid val_macro_f1={macro_f1}")
-            seeds.add(int(row["seed"]))
-            try:
-                params = json.loads(str(row["params_json"]))
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"{eid}: invalid params_json: {exc}") from exc
-            if not isinstance(params, dict):
-                raise ValueError(f"{eid}: params_json must decode to a JSON object.")
-            parsed_params.append(params)
-
-        if len(seeds) != 1:
-            raise ValueError(f"{group.group_key}: inconsistent seeds across columns: {sorted(seeds)}")
-
-        if group.is_multimodal_fe4:
-            for eid, params in zip(triplet_ids, parsed_params, strict=True):
-                if not bool(params.get("include_metadata", False)):
-                    raise ValueError(f"{eid}: FE-4 multimodal group requires include_metadata=True.")
-                bb = params.get("backbone_name")
-                if bb is not None and canonicalize_backbone_name(str(bb)) != group.expected_backbone:
-                    raise ValueError(f"{eid}: wrong backbone {bb!r}, expected {group.expected_backbone!r}.")
-
-    # Strict 2x2 validation for each of the 3 CNN architectures (4 columns per backbone).
     for cnn_group in CNN_2X2_CHART_GROUPS:
         quad_ids = (
             cnn_group.raw_default_id,
@@ -3129,12 +1861,12 @@ def validate_eda_comparison_table(df: pd.DataFrame) -> None:
             raw_bb = params.get("backbone_name")
             if raw_bb is None or canonicalize_backbone_name(str(raw_bb)) != cnn_group.backbone_name:
                 raise ValueError(f"{eid}: wrong CNN backbone {raw_bb!r}, expected {cnn_group.backbone_name!r}.")
-            if bool(params.get("use_metadata", False)):
-                raise ValueError(f"{eid}: single-CNN column must not use metadata.")
+            if not bool(params.get("use_metadata", False)):
+                raise ValueError(f"{eid}: controlled multimodal column requires use_metadata=True.")
             if int(params.get("tta_views", 1)) != 1:
-                raise ValueError(f"{eid}: single-CNN column must not apply TTA.")
+                raise ValueError(f"{eid}: single-model column must not apply TTA.")
             if "checkpoints" in params or "weights" in params:
-                raise ValueError(f"{eid}: ensemble payload must not appear in a single-CNN column.")
+                raise ValueError(f"{eid}: ensemble payload must not appear in a single-model column.")
             total_ep = int(params.get("stage1_epochs", 0)) + int(params.get("stage2_epochs", 0))
             if total_ep < 1:
                 raise ValueError(f"{eid}: missing or non-positive epoch budget.")
@@ -3162,7 +1894,6 @@ def validate_eda_comparison_table(df: pd.DataFrame) -> None:
         if len(pretrained_set) != 1:
             raise ValueError(f"{cnn_group.backbone_name}: mismatched pretrained flags across 2x2 columns.")
 
-        # Enforce branch-specific Raw vs EDA protocol invariants.
         for raw_idx in (0, 1):
             raw_eid = quad_ids[raw_idx]
             raw_row = by_id.loc[raw_eid]
@@ -3173,8 +1904,15 @@ def validate_eda_comparison_table(df: pd.DataFrame) -> None:
                 str(rp.get("aug_level", "")) != "none"
                 or int(rp.get("stage1_epochs", -1)) != 0
                 or str(rp.get("imbalance_strategy", "")) != "unweighted_ce"
+                or str(rp.get("fusion_mode", "")) != "concat"
+                or not np.isclose(float(rp.get("modality_dropout_p", -1.0)), 0.0)
+                or bool(rp.get("include_metadata_interactions", True))
+                or bool(rp.get("include_age_missing", True))
             ):
-                raise ValueError(f"{raw_eid}: No-EDA row must keep aug_level='none', stage1_epochs=0, unweighted_ce.")
+                raise ValueError(
+                    f"{raw_eid}: No-EDA row must keep aug='none', stage1_epochs=0, unweighted_ce, "
+                    "concat fusion, modality_dropout_p=0.0, minimal 13-dim metadata."
+                )
 
         for eda_idx in (2, 3):
             eda_eid = quad_ids[eda_idx]
@@ -3186,10 +1924,16 @@ def validate_eda_comparison_table(df: pd.DataFrame) -> None:
                 str(ep.get("aug_level", "")) != "medium"
                 or int(ep.get("stage1_epochs", -1)) != 2
                 or str(ep.get("imbalance_strategy", "")) != "weighted_sampler"
+                or str(ep.get("fusion_mode", "")) != "gated"
+                or not np.isclose(float(ep.get("modality_dropout_p", -1.0)), 0.3)
+                or not bool(ep.get("include_metadata_interactions", False))
+                or not bool(ep.get("include_age_missing", False))
             ):
-                raise ValueError(f"{eda_eid}: EDA row must keep aug_level='medium', stage1_epochs=2, weighted_sampler.")
+                raise ValueError(
+                    f"{eda_eid}: EDA row must keep aug='medium', stage1_epochs=2, weighted_sampler, "
+                    "gated fusion, modality_dropout_p=0.3, full 29-dim EDA metadata."
+                )
 
-        # Validate both tuning rows (raw_tuned and eda_tuned) have real, non-overlapping trial logs & honest selection.
         trial_run_sets: list[set[str]] = []
         trial_ckpt_sets: list[set[str]] = []
         for tuned_idx, default_eid in ((1, cnn_group.raw_default_id), (3, cnn_group.eda_default_id)):
@@ -3253,7 +1997,7 @@ def save_comparison_csv_atomically(
     df: pd.DataFrame,
     output_path: Path = DEFAULT_EDA_COMPARISON_CSV_PATH,
 ) -> Path:
-    """Atomically write the extended EDA vs No-EDA comparison CSV."""
+    """Atomically write the 13-row multimodal EDA vs No-EDA comparison CSV."""
     target = Path(output_path)
     ensure_dir(target.parent)
     ordered = df[list(EDA_COMPARISON_COLUMNS)]
@@ -3271,8 +2015,6 @@ def save_comparison_csv_atomically(
             tmp_path = Path(handle.name)
             ordered.to_csv(handle, index=False)
         os.replace(tmp_path, target)
-        # Drop any stale provenance sidecar until verified input digests are explicitly attested.
-        get_comparison_csv_provenance_path(target).unlink(missing_ok=True)
     except Exception:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -3303,7 +2045,7 @@ def _plot_cnn_2x2_metric_chart(
     dpi: int = 300,
     y_max_pct: float | None = None,
 ) -> Path:
-    """Render a standalone 300 DPI 3-CNN x 4-bar grouped percentage chart with zero clutter."""
+    """Render a standalone 300 DPI 3-model x 4-bar grouped percentage chart on val."""
     validate_eda_comparison_table(df)
     apply_publication_style(figure_dpi=150, savefig_dpi=max(int(dpi), 300))
     by_id = df.set_index("experiment_id")
@@ -3359,7 +2101,7 @@ def _plot_cnn_2x2_metric_chart(
         ax.set_xlim(x[0] - 0.62, x[-1] + 0.62)
         ax.set_ylim(0.0, upper_pct)
         ax.set_ylabel(y_label_vi, fontsize=10.2)
-        ax.set_title(title_vi, fontsize=11.6, fontweight="bold", pad=44)
+        ax.set_title(title_vi, fontsize=11.4, fontweight="bold", pad=44)
         ax.legend(
             loc="lower center",
             bbox_to_anchor=(0.5, 1.015),
@@ -3385,13 +2127,13 @@ def plot_eda_vs_no_eda_comparison(
     dpi: int = 300,
     y_max_pct: float | None = None,
 ) -> Path:
-    """Plot standalone 300 DPI 3-CNN x 4-bar Balanced Accuracy (%) chart on val."""
+    """Plot standalone 300 DPI 3-multimodal-model x 4-bar Balanced Accuracy (%) chart on val."""
     return _plot_cnn_2x2_metric_chart(
         df,
         output_path,
         metric_col="val_balanced_accuracy",
-        y_label_vi="Balanced Accuracy trên tập validation (%)",
-        title_vi="So sánh Balanced Accuracy (%) trên tập validation theo Không EDA / Có EDA và Tinh chỉnh",
+        y_label_vi="Balanced Accuracy trên tập thẩm định (%)",
+        title_vi="So sánh Balanced Accuracy (%) trên tập thẩm định giữa Không EDA và Có EDA (Ảnh + Siêu dữ liệu)",
         dpi=dpi,
         y_max_pct=y_max_pct,
     )
@@ -3404,13 +2146,13 @@ def plot_eda_vs_no_eda_macro_f1(
     dpi: int = 300,
     y_max_pct: float | None = None,
 ) -> Path:
-    """Plot standalone 300 DPI 3-CNN x 4-bar Macro-F1 (%) chart on val sharing the exact same y-axis scale."""
+    """Plot standalone 300 DPI 3-multimodal-model x 4-bar Macro-F1 (%) chart on val sharing y-axis scale."""
     return _plot_cnn_2x2_metric_chart(
         df,
         output_path,
         metric_col="val_macro_f1",
-        y_label_vi="Macro-F1 trên tập validation (%)",
-        title_vi="So sánh Macro-F1 (%) trên tập validation theo Không EDA / Có EDA và Tinh chỉnh",
+        y_label_vi="Macro-F1 trên tập thẩm định (%)",
+        title_vi="So sánh Macro-F1 (%) trên tập thẩm định giữa Không EDA và Có EDA (Ảnh + Siêu dữ liệu)",
         dpi=dpi,
         y_max_pct=y_max_pct,
     )
@@ -3424,294 +2166,10 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-@dataclass(frozen=True)
-class CpuInputDigestSnapshot:
-    """Immutable SHA-256 digests of labels and frozen train/val embeddings for a comparison run."""
-
-    backbone_name: str
-    labels_csv_sha256: str
-    train_embeddings_sha256: str
-    val_embeddings_sha256: str
-
-
-def capture_cpu_input_digests(
-    *,
-    labels_csv: Path,
-    embeddings_dir: Path,
-    backbone_name: str = DEFAULT_BACKBONE,
-) -> CpuInputDigestSnapshot:
-    """Hash labels CSV and frozen train/val embedding archives once using the shared digest format."""
-    canonical_bb = canonicalize_backbone_name(backbone_name)
-    labels_target = Path(labels_csv)
-    emb_root = Path(embeddings_dir)
-    train_emb = emb_root / f"{canonical_bb}_train.npz"
-    val_emb = emb_root / f"{canonical_bb}_val.npz"
-    for required_path in (labels_target, train_emb, val_emb):
-        if not required_path.is_file():
-            raise FileNotFoundError(f"Missing required CPU comparison input file: {required_path}")
-    return CpuInputDigestSnapshot(
-        backbone_name=canonical_bb,
-        labels_csv_sha256=_file_sha256(labels_target),
-        train_embeddings_sha256=_file_sha256(train_emb),
-        val_embeddings_sha256=_file_sha256(val_emb),
-    )
-
-
-def _assert_cpu_input_digests_unchanged(
-    *,
-    expected: CpuInputDigestSnapshot,
-    labels_csv: Path,
-    embeddings_dir: Path,
-) -> None:
-    """Re-verify labels and embedding digests before publishing so mid-run mutations never get stamped."""
-    try:
-        current = capture_cpu_input_digests(
-            labels_csv=labels_csv,
-            embeddings_dir=embeddings_dir,
-            backbone_name=expected.backbone_name,
-        )
-    except FileNotFoundError as exc:
-        raise RuntimeError(
-            f"Input file disappeared during EDA comparison run before publishing artifacts: {exc}"
-        ) from exc
-
-    changed_fields: list[str] = []
-    if current.labels_csv_sha256 != expected.labels_csv_sha256:
-        changed_fields.append("labels_csv")
-    if current.train_embeddings_sha256 != expected.train_embeddings_sha256:
-        changed_fields.append("train_embeddings")
-    if current.val_embeddings_sha256 != expected.val_embeddings_sha256:
-        changed_fields.append("val_embeddings")
-    if changed_fields:
-        raise RuntimeError(
-            "Input artifacts changed during EDA comparison run before publishing "
-            f"({', '.join(changed_fields)}); aborting without overwriting existing CSV, metadata, or figures."
-        )
-
-
-def get_comparison_csv_provenance_path(csv_path: Path) -> Path:
-    """Return atomic provenance metadata path paired with eda_vs_no_eda_comparison.csv."""
-    target = Path(csv_path)
-    return target.with_name(f"{target.stem}.provenance.json")
-
-
-def write_comparison_csv_provenance_atomically(
-    *,
-    csv_path: Path,
-    labels_csv: Path,
-    embeddings_dir: Path,
-    labels_df: pd.DataFrame,
-    seed: int,
-    backbone_name: str = DEFAULT_BACKBONE,
-    input_digests: CpuInputDigestSnapshot | None = None,
-    partition_fingerprint: str | None = None,
-) -> Path:
-    """Atomically bind a freshly verified comparison CSV to the input snapshot and partition that produced it."""
-    canonical_bb = canonicalize_backbone_name(backbone_name)
-    csv_target = Path(csv_path)
-    if not csv_target.is_file():
-        raise FileNotFoundError(f"Cannot write CSV provenance: missing required file {csv_target}")
-    if input_digests is not None:
-        if input_digests.backbone_name != canonical_bb:
-            raise ValueError(
-                f"Input digest snapshot backbone {input_digests.backbone_name!r} != expected {canonical_bb!r}."
-            )
-        digests = input_digests
-    else:
-        digests = capture_cpu_input_digests(
-            labels_csv=labels_csv,
-            embeddings_dir=embeddings_dir,
-            backbone_name=canonical_bb,
-        )
-    part_fp = partition_fingerprint if partition_fingerprint is not None else compute_train_val_fingerprint(labels_df)
-    payload = {
-        "schema_version": 1,
-        "backbone_name": canonical_bb,
-        "seed": int(seed),
-        "csv_sha256": _file_sha256(csv_target),
-        "labels_csv_sha256": digests.labels_csv_sha256,
-        "train_embeddings_sha256": digests.train_embeddings_sha256,
-        "val_embeddings_sha256": digests.val_embeddings_sha256,
-        "partition_fingerprint": part_fp,
-    }
-    return _write_json_atomically(payload, get_comparison_csv_provenance_path(csv_target))
-
-
-def can_reuse_cpu_comparison_csv(
-    *,
-    existing_csv: Path,
-    labels_csv: Path,
-    embeddings_dir: Path,
-    labels_df: pd.DataFrame,
-    expected_splits: Mapping[str, int] | None,
-    resume: bool,
-    recompute_cpu: bool,
-    seed: int = DEFAULT_SEED,
-    backbone_name: str = DEFAULT_BACKBONE,
-    input_digests: CpuInputDigestSnapshot | None = None,
-    partition_fingerprint: str | None = None,
-) -> tuple[bool, str]:
-    """Allow reusing CPU rows only when canonical reference files, CSV digest, and input provenance all match."""
-    if recompute_cpu:
-        return False, "recompute_cpu_requested"
-    if not resume:
-        return False, "resume_disabled"
-    csv_target = Path(existing_csv)
-    if not csv_target.is_file() or csv_target.stat().st_size == 0:
-        return False, "existing_csv_missing"
-    if expected_splits is None or dict(expected_splits) != dict(EXPECTED_SPLIT_COUNTS):
-        return False, "custom_splits_disables_reuse"
-
-    actual_counts = {split_name: int((labels_df["split"] == split_name).sum()) for split_name in EXPECTED_SPLIT_COUNTS}
-    if actual_counts != dict(EXPECTED_SPLIT_COUNTS):
-        return False, "split_counts_mismatch"
-
-    actual_classes = {cls_name: int((labels_df["label"] == cls_name).sum()) for cls_name in EXPECTED_CLASS_COUNTS}
-    if actual_classes != dict(EXPECTED_CLASS_COUNTS):
-        return False, "class_counts_mismatch"
-
-    canonical_bb = canonicalize_backbone_name(backbone_name)
-    labels_path = Path(labels_csv)
-    emb_path = Path(embeddings_dir)
-    train_emb_path = emb_path / f"{canonical_bb}_train.npz"
-    val_emb_path = emb_path / f"{canonical_bb}_val.npz"
-
-    if not labels_path.is_file():
-        return False, "custom_labels_csv_disables_reuse"
-    if not train_emb_path.is_file() or not val_emb_path.is_file():
-        return False, "custom_embeddings_dir_disables_reuse"
-
-    # Fail closed if any canonical reference file is missing or diverges from the active inputs.
-    canonical_labels = Path(LABELS_CSV_PATH)
-    canonical_train_emb = Path(EMBEDDINGS_DIR) / f"{canonical_bb}_train.npz"
-    canonical_val_emb = Path(EMBEDDINGS_DIR) / f"{canonical_bb}_val.npz"
-    if not canonical_labels.is_file():
-        return False, "canonical_labels_csv_missing"
-    if not canonical_train_emb.is_file():
-        return False, "canonical_train_embeddings_missing"
-    if not canonical_val_emb.is_file():
-        return False, "canonical_val_embeddings_missing"
-
-    if input_digests is not None and input_digests.backbone_name == canonical_bb:
-        digests = input_digests
-    else:
-        digests = capture_cpu_input_digests(
-            labels_csv=labels_path,
-            embeddings_dir=emb_path,
-            backbone_name=canonical_bb,
-        )
-
-    if labels_path.resolve() != canonical_labels.resolve() and digests.labels_csv_sha256 != _file_sha256(
-        canonical_labels
-    ):
-        return False, "custom_labels_csv_disables_reuse"
-    if train_emb_path.resolve() != canonical_train_emb.resolve() and digests.train_embeddings_sha256 != _file_sha256(
-        canonical_train_emb
-    ):
-        return False, "custom_train_embeddings_disables_reuse"
-    if val_emb_path.resolve() != canonical_val_emb.resolve() and digests.val_embeddings_sha256 != _file_sha256(
-        canonical_val_emb
-    ):
-        return False, "custom_val_embeddings_disables_reuse"
-
-    prov_path = get_comparison_csv_provenance_path(csv_target)
-    if not prov_path.is_file() or prov_path.stat().st_size == 0:
-        return False, "cpu_csv_provenance_missing"
-    try:
-        prov = json.loads(prov_path.read_text(encoding="utf-8"))
-    except Exception:
-        return False, "cpu_csv_provenance_invalid"
-    if not isinstance(prov, dict) or prov.get("schema_version") != 1:
-        return False, "cpu_csv_provenance_invalid"
-
-    if str(prov.get("backbone_name", "")) != canonical_bb:
-        return False, "cpu_csv_backbone_mismatch"
-    if prov.get("seed") != int(seed):
-        return False, "cpu_csv_seed_mismatch"
-    if str(prov.get("csv_sha256", "")) != _file_sha256(csv_target):
-        return False, "cpu_csv_digest_mismatch"
-    part_fp = partition_fingerprint if partition_fingerprint is not None else compute_train_val_fingerprint(labels_df)
-    if str(prov.get("partition_fingerprint", "")) != part_fp:
-        return False, "cpu_csv_partition_fingerprint_mismatch"
-    if str(prov.get("labels_csv_sha256", "")) != digests.labels_csv_sha256:
-        return False, "cpu_csv_labels_digest_mismatch"
-    if str(prov.get("train_embeddings_sha256", "")) != digests.train_embeddings_sha256:
-        return False, "cpu_csv_train_embeddings_digest_mismatch"
-    if str(prov.get("val_embeddings_sha256", "")) != digests.val_embeddings_sha256:
-        return False, "cpu_csv_val_embeddings_digest_mismatch"
-
-    return True, "compatible"
-
-
-def _load_reusable_cpu_rows(
-    existing_csv: Path,
-    *,
-    seed: int,
-    expected_backbone: str = DEFAULT_BACKBONE,
-    expected_dummy_val_accuracy: float | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Load verified existing CPU rows from eda_vs_no_eda_comparison.csv when dataset compatibility is confirmed."""
-    if not existing_csv.is_file() or existing_csv.stat().st_size == 0:
-        return {}
-    df = pd.read_csv(existing_csv)
-    if "experiment_id" not in df.columns or "seed" not in df.columns:
-        return {}
-
-    if expected_dummy_val_accuracy is not None:
-        dummy_rows = df.loc[df["experiment_id"].astype(str) == "dummy_most_frequent"]
-        if not dummy_rows.empty:
-            csv_dummy_acc = float(dummy_rows["val_accuracy"].iloc[0])
-            if not np.isclose(csv_dummy_acc, expected_dummy_val_accuracy, atol=1e-4):
-                logger.warning(
-                    "Skipping CPU CSV reuse: dummy val_accuracy %.4f != current %.4f.",
-                    csv_dummy_acc,
-                    expected_dummy_val_accuracy,
-                )
-                return {}
-
-    canonical_bb = canonicalize_backbone_name(expected_backbone)
-    reusable_meta: dict[str, tuple[str, str, str]] = {
-        "tabular_raw_default": (TRACK_TABULAR, "lightgbm_metadata", "no_eda"),
-        "tabular_raw_tuned": (TRACK_TABULAR, "lightgbm_metadata", "auxiliary_raw_tuned"),
-        "tabular_eda_default": (TRACK_TABULAR, "lightgbm_metadata", "eda"),
-        "tabular_eda_tuned": (TRACK_TABULAR, "lightgbm_metadata", "eda_tuned"),
-        "frozen_raw_default": (TRACK_FROZEN, "mobilenetv3_frozen_lr", "no_eda"),
-        "frozen_raw_tuned": (TRACK_FROZEN, "mobilenetv3_frozen_lr", "auxiliary_raw_tuned"),
-        "frozen_eda_default": (TRACK_FROZEN, "mobilenetv3_frozen_lr", "eda"),
-        "frozen_eda_tuned": (TRACK_FROZEN, "mobilenetv3_frozen_lr", "eda_tuned"),
-        "frozen_raw_multimodal_default": (TRACK_FROZEN_MULTIMODAL, "mobilenetv3_metadata_fe4_lr", "no_eda"),
-        "frozen_eda_multimodal_default": (TRACK_FROZEN_MULTIMODAL, "mobilenetv3_metadata_fe4_lr", "eda"),
-        "frozen_eda_multimodal_tuned": (TRACK_FROZEN_MULTIMODAL, "mobilenetv3_metadata_fe4_lr", "eda_tuned"),
-    }
-    loaded: dict[str, dict[str, Any]] = {}
-    for _, row in df.iterrows():
-        eid = str(row["experiment_id"])
-        if eid not in reusable_meta:
-            continue
-        if int(row["seed"]) != int(seed):
-            continue
-        track_name, model_group, stage_role = reusable_meta[eid]
-        rec = dict(row)
-        rec["track"] = track_name
-        rec["model_group"] = model_group
-        rec["stage_role"] = stage_role
-        rec["source_origin"] = "reused_cpu_csv"
-        if eid.startswith("frozen_"):
-            params = json.loads(str(rec["params_json"]))
-            existing_bb = params.get("backbone_name")
-            if existing_bb is not None and canonicalize_backbone_name(str(existing_bb)) != canonical_bb:
-                continue
-            params.setdefault("backbone_name", canonical_bb)
-            rec["params_json"] = json.dumps(params, sort_keys=True)
-        loaded[eid] = rec
-    return loaded
-
-
 def run_full_eda_vs_no_eda_comparison(
     *,
     labels_csv: Path = LABELS_CSV_PATH,
     raw_dir: Path = RAW_DATA_DIR,
-    embeddings_dir: Path = EMBEDDINGS_DIR,
     checkpoint_dir: Path = MODELS_DIR,
     val_logits_path: Path = DEFAULT_VAL_LOGITS_PATH,
     calibration_temp_path: Path = DEFAULT_CALIBRATION_TEMP_PATH,
@@ -3726,30 +2184,17 @@ def run_full_eda_vs_no_eda_comparison(
     pretrained: bool = True,
     use_amp: bool = True,
     resume: bool = True,
-    recompute_cpu: bool = False,
     cnn_backbones: Sequence[str] = CONTROLLED_CNN_ORDER,
     batch_size_overrides: Mapping[str, int] | None = None,
     tune_lr_grid: Sequence[float] = CONTROLLED_CNN_TUNE_LR_GRID,
     expected_splits: Mapping[str, int] | None = None,
 ) -> pd.DataFrame:
-    """Execute or resume all 26 controlled validation-only rows, validate invariants, and export CSV + two 300 DPI PNGs."""
-    # Reject subsets and duplicates before touching files, embeddings, or GPU resources.
+    """Execute or resume all 13 controlled validation-only rows, validate invariants, and export CSV + two 300 DPI PNGs."""
     normalized_backbones = normalize_controlled_cnn_backbones(
         cnn_backbones,
         require_full_set=True,
     )
     seed_everything(seed)
-    # Snapshot canonical inputs before loading labels or computing/reusing CPU baselines to block TOCTOU drift.
-    requested_canonical = expected_splits is not None and dict(expected_splits) == dict(EXPECTED_SPLIT_COUNTS)
-    initial_input_digests: CpuInputDigestSnapshot | None = (
-        capture_cpu_input_digests(
-            labels_csv=Path(labels_csv),
-            embeddings_dir=Path(embeddings_dir),
-            backbone_name=DEFAULT_BACKBONE,
-        )
-        if requested_canonical
-        else None
-    )
     labels_df = load_verified_labels(labels_path=labels_csv, expected_splits=expected_splits)
     partition_fp = compute_train_val_fingerprint(labels_df)
     custom_splits = is_custom_splits_mode(expected_splits, labels_df)
@@ -3779,98 +2224,14 @@ def run_full_eda_vs_no_eda_comparison(
         is_custom_split=custom_splits,
     )
 
-    logger.info("Running Reference: Dummy majority-class baseline (CPU)...")
-    dummy_row = run_dummy_reference_experiment(
-        labels_df,
-        eval_split="val",
-        expected_splits=expected_splits,
-        seed=seed,
-        verify_leakage=False,
-    )
-
-    allow_cpu_reuse, reuse_reason = can_reuse_cpu_comparison_csv(
-        existing_csv=effective_output_csv,
-        labels_csv=Path(labels_csv),
-        embeddings_dir=Path(embeddings_dir),
-        labels_df=labels_df,
-        expected_splits=expected_splits,
-        resume=resume,
-        recompute_cpu=recompute_cpu,
-        seed=seed,
-        backbone_name=DEFAULT_BACKBONE,
-        input_digests=initial_input_digests,
-        partition_fingerprint=partition_fp,
-    )
-    if allow_cpu_reuse:
-        existing_cpu = _load_reusable_cpu_rows(
-            effective_output_csv,
-            seed=seed,
-            expected_backbone=DEFAULT_BACKBONE,
-            expected_dummy_val_accuracy=float(dummy_row["val_accuracy"]),
-        )
-    else:
-        logger.info("CPU CSV reuse disabled (%s); recomputing CPU rows from current dataset.", reuse_reason)
-        existing_cpu = {}
-
     effective_cnn_resume = bool(resume and not custom_splits)
     if resume and not effective_cnn_resume:
         logger.info("CNN checkpoint reuse disabled in custom-splits mode to prevent cross-dataset contamination.")
 
-    tab_ids = ("tabular_raw_default", "tabular_raw_tuned", "tabular_eda_default", "tabular_eda_tuned")
-    if all(eid in existing_cpu for eid in tab_ids):
-        logger.info("Reusing verified 4 Tabular LightGBM rows from %s", format_display_path(effective_output_csv))
-        tabular_rows = [existing_cpu[eid] for eid in tab_ids]
-    else:
-        logger.info("Running Cluster 1: Tabular Metadata 2x2 (LightGBM, CPU)...")
-        tabular_rows = run_tabular_2x2_experiments(
-            labels_df,
-            tau_star=None,
-            eval_split="val",
-            expected_splits=expected_splits,
-            seed=seed,
-            verify_leakage=False,
-        )
-
-    frz_img_ids = ("frozen_raw_default", "frozen_raw_tuned", "frozen_eda_default", "frozen_eda_tuned")
-    fe4_ids = ("frozen_raw_multimodal_default", "frozen_eda_multimodal_default", "frozen_eda_multimodal_tuned")
-    if all(eid in existing_cpu for eid in (*frz_img_ids, *fe4_ids)):
-        logger.info(
-            "Reusing verified 7 Frozen MobileNetV3 + FE-4 rows from %s", format_display_path(effective_output_csv)
-        )
-        frozen_rows = [existing_cpu[eid] for eid in (*frz_img_ids, *fe4_ids)]
-    elif all(eid in existing_cpu for eid in (*frz_img_ids, "frozen_eda_multimodal_tuned")):
-        logger.info("Reusing 5 legacy Frozen rows and computing missing 2 FE-4 No-EDA/EDA rows (CPU)...")
-        fe4_missing = run_frozen_multimodal_triplet_experiments(
-            labels_df,
-            tau_star=None,
-            embeddings_dir=embeddings_dir,
-            eval_split="val",
-            expected_splits=expected_splits,
-            seed=seed,
-            verify_leakage=False,
-            skip_tuned=True,
-        )
-        frozen_rows = [
-            *[existing_cpu[eid] for eid in frz_img_ids],
-            *fe4_missing,
-            existing_cpu["frozen_eda_multimodal_tuned"],
-        ]
-    else:
-        logger.info("Running Cluster 2: Frozen Embeddings 2x2 + Multimodal FE-4 triplet (CPU)...")
-        frozen_rows = run_frozen_2x2_experiments(
-            labels_df,
-            tau_star=None,
-            embeddings_dir=embeddings_dir,
-            eval_split="val",
-            expected_splits=expected_splits,
-            seed=seed,
-            verify_leakage=False,
-        )
-
     cnn_rows: list[dict[str, Any]] = []
     overrides = dict(batch_size_overrides) if batch_size_overrides is not None else {}
     for canonical_bb in normalized_backbones:
-        logger.info("Running Controlled CNN Group: %s (resume=%s)...", canonical_bb, effective_cnn_resume)
+        logger.info("Running Controlled Multimodal Group: %s (resume=%s)...", canonical_bb, effective_cnn_resume)
         group_rows = run_controlled_cnn_group(
             labels_df,
             canonical_bb,
@@ -3901,7 +2262,7 @@ def run_full_eda_vs_no_eda_comparison(
         verify_leakage=False,
     )
 
-    all_rows = [dummy_row, *tabular_rows, *frozen_rows, *cnn_rows, ensemble_row]
+    all_rows = [*cnn_rows, ensemble_row]
     comparison_df = attach_track_deltas(all_rows)
 
     order_idx = {eid: idx for idx, eid in enumerate(EXPECTED_EDA_COMPARISON_IDS)}
@@ -3912,26 +2273,7 @@ def run_full_eda_vs_no_eda_comparison(
         .reset_index(drop=True)
     )
     validate_eda_comparison_table(comparison_df)
-    if not custom_splits:
-        assert initial_input_digests is not None
-        _assert_cpu_input_digests_unchanged(
-            expected=initial_input_digests,
-            labels_csv=Path(labels_csv),
-            embeddings_dir=Path(embeddings_dir),
-        )
     save_comparison_csv_atomically(comparison_df, effective_output_csv)
-    if not custom_splits:
-        assert initial_input_digests is not None
-        write_comparison_csv_provenance_atomically(
-            csv_path=effective_output_csv,
-            labels_csv=Path(labels_csv),
-            embeddings_dir=Path(embeddings_dir),
-            labels_df=labels_df,
-            seed=seed,
-            backbone_name=DEFAULT_BACKBONE,
-            input_digests=initial_input_digests,
-            partition_fingerprint=partition_fp,
-        )
     shared_ylim = _compute_shared_cnn_2x2_ylim(comparison_df)
     plot_eda_vs_no_eda_comparison(comparison_df, effective_figure_path, dpi=300, y_max_pct=shared_ylim)
     plot_eda_vs_no_eda_macro_f1(comparison_df, effective_macro_f1_figure_path, dpi=300, y_max_pct=shared_ylim)

@@ -129,8 +129,9 @@ def _coerce_transform_input(data: MetadataInput) -> tuple[pd.DataFrame, bool]:
 class MetadataPreprocessor:
     """Train-only preprocessor emitting deterministic float32 clinical feature matrices."""
 
-    def __init__(self, *, include_interactions: bool = True) -> None:
+    def __init__(self, *, include_interactions: bool = True, include_age_missing: bool = True) -> None:
         self.include_interactions = include_interactions
+        self.include_age_missing = include_age_missing
         self.is_fitted_: bool = False
         self.age_median_: float = 0.0
         self.age_scaler_: StandardScaler = StandardScaler()
@@ -203,7 +204,9 @@ class MetadataPreprocessor:
         age_bins = _assign_age_bins(imputed_age)
         self.age_bin_encoder_.fit(age_bins.reshape(-1, 1))
 
-        names: list[str] = ["age_scaled", "age_missing"]
+        names: list[str] = ["age_scaled"]
+        if self.include_age_missing:
+            names.append("age_missing")
         names.extend(f"sex_{_sanitize_feature_token(cat)}" for cat in self.sex_categories_)
         names.extend(f"anatom_site_general_{_sanitize_feature_token(cat)}" for cat in self.site_categories_)
         if self.include_interactions:
@@ -243,7 +246,10 @@ class MetadataPreprocessor:
         sex_ohe = np.asarray(self.sex_encoder_.transform(sex_vals.reshape(-1, 1)), dtype=np.float64)
         site_ohe = np.asarray(self.site_encoder_.transform(site_vals.reshape(-1, 1)), dtype=np.float64)
 
-        blocks: list[NDArray[np.float64]] = [age_scaled, age_missing, sex_ohe, site_ohe]
+        blocks: list[NDArray[np.float64]] = [age_scaled]
+        if getattr(self, "include_age_missing", True):
+            blocks.append(age_missing)
+        blocks.extend([sex_ohe, site_ohe])
         if self.include_interactions:
             age_bins = _assign_age_bins(imputed_age)
             age_bin_ohe = np.asarray(self.age_bin_encoder_.transform(age_bins.reshape(-1, 1)), dtype=np.float64)
@@ -312,12 +318,16 @@ def fit_metadata_preprocessor_from_labels(
     labels_df: pd.DataFrame,
     *,
     include_interactions: bool = True,
+    include_age_missing: bool = True,
     expected_splits: Mapping[str, int] | None = None,
 ) -> MetadataPreprocessor:
     """Verify split disjointness, filter strictly to train rows, and fit MetadataPreprocessor."""
     verify_zero_leakage(labels_df, expected_splits=expected_splits)
     train_df = labels_df.loc[labels_df["split"] == "train"].reset_index(drop=True)
-    return MetadataPreprocessor(include_interactions=include_interactions).fit(train_df)
+    return MetadataPreprocessor(
+        include_interactions=include_interactions,
+        include_age_missing=include_age_missing,
+    ).fit(train_df)
 
 
 def transform_metadata(

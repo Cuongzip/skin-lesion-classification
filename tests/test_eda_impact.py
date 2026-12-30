@@ -1,2026 +1,776 @@
-"""Offline unit tests for controlled 2x2 No-EDA vs EDA and Tuning evaluation."""
+"""Tests for controlled multimodal No-EDA vs EDA 2x2 comparison on validation split."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
 import pytest
+import torch
 from PIL import Image
 
-from src.config import CLASS_NAMES, DEFAULT_SEED, LEAKY_CONTROL_PREFIX
+from scripts import run_eda_vs_no_eda_gpu
+from src.config import CLASS_NAMES, CLASS_TO_IDX, LABELS_COLUMNS, NUM_CLASSES
+from src.evaluation import eda_impact
+from src.evaluation.calibration import apply_temperature_scaling, predict_checkpoint_logits
 from src.evaluation.eda_impact import (
-    CNN_2X2_BAR_SPECS,
     CNN_2X2_CHART_GROUPS,
     CONTROLLED_CNN_ORDER,
+    CONTROLLED_CNN_SPECS,
     EDA_COMPARISON_COLUMNS,
     EXPECTED_EDA_COMPARISON_IDS,
-    LEGACY_13_EDA_COMPARISON_IDS,
-    LEGACY_23_EDA_COMPARISON_IDS,
     TRACK_DL_CONVNEXT,
     TRACK_DL_EFFB0,
     TRACK_DL_RESNET50,
     TRACK_ENSEMBLE_REF,
-    TRACK_FROZEN,
-    TRACK_FROZEN_MULTIMODAL,
-    TRACK_REFERENCE,
-    TRACK_TABULAR,
-    MinimalLinearMetadataEncoder,
-    RawTabularEncoder,
+    _expected_checkpoint_protocol_config,
+    _file_sha256,
+    _prepare_train_val,
+    _record_completed_run_provenance,
     attach_track_deltas,
     build_cnn_controlled_configs,
-    build_controlled_dl_train_configs,
+    check_reusable_checkpoint,
     compute_comparison_row,
+    compute_train_val_fingerprint,
+    normalize_controlled_cnn_backbones,
     plot_eda_vs_no_eda_comparison,
     plot_eda_vs_no_eda_macro_f1,
-    run_dummy_reference_experiment,
-    run_frozen_2x2_experiments,
-    run_tabular_2x2_experiments,
-    save_comparison_csv_atomically,
+    run_full_eda_vs_no_eda_comparison,
     select_best_tuning_trial,
     validate_cnn_group_invariants,
-    validate_controlled_dl_invariants,
     validate_eda_comparison_table,
+)
+from src.features.metadata import MetadataPreprocessor
+from src.training.trainer import (
+    TrainConfig,
+    TrainSummary,
+    append_experiment_run_csv,
+    load_model_from_checkpoint,
+    train_two_stage_visual_model,
+)
+
+ALL_ISIC_SITES: tuple[str, ...] = (
+    "anterior torso",
+    "head/neck",
+    "lateral torso",
+    "lower extremity",
+    "oral/genital",
+    "palms/soles",
+    "posterior torso",
+    "upper extremity",
 )
 
 
-def _make_synthetic_labels_and_embeddings(
+def _make_synthetic_labels(
     tmp_path: Path,
     *,
-    n_train_per_class: int = 8,
-    n_val_per_class: int = 3,
-    n_test_per_class: int = 2,
-    emb_dim: int = 16,
-    seed: int = DEFAULT_SEED,
-) -> tuple[pd.DataFrame, Path]:
-    rng = np.random.default_rng(seed)
-    rows: list[dict[str, object]] = []
-    sites = ["torso", "head/neck", "upper extremity", "lower extremity", "palms/soles", ""]
-    sexes = ["male", "female", ""]
+    n_train: int = 32,
+    n_val: int = 16,
+    n_test: int = 16,
+    create_images: bool = False,
+) -> tuple[pd.DataFrame, Path, Path]:
+    raw_dir = tmp_path / "raw"
+    rows: list[dict[str, Any]] = []
+    rng = np.random.default_rng(42)
 
-    for split_name, n_per_cls in (("train", n_train_per_class), ("val", n_val_per_class), ("test", n_test_per_class)):
-        for cls_idx, cls_name in enumerate(CLASS_NAMES):
-            for idx in range(n_per_cls):
-                img_id = f"ISIC_{split_name}_{cls_name}_{idx:03d}"
-                # Leave some lesion_id values missing to exercise singleton cluster mapping.
-                lesion_id = "" if (idx % 4 == 0) else f"LES_{split_name}_{cls_name}_{idx // 2:03d}"
-                age_val: object = "" if (idx % 5 == 0) else float(25 + (cls_idx * 7 + idx * 3) % 60)
-                rows.append(
-                    {
-                        "image": img_id,
-                        "label": cls_name,
-                        "split": split_name,
-                        "image_path": f"images/{split_name}/{cls_name}/{img_id}.jpg",
-                        "mask_path": f"masks/{split_name}/{cls_name}/{img_id}_mask.png",
-                        "lesion_id": lesion_id,
-                        "age_approx": age_val,
-                        "sex": sexes[(cls_idx + idx) % len(sexes)],
-                        "anatom_site_general": sites[(cls_idx + idx) % len(sites)],
-                    }
-                )
+    def _add_split(split_name: str, count: int, offset: int) -> None:
+        for i in range(count):
+            cls = CLASS_NAMES[i % NUM_CLASSES]
+            img_id = f"ISIC_{offset + i:05d}"
+            site = ALL_ISIC_SITES[i % len(ALL_ISIC_SITES)]
+            sex = "female" if i % 2 == 0 else "male"
+            age = np.nan if (split_name == "train" and i == 0) else float(25 + (i % 10) * 6)
+            img_rel = f"images/{split_name}/{cls}/{img_id}.jpg"
+            mask_rel = f"masks/{split_name}/{cls}/{img_id}.png"
+            if create_images:
+                img_file = raw_dir / img_rel
+                img_file.parent.mkdir(parents=True, exist_ok=True)
+                arr = rng.integers(0, 255, size=(32, 32, 3), dtype=np.uint8)
+                Image.fromarray(arr).save(img_file)
+            rows.append(
+                {
+                    "image": img_id,
+                    "label": cls,
+                    "split": split_name,
+                    "image_path": img_rel,
+                    "mask_path": mask_rel,
+                    "lesion_id": f"{split_name.upper()}_LES_{i:04d}",
+                    "age_approx": age,
+                    "sex": sex,
+                    "anatom_site_general": site,
+                }
+            )
 
-    df = pd.DataFrame(rows)
-    emb_dir = tmp_path / "embeddings"
-    emb_dir.mkdir(parents=True, exist_ok=True)
-    class_centers = rng.normal(0.0, 2.0, size=(len(CLASS_NAMES), emb_dim)).astype(np.float32)
+    _add_split("train", n_train, 1000)
+    _add_split("val", n_val, 2000)
+    _add_split("test", n_test, 3000)
 
-    for split_name in ("train", "val"):
-        sub = df.loc[df["split"] == split_name].reset_index(drop=True)
-        labels = np.array([CLASS_NAMES.index(lbl) for lbl in sub["label"].tolist()], dtype=np.int64)
-        noise = rng.normal(0.0, 0.7, size=(len(sub), emb_dim)).astype(np.float32)
-        embs = class_centers[labels] + noise
-        np.savez_compressed(
-            emb_dir / f"mobilenetv3_large_100_{split_name}.npz",
-            embeddings=embs,
-            image_ids=sub["image"].to_numpy(dtype=str),
-            labels=labels,
-        )
-
-    return df, emb_dir
+    df = pd.DataFrame(rows, columns=list(LABELS_COLUMNS))
+    labels_csv = raw_dir / "labels.csv"
+    labels_csv.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(labels_csv, index=False)
+    return df, labels_csv, raw_dir
 
 
-def _build_synthetic_full_comparison_df() -> pd.DataFrame:
-    track_by_id = {
-        "dummy_most_frequent": (TRACK_REFERENCE, "dummy_reference", "reference"),
-        "tabular_raw_default": (TRACK_TABULAR, "lightgbm_metadata", "no_eda"),
-        "tabular_raw_tuned": (TRACK_TABULAR, "lightgbm_metadata", "auxiliary_raw_tuned"),
-        "tabular_eda_default": (TRACK_TABULAR, "lightgbm_metadata", "eda"),
-        "tabular_eda_tuned": (TRACK_TABULAR, "lightgbm_metadata", "eda_tuned"),
-        "frozen_raw_default": (TRACK_FROZEN, "mobilenetv3_frozen_lr", "no_eda"),
-        "frozen_raw_tuned": (TRACK_FROZEN, "mobilenetv3_frozen_lr", "auxiliary_raw_tuned"),
-        "frozen_eda_default": (TRACK_FROZEN, "mobilenetv3_frozen_lr", "eda"),
-        "frozen_eda_tuned": (TRACK_FROZEN, "mobilenetv3_frozen_lr", "eda_tuned"),
-        "frozen_raw_multimodal_default": (TRACK_FROZEN_MULTIMODAL, "mobilenetv3_metadata_fe4_lr", "no_eda"),
-        "frozen_eda_multimodal_default": (TRACK_FROZEN_MULTIMODAL, "mobilenetv3_metadata_fe4_lr", "eda"),
-        "frozen_eda_multimodal_tuned": (TRACK_FROZEN_MULTIMODAL, "mobilenetv3_metadata_fe4_lr", "eda_tuned"),
-        "dl_raw_effb0_no_eda": (TRACK_DL_EFFB0, "efficientnet_b0", "no_eda"),
-        "dl_raw_effb0_tuned": (TRACK_DL_EFFB0, "efficientnet_b0", "no_eda_tuned"),
-        "dl_eda_effb0_aug_2stage_unweighted": (TRACK_DL_EFFB0, "efficientnet_b0", "auxiliary_effb0_step1"),
-        "dl_eda_effb0_aug_2stage_balanced": (TRACK_DL_EFFB0, "efficientnet_b0", "eda"),
-        "dl_eda_effb0_tuned": (TRACK_DL_EFFB0, "efficientnet_b0", "eda_tuned"),
-        "dl_raw_resnet50_no_eda": (TRACK_DL_RESNET50, "resnet50", "no_eda"),
-        "dl_raw_resnet50_tuned": (TRACK_DL_RESNET50, "resnet50", "no_eda_tuned"),
-        "dl_eda_resnet50_balanced": (TRACK_DL_RESNET50, "resnet50", "eda"),
-        "dl_eda_resnet50_tuned": (TRACK_DL_RESNET50, "resnet50", "eda_tuned"),
-        "dl_raw_convnext_no_eda": (TRACK_DL_CONVNEXT, "convnext_tiny", "no_eda"),
-        "dl_raw_convnext_tuned": (TRACK_DL_CONVNEXT, "convnext_tiny", "no_eda_tuned"),
-        "dl_eda_convnext_balanced": (TRACK_DL_CONVNEXT, "convnext_tiny", "eda"),
-        "dl_eda_convnext_tuned": (TRACK_DL_CONVNEXT, "convnext_tiny", "eda_tuned"),
-        "dl_eda_full_pipeline_tuned_ensemble": (TRACK_ENSEMBLE_REF, "ensemble_reference", "auxiliary_ensemble"),
-    }
+def _write_synthetic_locked_ensemble_artifacts(
+    tmp_path: Path,
+    val_df: pd.DataFrame,
+) -> tuple[Path, Path, Path]:
+    y_val = val_df["label"].map(CLASS_TO_IDX).to_numpy(dtype=np.int64)
+    rng = np.random.default_rng(7)
+    logits = rng.normal(0.0, 0.5, size=(len(val_df), NUM_CLASSES)).astype(np.float32)
+    logits[np.arange(len(val_df)), y_val] += 1.8
 
-    default_id_map = {
-        "dl_raw_effb0_tuned": ("dl_raw_effb0_no_eda", "effb0", "raw"),
-        "dl_eda_effb0_tuned": ("dl_eda_effb0_aug_2stage_balanced", "effb0", "eda"),
-        "dl_raw_resnet50_tuned": ("dl_raw_resnet50_no_eda", "resnet50", "raw"),
-        "dl_eda_resnet50_tuned": ("dl_eda_resnet50_balanced", "resnet50", "eda"),
-        "dl_raw_convnext_tuned": ("dl_raw_convnext_no_eda", "convnext", "raw"),
-        "dl_eda_convnext_tuned": ("dl_eda_convnext_balanced", "convnext", "eda"),
-    }
-
-    rows: list[dict[str, object]] = []
-    for idx, eid in enumerate(EXPECTED_EDA_COMPARISON_IDS):
-        track, group, role = track_by_id[eid]
-        base = 0.125 if eid == "dummy_most_frequent" else min(0.70, 0.20 + idx * 0.018)
-        f1_val = round(max(0.08, base - 0.025), 4)
-        bal_val = round(base, 4)
-        params: dict[str, object] = {}
-
-        if eid.startswith("frozen_"):
-            params = {
-                "backbone_name": "mobilenetv3_large_100",
-                "include_metadata": "multimodal" in eid,
-            }
-        elif eid == "dl_eda_full_pipeline_tuned_ensemble":
-            params = {"checkpoints": ["a.pt", "b.pt"], "tta_views": 4, "use_metadata": True}
-        elif eid.startswith("dl_"):
-            bb = "efficientnet_b0" if "effb0" in eid else ("resnet50" if "resnet50" in eid else "convnext_tiny")
-            bs, accum = (32, 1) if bb == "efficientnet_b0" else (16, 2)
-            is_raw_branch = "raw" in eid
-            s1, s2 = (0, 8) if is_raw_branch else (2, 6)
-            aug = "none" if is_raw_branch else "medium"
-            imb = "unweighted_ce" if (is_raw_branch or "unweighted" in eid) else "weighted_sampler"
-            params = {
-                "aug_level": aug,
-                "backbone_name": bb,
-                "batch_size": bs,
-                "grad_accum_steps": accum,
-                "effective_batch_size": 32,
-                "imbalance_strategy": imb,
-                "stage1_epochs": s1,
-                "stage2_epochs": s2,
-                "total_epochs": 8,
-                "pretrained": True,
-                "use_metadata": False,
-                "tta_views": 1,
-                "lr_backbone": 1e-4,
-            }
-            if eid in default_id_map:
-                def_id, short_bb, branch_tag = default_id_map[eid]
-                ckpt_prefix = f"eda_ctrl_{short_bb}_raw_tune" if branch_tag == "raw" else f"eda_ctrl_{short_bb}_tune"
-                win_run_id = f"dl_{branch_tag}_{short_bb}_tune_lr5e5"
-                params["selection_criterion"] = "val_balanced_accuracy"
-                params["selected_run_id"] = win_run_id
-                params["selected_lr_backbone"] = 5e-5
-                params["default_won"] = False
-                params["trial_log"] = [
-                    {
-                        "run_id": def_id,
-                        "lr_backbone": 1e-4,
-                        "val_balanced_accuracy": round(bal_val - 0.01, 4),
-                        "val_macro_f1": round(f1_val - 0.01, 4),
-                        "checkpoint": f"eda_ctrl_{short_bb}_{branch_tag}.pt",
-                    },
-                    {
-                        "run_id": win_run_id,
-                        "lr_backbone": 5e-5,
-                        "val_balanced_accuracy": bal_val,
-                        "val_macro_f1": f1_val,
-                        "checkpoint": f"{ckpt_prefix}_lr5e5.pt",
-                    },
-                    {
-                        "run_id": f"dl_{branch_tag}_{short_bb}_tune_lr3e4",
-                        "lr_backbone": 3e-4,
-                        "val_balanced_accuracy": round(bal_val - 0.02, 4),
-                        "val_macro_f1": round(f1_val - 0.02, 4),
-                        "checkpoint": f"{ckpt_prefix}_lr3e4.pt",
-                    },
-                ]
-
-        rows.append(
+    val_logits_path = tmp_path / "val_logits.npz"
+    temp_val = 0.974349
+    cal_probs = apply_temperature_scaling(logits, temp_val).astype(np.float32)
+    np.savez(
+        val_logits_path,
+        logits=logits,
+        calibrated_probs=cal_probs,
+        temperature=np.asarray(temp_val, dtype=np.float32),
+        image_ids=val_df["image"].astype(str).to_numpy(dtype=str),
+        labels=y_val,
+    )
+    cal_temp_path = tmp_path / "calibration_temp.json"
+    cal_temp_path.write_text(
+        json.dumps(
             {
-                "experiment_id": eid,
-                "track": track,
-                "label_vi": f"Mốc {idx}",
-                "has_eda_preprocessing": ("_eda_" in eid) and ("no_eda" not in eid),
-                "has_imbalance_handling": ("_eda_" in eid) and ("no_eda" not in eid) and ("unweighted" not in eid),
-                "has_tuning": "tuned" in eid,
-                "model_family": group,
-                "hardware": "CPU" if not eid.startswith("dl_") else "GPU",
-                "seed": DEFAULT_SEED,
-                "best_epoch": pd.NA if not eid.startswith("dl_") else 6,
-                "train_time_sec": 1.0,
-                "params_json": json.dumps(params, sort_keys=True),
-                "val_accuracy": round(min(0.9, base + 0.12), 4),
-                "val_balanced_accuracy": bal_val,
-                "val_macro_f1": f1_val,
-                "val_malignant_roc_auc": round(min(0.95, base + 0.20), 4),
-                "val_ece": 0.04,
-                "val_mel_recall": bal_val,
-                "val_nv_recall": 0.75,
-                "val_bcc_recall": 0.55,
-                "val_ak_recall": 0.30,
-                "val_bkl_recall": 0.40,
-                "val_df_recall": round(max(0.05, base - 0.08), 4),
-                "val_vasc_recall": 0.45,
-                "val_scc_recall": 0.35,
-                "val_malignant_sens_at_05": 0.70,
-                "val_specificity_at_05": 0.80,
-                "val_referral_rate_at_05_pct": 35.0,
-                "val_malignant_sens_at_tau": 0.90 if eid == "dl_eda_full_pipeline_tuned_ensemble" else np.nan,
-                "val_specificity_at_tau": 0.79 if eid == "dl_eda_full_pipeline_tuned_ensemble" else np.nan,
-                "val_referral_rate_at_tau_pct": 44.5 if eid == "dl_eda_full_pipeline_tuned_ensemble" else np.nan,
-                "delta_bal_acc_vs_track_raw": 0.0,
-                "delta_macro_f1_vs_track_raw": 0.0,
-                "delta_accuracy_vs_track_raw": 0.0,
-                "notes": "Synthetic schema test row.",
-                "model_group": group,
-                "stage_role": role,
-                "source_origin": "synthetic",
+                "temperature": 0.974349,
+                "model_id": "ensemble_4models_tta4x",
+                "tta_views": 4,
+                "checkpoints": ["m1.pt", "m2.pt", "m3.pt", "m4.pt"],
+                "weights": [0.45, 0.25, 0.20, 0.10],
             }
+        ),
+        encoding="utf-8",
+    )
+    ref_cfg_path = tmp_path / "referral_config.json"
+    ref_cfg_path.write_text(json.dumps({"tau_star": 0.323234}), encoding="utf-8")
+    return val_logits_path, cal_temp_path, ref_cfg_path
+
+
+def _synthetic_probs(y_val: np.ndarray, acc_target: float) -> np.ndarray:
+    n_rows = len(y_val)
+    n_correct = max(1, min(n_rows, int(round(n_rows * min(max(acc_target, 0.15), 0.98)))))
+    logits = np.full((n_rows, NUM_CLASSES), -0.4, dtype=np.float64)
+    for idx in range(n_rows):
+        pred_cls = int(y_val[idx]) if idx < n_correct else int((y_val[idx] + 1) % NUM_CLASSES)
+        logits[idx, pred_cls] = 2.0
+    logits -= logits.max(axis=1, keepdims=True)
+    exp = np.exp(logits)
+    return exp / exp.sum(axis=1, keepdims=True)
+
+
+def _build_synthetic_13_row_df() -> pd.DataFrame:
+    y_val = np.tile(np.arange(NUM_CLASSES, dtype=np.int64), 4)
+    rows: list[dict[str, Any]] = []
+
+    backbone_tracks = (
+        ("efficientnet_b0", TRACK_DL_EFFB0, 0.44, 0.53, 0.63, 0.72),
+        ("resnet50", TRACK_DL_RESNET50, 0.41, 0.50, 0.59, 0.69),
+        ("convnext_tiny", TRACK_DL_CONVNEXT, 0.47, 0.56, 0.66, 0.75),
+    )
+    for bb, track, b_raw, b_rt, b_eda, b_et in backbone_tracks:
+        spec = CONTROLLED_CNN_SPECS[bb]
+        p_raw = _synthetic_probs(y_val, b_raw)
+        p_rt = _synthetic_probs(y_val, b_rt)
+        p_eda = _synthetic_probs(y_val, b_eda)
+        p_et = _synthetic_probs(y_val, b_et)
+
+        raw_params = {
+            "aug_level": "none",
+            "backbone_name": bb,
+            "batch_size": spec.batch_size,
+            "checkpoint": f"models/eda_ctrl_mm_{bb}_raw.pt",
+            "effective_batch_size": 32,
+            "fusion_mode": "concat",
+            "grad_accum_steps": spec.grad_accum_steps,
+            "imbalance_strategy": "unweighted_ce",
+            "include_age_missing": False,
+            "include_metadata_interactions": False,
+            "lr_backbone": 1e-4,
+            "metadata_dim": 13,
+            "modality_dropout_p": 0.0,
+            "pretrained": True,
+            "stage1_epochs": 0,
+            "stage2_epochs": 8,
+            "total_epochs": 8,
+            "tta_views": 1,
+            "use_metadata": True,
+        }
+        r_raw = compute_comparison_row(
+            experiment_id=spec.raw_run_id,
+            track=track,
+            label_vi=f"{spec.display_name}: raw",
+            has_eda_preprocessing=False,
+            has_imbalance_handling=False,
+            has_tuning=False,
+            model_family=spec.display_name,
+            hardware="GPU",
+            seed=42,
+            best_epoch=4,
+            train_time_sec=60.0,
+            params=raw_params,
+            y_val=y_val,
+            val_probs=p_raw,
+            notes="raw",
+            model_group=spec.model_group,
+            stage_role="no_eda",
         )
+        r_rt_probe = compute_comparison_row(
+            experiment_id=spec.raw_tuned_run_id,
+            track=track,
+            label_vi=f"{spec.display_name}: raw tuned",
+            has_eda_preprocessing=False,
+            has_imbalance_handling=False,
+            has_tuning=True,
+            model_family=spec.display_name,
+            hardware="GPU",
+            seed=42,
+            best_epoch=5,
+            train_time_sec=180.0,
+            params={
+                **raw_params,
+                "lr_backbone": 3e-4,
+                "selected_lr_backbone": 3e-4,
+                "selected_run_id": f"{spec.raw_run_id}_lr3e4",
+                "selection_criterion": "val_balanced_accuracy",
+                "trial_log": [
+                    {
+                        "run_id": spec.raw_run_id,
+                        "lr_backbone": 1e-4,
+                        "val_balanced_accuracy": r_raw["val_balanced_accuracy"],
+                        "val_macro_f1": r_raw["val_macro_f1"],
+                        "checkpoint": f"models/eda_ctrl_mm_{bb}_raw.pt",
+                    },
+                    {
+                        "run_id": f"{spec.raw_run_id}_lr3e4",
+                        "lr_backbone": 3e-4,
+                        "val_balanced_accuracy": 0.0,
+                        "val_macro_f1": 0.0,
+                        "checkpoint": f"models/eda_ctrl_mm_{bb}_raw_tune_lr3e4.pt",
+                    },
+                ],
+            },
+            y_val=y_val,
+            val_probs=p_rt,
+            notes="raw tuned",
+            model_group=spec.model_group,
+            stage_role="no_eda_tuned",
+        )
+        rt_params = json.loads(r_rt_probe["params_json"])
+        rt_params["trial_log"][1]["val_balanced_accuracy"] = r_rt_probe["val_balanced_accuracy"]
+        rt_params["trial_log"][1]["val_macro_f1"] = r_rt_probe["val_macro_f1"]
+        r_rt_probe["params_json"] = json.dumps(rt_params, sort_keys=True)
+
+        eda_params = {
+            **raw_params,
+            "aug_level": "medium",
+            "checkpoint": f"models/eda_ctrl_mm_{bb}_eda_balanced.pt",
+            "fusion_mode": "gated",
+            "imbalance_strategy": "weighted_sampler",
+            "include_age_missing": True,
+            "include_metadata_interactions": True,
+            "metadata_dim": 29,
+            "modality_dropout_p": 0.3,
+            "sampler_power": 0.5,
+            "stage1_epochs": 2,
+            "stage2_epochs": 6,
+        }
+        r_eda = compute_comparison_row(
+            experiment_id=spec.eda_run_id,
+            track=track,
+            label_vi=f"{spec.display_name}: eda",
+            has_eda_preprocessing=True,
+            has_imbalance_handling=True,
+            has_tuning=False,
+            model_family=spec.display_name,
+            hardware="GPU",
+            seed=42,
+            best_epoch=6,
+            train_time_sec=65.0,
+            params=eda_params,
+            y_val=y_val,
+            val_probs=p_eda,
+            notes="eda",
+            model_group=spec.model_group,
+            stage_role="eda",
+        )
+        r_et_probe = compute_comparison_row(
+            experiment_id=spec.tuned_run_id,
+            track=track,
+            label_vi=f"{spec.display_name}: eda tuned",
+            has_eda_preprocessing=True,
+            has_imbalance_handling=True,
+            has_tuning=True,
+            model_family=spec.display_name,
+            hardware="GPU",
+            seed=42,
+            best_epoch=7,
+            train_time_sec=190.0,
+            params={
+                **eda_params,
+                "lr_backbone": 5e-5,
+                "selected_lr_backbone": 5e-5,
+                "selected_run_id": f"{spec.eda_run_id}_lr5e5",
+                "selection_criterion": "val_balanced_accuracy",
+                "trial_log": [
+                    {
+                        "run_id": spec.eda_run_id,
+                        "lr_backbone": 1e-4,
+                        "val_balanced_accuracy": r_eda["val_balanced_accuracy"],
+                        "val_macro_f1": r_eda["val_macro_f1"],
+                        "checkpoint": f"models/eda_ctrl_mm_{bb}_eda_balanced.pt",
+                    },
+                    {
+                        "run_id": f"{spec.eda_run_id}_lr5e5",
+                        "lr_backbone": 5e-5,
+                        "val_balanced_accuracy": 0.0,
+                        "val_macro_f1": 0.0,
+                        "checkpoint": f"models/eda_ctrl_mm_{bb}_tune_lr5e5.pt",
+                    },
+                ],
+            },
+            y_val=y_val,
+            val_probs=p_et,
+            notes="eda tuned",
+            model_group=spec.model_group,
+            stage_role="eda_tuned",
+        )
+        et_params = json.loads(r_et_probe["params_json"])
+        et_params["trial_log"][1]["val_balanced_accuracy"] = r_et_probe["val_balanced_accuracy"]
+        et_params["trial_log"][1]["val_macro_f1"] = r_et_probe["val_macro_f1"]
+        r_et_probe["params_json"] = json.dumps(et_params, sort_keys=True)
+
+        rows.extend([r_raw, r_rt_probe, r_eda, r_et_probe])
+
+    rows.append(
+        compute_comparison_row(
+            experiment_id="dl_eda_full_pipeline_tuned_ensemble",
+            track=TRACK_ENSEMBLE_REF,
+            label_vi="Ensemble reference",
+            has_eda_preprocessing=True,
+            has_imbalance_handling=True,
+            has_tuning=True,
+            model_family="Ensemble",
+            hardware="GPU",
+            seed=42,
+            best_epoch=None,
+            train_time_sec=None,
+            params={"tta_views": 4, "use_metadata": True, "weights": [0.45, 0.25, 0.20, 0.10]},
+            y_val=y_val,
+            val_probs=_synthetic_probs(y_val, 0.90),
+            tau_star=0.323234,
+            notes="locked ensemble",
+            model_group="ensemble_reference",
+            stage_role="auxiliary_ensemble",
+            source_origin="locked_h4_val_logits",
+        )
+    )
     return attach_track_deltas(rows)
 
 
-def test_anti_leakage_blocks_test_split_and_non_train_raw_fit(tmp_path: Path) -> None:
-    df, emb_dir = _make_synthetic_labels_and_embeddings(tmp_path)
-
-    with pytest.raises(ValueError, match="locked"):
-        run_dummy_reference_experiment(df, eval_split="test")
-
-    with pytest.raises(ValueError, match="locked"):
-        run_tabular_2x2_experiments(df, tau_star=0.32, eval_split="test", cv_splits=2)
-
-    with pytest.raises(ValueError, match="locked"):
-        run_frozen_2x2_experiments(df, tau_star=0.32, embeddings_dir=emb_dir, eval_split="test", cv_splits=2)
-
-    val_only = df.loc[df["split"] == "val"].copy()
-    with pytest.raises(ValueError, match="train"):
-        RawTabularEncoder.fit_on_train(val_only)
-    with pytest.raises(ValueError, match="train"):
-        MinimalLinearMetadataEncoder.fit_on_train(val_only)
+def test_anti_leakage_blocks_test_split(tmp_path: Path) -> None:
+    labels_df, _, _ = _make_synthetic_labels(tmp_path)
+    with pytest.raises(ValueError, match="Test split is strictly locked"):
+        _prepare_train_val(labels_df, eval_split="test", expected_splits=None)
 
 
-def test_tabular_and_frozen_suites_deterministic_with_seed_42(tmp_path: Path) -> None:
-    df, emb_dir = _make_synthetic_labels_and_embeddings(tmp_path)
-    small_grid = (
-        {"learning_rate": 0.05, "max_depth": 3, "num_leaves": 7, "min_child_samples": 5, "n_estimators": 20},
-        {"learning_rate": 0.10, "max_depth": 4, "num_leaves": 15, "min_child_samples": 5, "n_estimators": 20},
-    )
-
-    dummy_row = run_dummy_reference_experiment(df, seed=DEFAULT_SEED)
-    assert dummy_row["experiment_id"] == "dummy_most_frequent"
-    assert dummy_row["has_tuning"] is False
-    assert np.isclose(float(dummy_row["val_balanced_accuracy"]), 0.125)
-
-    tab_a = run_tabular_2x2_experiments(df, param_grid=small_grid, cv_splits=2, seed=DEFAULT_SEED)
-    tab_b = run_tabular_2x2_experiments(df, param_grid=small_grid, cv_splits=2, seed=DEFAULT_SEED)
-    assert [r["experiment_id"] for r in tab_a] == [
-        "tabular_raw_default",
-        "tabular_raw_tuned",
-        "tabular_eda_default",
-        "tabular_eda_tuned",
-    ]
-    for r_a, r_b in zip(tab_a, tab_b, strict=True):
-        assert r_a["val_balanced_accuracy"] == r_b["val_balanced_accuracy"]
-        assert r_a["val_accuracy"] == r_b["val_accuracy"]
-        assert r_a["val_macro_f1"] == r_b["val_macro_f1"]
-        assert np.isnan(r_a["val_malignant_sens_at_tau"])
-
-    frz_a = run_frozen_2x2_experiments(df, embeddings_dir=emb_dir, c_grid=(0.1, 1.0), max_iter=100, cv_splits=2)
-    frz_b = run_frozen_2x2_experiments(df, embeddings_dir=emb_dir, c_grid=(0.1, 1.0), max_iter=100, cv_splits=2)
-    assert [r["experiment_id"] for r in frz_a] == [
-        "frozen_raw_default",
-        "frozen_raw_tuned",
-        "frozen_eda_default",
-        "frozen_eda_tuned",
-        "frozen_raw_multimodal_default",
-        "frozen_eda_multimodal_default",
-        "frozen_eda_multimodal_tuned",
-    ]
-    for r_a, r_b in zip(frz_a, frz_b, strict=True):
-        assert r_a["val_balanced_accuracy"] == r_b["val_balanced_accuracy"]
-        assert r_a["val_ece"] == r_b["val_ece"]
-        assert np.isnan(r_a["val_malignant_sens_at_tau"])
-
-    y_val = np.array([i % len(CLASS_NAMES) for i in range(16)], dtype=np.int64)
-    probs = np.full((len(y_val), len(CLASS_NAMES)), 1.0 / len(CLASS_NAMES), dtype=np.float64)
-    cal_row = compute_comparison_row(
-        experiment_id="dl_eda_full_pipeline_tuned_ensemble",
-        track=TRACK_ENSEMBLE_REF,
-        label_vi="Ensemble",
-        has_eda_preprocessing=True,
-        has_imbalance_handling=True,
-        has_tuning=True,
-        model_family="Ensemble",
-        hardware="GPU",
-        seed=DEFAULT_SEED,
-        best_epoch=None,
-        train_time_sec=None,
-        params={},
-        y_val=y_val,
-        val_probs=probs,
-        tau_star=0.323234,
-        notes="Calibrated row test.",
-    )
-    assert np.isfinite(cal_row["val_malignant_sens_at_tau"])
-
-
-def test_controlled_cnn_configs_enforce_2x2_invariants_and_isolated_raw_eda_trials(tmp_path: Path) -> None:
-    legacy_configs = build_controlled_dl_train_configs(
-        checkpoint_dir=tmp_path / "models",
-        runs_csv_path=tmp_path / "eda_ctrl_gpu_runs.csv",
-        num_workers=0,
-        seed=DEFAULT_SEED,
-        pretrained=False,
-        use_amp=False,
-    )
-    validate_controlled_dl_invariants(legacy_configs)
-
+def test_controlled_multimodal_configs_enforce_2x2_invariants_and_isolation(tmp_path: Path) -> None:
     for bb in CONTROLLED_CNN_ORDER:
         bundle = build_cnn_controlled_configs(
             bb,
             checkpoint_dir=tmp_path / "models",
-            runs_csv_path=tmp_path / "eda_ctrl_gpu_runs.csv",
-            num_workers=0,
-            seed=DEFAULT_SEED,
+            runs_csv_path=tmp_path / "gpu_runs.csv",
             pretrained=False,
             use_amp=False,
         )
         validate_cnn_group_invariants(bundle)
-        raw_trials = bundle["raw_tune_trials"]
-        eda_trials = bundle["tune_trials"]
-        assert len(raw_trials) == 3
-        assert len(eda_trials) == 3
-        assert {cfg.run_id for cfg in raw_trials}.isdisjoint({cfg.run_id for cfg in eda_trials})
-        assert {cfg.checkpoint_path.name for cfg in raw_trials}.isdisjoint(
-            {cfg.checkpoint_path.name for cfg in eda_trials}
-        )
-        for cfg in raw_trials:
-            assert cfg.backbone_name == bb
-            assert (cfg.stage1_epochs, cfg.stage2_epochs, cfg.aug_level, cfg.imbalance_strategy) == (
-                0,
-                8,
-                "none",
-                "unweighted_ce",
-            )
-            assert cfg.batch_size * cfg.grad_accum_steps == 32
-            assert cfg.use_metadata is False
-            assert LEAKY_CONTROL_PREFIX not in cfg.checkpoint_path.name
-        for cfg in eda_trials:
-            assert cfg.backbone_name == bb
-            assert (cfg.stage1_epochs, cfg.stage2_epochs, cfg.aug_level, cfg.imbalance_strategy) == (
-                2,
-                6,
-                "medium",
-                "weighted_sampler",
-            )
-            assert cfg.batch_size * cfg.grad_accum_steps == 32
-            assert cfg.use_metadata is False
 
-    # Reject mixed Raw/EDA trial overlap.
-    eff_bundle = build_cnn_controlled_configs(
-        "efficientnet_b0",
-        checkpoint_dir=tmp_path / "models",
-        runs_csv_path=tmp_path / "eda_ctrl_gpu_runs.csv",
-        num_workers=0,
-        seed=DEFAULT_SEED,
-        pretrained=False,
-        use_amp=False,
-    )
-    bad_bundle = dict(eff_bundle)
-    bad_bundle["raw_tune_trials"] = (eff_bundle["raw"], eff_bundle["tune_trials"][1], eff_bundle["raw_tune_trials"][2])
-    with pytest.raises(ValueError, match="raw branch config"):
-        validate_cnn_group_invariants(bad_bundle)
+        for raw_cfg in (bundle["raw"], *bundle["raw_tune_trials"]):
+            assert raw_cfg.use_metadata is True
+            assert raw_cfg.fusion_mode == "concat"
+            assert raw_cfg.modality_dropout_p == pytest.approx(0.0)
+            assert raw_cfg.include_metadata_interactions is False
+            assert raw_cfg.include_age_missing is False
+            assert raw_cfg.aug_level == "none"
+            assert raw_cfg.stage1_epochs == 0 and raw_cfg.stage2_epochs == 8
+            assert raw_cfg.imbalance_strategy == "unweighted_ce"
+            assert raw_cfg.checkpoint_path is not None and raw_cfg.checkpoint_path.name.startswith("eda_ctrl_mm_")
+
+        for eda_cfg in (bundle["eda"], *bundle["tune_trials"]):
+            assert eda_cfg.use_metadata is True
+            assert eda_cfg.fusion_mode == "gated"
+            assert eda_cfg.modality_dropout_p == pytest.approx(0.3)
+            assert eda_cfg.include_metadata_interactions is True
+            assert eda_cfg.include_age_missing is True
+            assert eda_cfg.aug_level == "medium"
+            assert eda_cfg.stage1_epochs == 2 and eda_cfg.stage2_epochs == 6
+            assert eda_cfg.imbalance_strategy == "weighted_sampler"
+            assert eda_cfg.checkpoint_path is not None and eda_cfg.checkpoint_path.name.startswith("eda_ctrl_mm_")
+
+    # Tampering invariants must fail fast.
+    bad_bundle = build_cnn_controlled_configs("efficientnet_b0", checkpoint_dir=tmp_path)
+    bad_raw = dataclasses.replace(bad_bundle["raw"], fusion_mode="gated")
+    with pytest.raises(ValueError, match="concat fusion"):
+        validate_cnn_group_invariants({**bad_bundle, "raw": bad_raw})
+
+    bad_img_only = dataclasses.replace(bad_bundle["eda"], use_metadata=False)
+    with pytest.raises(ValueError, match="use_metadata=True"):
+        validate_cnn_group_invariants({**bad_bundle, "eda": bad_img_only})
+
+    bad_age_flag = dataclasses.replace(bad_bundle["raw"], include_age_missing=True)
+    with pytest.raises(ValueError, match="include_age_missing=False"):
+        validate_cnn_group_invariants({**bad_bundle, "raw": bad_age_flag})
 
 
 def test_select_best_tuning_trial_keeps_default_when_best_or_tied() -> None:
-    default_id = "dl_raw_effb0_no_eda"
-    # Default strictly highest.
-    trials_default_best = [
-        {"trial_entry": {"run_id": default_id, "lr_backbone": 1e-4, "val_balanced_accuracy": 0.5100}},
-        {"trial_entry": {"run_id": "dl_raw_effb0_tune_lr5e5", "lr_backbone": 5e-5, "val_balanced_accuracy": 0.4900}},
-        {"trial_entry": {"run_id": "dl_raw_effb0_tune_lr3e4", "lr_backbone": 3e-4, "val_balanced_accuracy": 0.5000}},
+    tied = [
+        {"trial_entry": {"run_id": "default_run", "val_balanced_accuracy": 0.61}},
+        {"trial_entry": {"run_id": "alt_run", "val_balanced_accuracy": 0.61}},
     ]
-    winner, default_won = select_best_tuning_trial(trials_default_best, default_run_id=default_id)
-    assert winner["trial_entry"]["run_id"] == default_id
+    winner, default_won = select_best_tuning_trial(tied, default_run_id="default_run")
+    assert winner["trial_entry"]["run_id"] == "default_run"
     assert default_won is True
 
-    # Exact tie keeps default because default appears first in lr_grid.
-    trials_tie = [
-        {"trial_entry": {"run_id": default_id, "lr_backbone": 1e-4, "val_balanced_accuracy": 0.5200}},
-        {"trial_entry": {"run_id": "dl_raw_effb0_tune_lr5e5", "lr_backbone": 5e-5, "val_balanced_accuracy": 0.5200}},
-        {"trial_entry": {"run_id": "dl_raw_effb0_tune_lr3e4", "lr_backbone": 3e-4, "val_balanced_accuracy": 0.4800}},
+    improved = [
+        {"trial_entry": {"run_id": "default_run", "val_balanced_accuracy": 0.61}},
+        {"trial_entry": {"run_id": "alt_run", "val_balanced_accuracy": 0.63}},
     ]
-    winner_tie, default_won_tie = select_best_tuning_trial(trials_tie, default_run_id=default_id)
-    assert winner_tie["trial_entry"]["run_id"] == default_id
-    assert default_won_tie is True
-
-    # Alternative strictly higher wins cleanly.
-    trials_alt_wins = [
-        {"trial_entry": {"run_id": default_id, "lr_backbone": 1e-4, "val_balanced_accuracy": 0.5100}},
-        {"trial_entry": {"run_id": "dl_raw_effb0_tune_lr5e5", "lr_backbone": 5e-5, "val_balanced_accuracy": 0.4900}},
-        {"trial_entry": {"run_id": "dl_raw_effb0_tune_lr3e4", "lr_backbone": 3e-4, "val_balanced_accuracy": 0.5350}},
-    ]
-    winner_alt, default_won_alt = select_best_tuning_trial(trials_alt_wins, default_run_id=default_id)
-    assert winner_alt["trial_entry"]["run_id"] == "dl_raw_effb0_tune_lr3e4"
-    assert default_won_alt is False
+    winner2, default_won2 = select_best_tuning_trial(improved, default_run_id="default_run")
+    assert winner2["trial_entry"]["run_id"] == "alt_run"
+    assert default_won2 is False
 
 
-def test_validation_preserves_23_legacy_rows_and_rejects_missing_duplicate_or_mixed_rows() -> None:
-    df = _build_synthetic_full_comparison_df()
-    assert set(LEGACY_13_EDA_COMPARISON_IDS).issubset(set(df["experiment_id"]))
-    assert set(LEGACY_23_EDA_COMPARISON_IDS).issubset(set(df["experiment_id"]))
-    assert len(df) == 26
+def test_validate_comparison_table_and_300_dpi_figures(tmp_path: Path) -> None:
+    df = _build_synthetic_13_row_df()
+    assert tuple(df.columns) == EDA_COMPARISON_COLUMNS
+    assert tuple(df["experiment_id"].tolist()) == EXPECTED_EDA_COMPARISON_IDS
     validate_eda_comparison_table(df)
 
-    # Reject missing legacy row.
-    missing_df = df.loc[df["experiment_id"] != "tabular_raw_tuned"].copy()
-    with pytest.raises(ValueError, match="Missing preserved legacy 13"):
-        validate_eda_comparison_table(missing_df)
+    # Reject missing row.
+    with pytest.raises(ValueError, match="exact 13-row schema"):
+        validate_eda_comparison_table(df.iloc[:-1].copy())
 
-    # Reject missing raw-tuned CNN row.
-    missing_raw_tuned = df.loc[df["experiment_id"] != "dl_raw_resnet50_tuned"].copy()
-    with pytest.raises(ValueError, match="Missing required 26-row"):
-        validate_eda_comparison_table(missing_raw_tuned)
+    # Reject image-only row in multimodal column.
+    bad_df = df.copy()
+    p0 = json.loads(str(bad_df.loc[0, "params_json"]))
+    p0["use_metadata"] = False
+    bad_df.loc[0, "params_json"] = json.dumps(p0)
+    with pytest.raises(ValueError, match="use_metadata=True"):
+        validate_eda_comparison_table(bad_df)
 
-    # Reject duplicate experiment_id.
-    dup_df = pd.concat([df, df.iloc[[0]]], ignore_index=True)
-    with pytest.raises(ValueError, match="Duplicate experiment_id"):
-        validate_eda_comparison_table(dup_df)
-
-    # Reject wrong CNN backbone inside a CNN 2x2 group.
-    wrong_bb_df = df.copy()
-    mask_rn = wrong_bb_df["experiment_id"] == "dl_raw_resnet50_tuned"
-    bad_params = json.loads(str(wrong_bb_df.loc[mask_rn, "params_json"].iloc[0]))
-    bad_params["backbone_name"] = "convnext_tiny"
-    wrong_bb_df.loc[mask_rn, "params_json"] = json.dumps(bad_params)
-    with pytest.raises(ValueError, match="wrong CNN backbone"):
-        validate_eda_comparison_table(wrong_bb_df)
-
-    # Reject mismatched epoch budget within the same CNN group.
-    wrong_ep_df = df.copy()
-    mask_cx = wrong_ep_df["experiment_id"] == "dl_eda_convnext_tuned"
-    bad_ep_params = json.loads(str(wrong_ep_df.loc[mask_cx, "params_json"].iloc[0]))
-    bad_ep_params["stage2_epochs"] = 14
-    wrong_ep_df.loc[mask_cx, "params_json"] = json.dumps(bad_ep_params)
-    with pytest.raises(ValueError, match="mismatched epoch budgets"):
-        validate_eda_comparison_table(wrong_ep_df)
-
-    # Reject mixing an EDA trial into the Raw tuning trial_log.
-    mixed_df = df.copy()
-    mask_raw_eff = mixed_df["experiment_id"] == "dl_raw_effb0_tuned"
-    mixed_params = json.loads(str(mixed_df.loc[mask_raw_eff, "params_json"].iloc[0]))
-    mixed_params["trial_log"][2]["run_id"] = "dl_eda_effb0_tune_lr3e4"
-    mixed_df.loc[mask_raw_eff, "params_json"] = json.dumps(mixed_params)
-    with pytest.raises(ValueError, match="share run_ids"):
-        validate_eda_comparison_table(mixed_df)
-
-    # Reject cherry-picked Macro-F1 disagreeing with the winning BalAcc checkpoint.
-    cherry_f1_df = df.copy()
-    cherry_f1_df.loc[cherry_f1_df["experiment_id"] == "dl_raw_convnext_tuned", "val_macro_f1"] = 0.9123
-    with pytest.raises(ValueError, match="val_macro_f1 must come from the same checkpoint"):
-        validate_eda_comparison_table(cherry_f1_df)
-
-    # Reject ensemble/metadata smuggling into a single-CNN tuning column.
-    smuggled_df = df.copy()
-    mask_eff = smuggled_df["experiment_id"] == "dl_eda_effb0_tuned"
-    bad_eff_params = json.loads(str(smuggled_df.loc[mask_eff, "params_json"].iloc[0]))
-    bad_eff_params["use_metadata"] = True
-    smuggled_df.loc[mask_eff, "params_json"] = json.dumps(bad_eff_params)
-    with pytest.raises(ValueError, match="must not use metadata"):
-        validate_eda_comparison_table(smuggled_df)
-
-    # Reject fake tuning on Dummy reference.
-    bad_dummy_df = df.copy()
-    bad_dummy_df.loc[bad_dummy_df["experiment_id"] == "dummy_most_frequent", "has_tuning"] = True
-    with pytest.raises(ValueError, match="dummy_most_frequent"):
-        validate_eda_comparison_table(bad_dummy_df)
-
-
-def test_comparison_csv_schema_and_both_300_dpi_3x4_figures(tmp_path: Path) -> None:
-    df = _build_synthetic_full_comparison_df()
-    assert tuple(df.columns) == EDA_COMPARISON_COLUMNS
-    assert len(df) == 26
-    assert float(df.loc[df["experiment_id"] == "tabular_raw_default", "delta_bal_acc_vs_track_raw"].iloc[0]) == 0.0
-    assert np.isnan(float(df.loc[df["experiment_id"] == "dummy_most_frequent", "delta_bal_acc_vs_track_raw"].iloc[0]))
-
-    csv_path = save_comparison_csv_atomically(df, tmp_path / "eda_vs_no_eda_comparison.csv")
-    reloaded = pd.read_csv(csv_path)
-    assert tuple(reloaded.columns) == EDA_COMPARISON_COLUMNS
-    assert len(reloaded) == 26
-
-    bal_fig = plot_eda_vs_no_eda_comparison(reloaded, tmp_path / "eda_vs_no_eda_comparison.png", dpi=300)
-    f1_fig = plot_eda_vs_no_eda_macro_f1(reloaded, tmp_path / "eda_vs_no_eda_comparison_macro_f1.png", dpi=300)
-    for fig_path in (bal_fig, f1_fig):
-        assert fig_path.is_file()
-        with Image.open(fig_path) as img:
-            dpi_info = img.info.get("dpi")
-            assert dpi_info is not None
-            assert dpi_info[0] >= 299.0 and dpi_info[1] >= 299.0
-
-
-def test_cnn_2x2_chart_mapping_and_clean_labels() -> None:
+    # Render both 300 DPI PNGs and verify labels.
     assert [g.display_label for g in CNN_2X2_CHART_GROUPS] == [
-        "EfficientNet-B0",
-        "ResNet-50",
-        "ConvNeXt-Tiny",
+        "EfficientNet-B0 + Meta",
+        "ResNet-50 + Meta",
+        "ConvNeXt-Tiny + Meta",
     ]
-    assert [attr for attr, _, _, _ in CNN_2X2_BAR_SPECS] == [
-        "raw_default_id",
-        "raw_tuned_id",
-        "eda_default_id",
-        "eda_tuned_id",
-    ]
-    all_labels = [
-        *[g.display_label for g in CNN_2X2_CHART_GROUPS],
-        *[lbl for _, lbl, _, _ in CNN_2X2_BAR_SPECS],
-    ]
-    forbidden_tokens = (
-        "RTX",
-        "GPU",
-        "CPU",
-        "W2.1",
-        "W2.2",
-        "W3.1",
-        "W3.2",
-        "W3.3",
-        "H4",
-        "Dummy",
-        "LightGBM",
-        "MobileNet",
-        "Ensemble",
-        "Tổ hợp",
-        "—",
-    )
-    for lbl in all_labels:
-        for token in forbidden_tokens:
-            assert token not in lbl, f"Forbidden token {token!r} found in 3x4 chart label {lbl!r}."
+    ba_png = plot_eda_vs_no_eda_comparison(df, tmp_path / "ba.png", dpi=300)
+    f1_png = plot_eda_vs_no_eda_macro_f1(df, tmp_path / "f1.png", dpi=300)
+    assert ba_png.is_file() and ba_png.stat().st_size > 10_000
+    assert f1_png.is_file() and f1_png.stat().st_size > 10_000
+    with Image.open(ba_png) as im_ba, Image.open(f1_png) as im_f1:
+        assert im_ba.info.get("dpi", (0, 0))[0] >= 299
+        assert im_f1.info.get("dpi", (0, 0))[0] >= 299
 
 
-def test_reusable_checkpoint_guard_verifies_protocol_and_completed_log(tmp_path: Path) -> None:
-    import hashlib
-
-    import torch
-
-    from src.evaluation.eda_impact import check_reusable_checkpoint
-
+def test_reusable_checkpoint_guard_rejects_image_only_and_mismatched_multimodal(tmp_path: Path) -> None:
     bundle = build_cnn_controlled_configs(
-        "resnet50",
+        "efficientnet_b0",
         checkpoint_dir=tmp_path / "models",
-        runs_csv_path=tmp_path / "eda_ctrl_gpu_runs.csv",
-        num_workers=0,
-        seed=DEFAULT_SEED,
-        pretrained=True,
-        use_amp=True,
+        runs_csv_path=tmp_path / "gpu_runs.csv",
+        pretrained=False,
+        use_amp=False,
     )
-    cfg = bundle["raw_tune_trials"][1]
+    cfg: TrainConfig = bundle["eda"]
     assert cfg.checkpoint_path is not None
     cfg.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    metrics = {
-        "val_bal_acc": 0.4512,
-        "val_macro_f1": 0.4610,
-        "val_mel_recall": 0.4800,
-        "val_malignant_auc": 0.8712,
-        "val_accuracy": 0.6805,
-    }
-    payload = {
-        "run_id": cfg.run_id,
-        "backbone_name": "resnet50",
-        "is_multimodal": False,
-        "best_epoch": 5,
-        "best_val_bal_acc": metrics["val_bal_acc"],
-        "best_val_metrics": metrics,
-        "config": {
-            "stage1_epochs": cfg.stage1_epochs,
-            "stage2_epochs": cfg.stage2_epochs,
-            "batch_size": cfg.batch_size,
-            "grad_accum_steps": cfg.grad_accum_steps,
-            "lr_backbone": cfg.lr_backbone,
-            "lr_head": cfg.lr_head,
-            "weight_decay": cfg.weight_decay,
-            "head_dropout": cfg.head_dropout,
-            "drop_path_rate": cfg.drop_path_rate,
-            "aug_level": cfg.aug_level,
-            "imbalance_strategy": cfg.imbalance_strategy,
-            "sampler_power": cfg.sampler_power,
-            "seed": cfg.seed,
-            "pretrained": cfg.pretrained,
-            "use_metadata": False,
-        },
-        "model_state_dict": {"w": torch.tensor([1.0], dtype=torch.float32)},
-    }
-    torch.save(payload, cfg.checkpoint_path)
-    ckpt_sha = hashlib.sha256(cfg.checkpoint_path.read_bytes()).hexdigest()
-    partition_fp = "a" * 64
-    log_row = {
-        "run_id": cfg.run_id,
-        "model": "resnet50",
-        "params": json.dumps(
-            {
-                "strategy": cfg.imbalance_strategy,
-                "sampler_power": None,
-                "drop_path_rate": cfg.drop_path_rate,
-                "aug": cfg.aug_level,
-                "s1_ep": cfg.stage1_epochs,
-                "s2_ep": cfg.stage2_epochs,
-                "eff_bs": cfg.batch_size * cfg.grad_accum_steps,
-                "lr_bb": cfg.lr_backbone,
-                "lr_head": cfg.lr_head,
-                "seed": cfg.seed,
+    fp = "a" * 64
+
+    def _write_ckpt(overrides: dict[str, Any] | None = None, cfg_overrides: dict[str, Any] | None = None) -> None:
+        saved_cfg = dataclasses.asdict(cfg)
+        saved_cfg["checkpoint_path"] = str(cfg.checkpoint_path)
+        saved_cfg["runs_csv_path"] = str(cfg.runs_csv_path)
+        if cfg_overrides:
+            saved_cfg.update(cfg_overrides)
+        payload: dict[str, Any] = {
+            "run_id": cfg.run_id,
+            "backbone_name": "efficientnet_b0",
+            "class_names": list(CLASS_NAMES),
+            "is_multimodal": True,
+            "metadata_dim": 29,
+            "fusion_mode": cfg.fusion_mode,
+            "best_epoch": 5,
+            "best_val_bal_acc": 0.6123,
+            "best_val_metrics": {
+                "val_bal_acc": 0.6123,
+                "val_macro_f1": 0.5912,
+                "val_mel_recall": 0.5400,
+                "val_malignant_auc": 0.9012,
+                "val_accuracy": 0.7200,
             },
-            sort_keys=True,
-        ),
-        "train_time_min": 12.5,
-        "best_epoch": 5,
-        **metrics,
+            "config": saved_cfg,
+            "model_state_dict": {},
+        }
+        if overrides:
+            payload.update(overrides)
+        torch.save(payload, cfg.checkpoint_path)
+
+    _write_ckpt()
+    params_log = {
+        "strategy": cfg.imbalance_strategy,
+        "sampler_power": cfg.sampler_power,
+        "drop_path_rate": cfg.drop_path_rate,
+        "aug": cfg.aug_level,
+        "s1_ep": cfg.stage1_epochs,
+        "s2_ep": cfg.stage2_epochs,
+        "eff_bs": cfg.batch_size * cfg.grad_accum_steps,
+        "lr_bb": cfg.lr_backbone,
+        "lr_head": cfg.lr_head,
+        "seed": cfg.seed,
+        "use_metadata": True,
+        "fusion_mode": cfg.fusion_mode,
+        "modality_dropout_p": cfg.modality_dropout_p,
+        "include_metadata_interactions": cfg.include_metadata_interactions,
+        "include_age_missing": cfg.include_age_missing,
     }
-    prov_row = {
-        "run_id": cfg.run_id,
-        "backbone_name": "resnet50",
-        "checkpoint_name": cfg.checkpoint_path.name,
-        "checkpoint_sha256": ckpt_sha,
-        "partition_fingerprint": partition_fp,
-        "best_epoch": 5,
-        **metrics,
-        "protocol_config": {
-            "backbone_name": "resnet50",
-            "stage1_epochs": cfg.stage1_epochs,
-            "stage2_epochs": cfg.stage2_epochs,
-            "effective_batch_size": cfg.batch_size * cfg.grad_accum_steps,
-            "lr_backbone": cfg.lr_backbone,
-            "lr_head": cfg.lr_head,
-            "weight_decay": cfg.weight_decay,
-            "head_dropout": cfg.head_dropout,
-            "drop_path_rate": cfg.drop_path_rate,
-            "aug_level": cfg.aug_level,
-            "imbalance_strategy": cfg.imbalance_strategy,
-            "sampler_power": None,
-            "seed": cfg.seed,
-            "pretrained": cfg.pretrained,
-            "use_metadata": False,
+    append_experiment_run_csv(
+        {
+            "run_id": cfg.run_id,
+            "model": f"{cfg.backbone_name}+meta_{cfg.fusion_mode}",
+            "params": json.dumps(params_log, sort_keys=True),
+            "train_time_min": 1.2,
+            "best_epoch": 5,
+            "val_bal_acc": 0.6123,
+            "val_macro_f1": 0.5912,
+            "val_mel_recall": 0.5400,
+            "val_df_recall": 0.5,
+            "val_vasc_recall": 0.5,
+            "val_malignant_auc": 0.9012,
+            "val_accuracy": 0.7200,
+            "notes": "",
         },
-    }
-
-    ok, _, reason = check_reusable_checkpoint(cfg, completed_runs={})
-    assert not ok
-    assert reason == "run_not_in_completed_gpu_log"
-
-    # Missing provenance evidence (legacy log-only entry) must fail closed.
-    ok, _, reason = check_reusable_checkpoint(
-        cfg,
-        completed_runs={cfg.run_id: log_row},
-        completed_provenance={},
-        expected_partition_fingerprint=partition_fp,
+        csv_path=cfg.runs_csv_path,
     )
-    assert not ok
-    assert reason == "missing_checkpoint_provenance"
-
-    # Full matching checkpoint + log + provenance + partition fingerprint succeeds.
-    ok, loaded, reason = check_reusable_checkpoint(
-        cfg,
-        completed_runs={cfg.run_id: log_row},
-        completed_provenance={cfg.run_id: prov_row},
-        expected_partition_fingerprint=partition_fp,
+    summary = TrainSummary(
+        run_id=cfg.run_id,
+        backbone_name="efficientnet_b0",
+        best_epoch=5,
+        best_val_bal_acc=0.6123,
+        best_val_macro_f1=0.5912,
+        best_val_mel_recall=0.5400,
+        best_val_malignant_auc=0.9012,
+        best_val_accuracy=0.7200,
+        train_time_min=1.2,
+        checkpoint_path=cfg.checkpoint_path,
+        history=(),
     )
-    assert ok and loaded is not None and reason == "matched"
+    _record_completed_run_provenance(cfg, summary, partition_fingerprint=fp)
+    completed = {cfg.run_id: pd.read_csv(cfg.runs_csv_path).iloc[0].to_dict()}
 
-    # Epoch log 7 vs checkpoint 1 must be rejected.
-    torch.save({**payload, "best_epoch": 1}, cfg.checkpoint_path)
-    ok, _, reason = check_reusable_checkpoint(
-        cfg,
-        completed_runs={cfg.run_id: {**log_row, "best_epoch": 7}},
-        completed_provenance={cfg.run_id: {**prov_row, "best_epoch": 7}},
-        expected_partition_fingerprint=partition_fp,
-    )
-    assert not ok
-    assert "best_epoch_mismatch" in reason
+    ok, payload, reason = check_reusable_checkpoint(cfg, completed_runs=completed, expected_partition_fingerprint=fp)
+    assert ok is True and payload is not None and reason == "matched"
 
-    # Same epoch (5) and identical config/metrics, but different checkpoint weights -> rejected via digest.
-    torch.save({**payload, "model_state_dict": {"w": torch.tensor([2.0], dtype=torch.float32)}}, cfg.checkpoint_path)
-    ok, _, reason = check_reusable_checkpoint(
-        cfg,
-        completed_runs={cfg.run_id: log_row},
-        completed_provenance={cfg.run_id: prov_row},
-        expected_partition_fingerprint=partition_fp,
-    )
-    assert not ok
-    assert reason == "checkpoint_digest_mismatch"
+    # Reject old image-only checkpoint.
+    _write_ckpt(overrides={"is_multimodal": False})
+    ok_img, _, reason_img = check_reusable_checkpoint(cfg, completed_runs=completed, expected_partition_fingerprint=fp)
+    assert ok_img is False and reason_img == "checkpoint_not_multimodal"
 
-    # Wrong imbalance_strategy (EDA checkpoint passed as Raw trial) must be rejected.
-    bad_payload = {**payload, "config": {**payload["config"], "imbalance_strategy": "weighted_sampler"}}
-    torch.save(bad_payload, cfg.checkpoint_path)
-    ok, _, reason = check_reusable_checkpoint(
-        cfg,
-        completed_runs={cfg.run_id: log_row},
-        completed_provenance={cfg.run_id: prov_row},
-        expected_partition_fingerprint=partition_fp,
-    )
-    assert not ok
-    assert "config_mismatch:imbalance_strategy" in reason
+    # Reject fusion_mode mismatch.
+    _write_ckpt(overrides={"fusion_mode": "concat"})
+    ok_fm, _, reason_fm = check_reusable_checkpoint(cfg, completed_runs=completed, expected_partition_fingerprint=fp)
+    assert ok_fm is False and "fusion_mode_mismatch" in reason_fm
+
+    # Reject include_age_missing mismatch.
+    _write_ckpt(cfg_overrides={"include_age_missing": False})
+    ok_am, _, reason_am = check_reusable_checkpoint(cfg, completed_runs=completed, expected_partition_fingerprint=fp)
+    assert ok_am is False and reason_am == "config_mismatch:include_age_missing"
+
+    # Reject modality_dropout_p mismatch.
+    _write_ckpt(cfg_overrides={"modality_dropout_p": 0.0})
+    ok_md, _, reason_md = check_reusable_checkpoint(cfg, completed_runs=completed, expected_partition_fingerprint=fp)
+    assert ok_md is False and reason_md == "config_mismatch:modality_dropout_p"
 
 
-def test_cpu_reuse_disabled_for_custom_splits_and_custom_datasets(tmp_path: Path) -> None:
-    from src.config import EMBEDDINGS_DIR, EXPECTED_SPLIT_COUNTS, LABELS_CSV_PATH
-    from src.evaluation.eda_impact import _load_reusable_cpu_rows, can_reuse_cpu_comparison_csv
-
-    df, emb_dir = _make_synthetic_labels_and_embeddings(tmp_path)
-    custom_labels = tmp_path / "custom_labels.csv"
-    df.to_csv(custom_labels, index=False)
-
-    poisoned_df = _build_synthetic_full_comparison_df()
-    poisoned_df.loc[poisoned_df["experiment_id"] == "tabular_raw_default", "val_balanced_accuracy"] = 0.9999
-    poisoned_csv = save_comparison_csv_atomically(poisoned_df, tmp_path / "eda_vs_no_eda_comparison.csv")
-
-    allowed, reason = can_reuse_cpu_comparison_csv(
-        existing_csv=poisoned_csv,
-        labels_csv=LABELS_CSV_PATH,
-        embeddings_dir=EMBEDDINGS_DIR,
-        labels_df=df,
-        expected_splits=None,
-        resume=True,
-        recompute_cpu=False,
-    )
-    assert not allowed
-    assert reason == "custom_splits_disables_reuse"
-
-    # Non-canonical split counts must disable CPU CSV reuse even when expected_splits is canonical.
-    allowed, reason = can_reuse_cpu_comparison_csv(
-        existing_csv=poisoned_csv,
-        labels_csv=custom_labels,
-        embeddings_dir=emb_dir,
-        labels_df=df,
-        expected_splits=EXPECTED_SPLIT_COUNTS,
-        resume=True,
-        recompute_cpu=False,
-    )
-    assert not allowed
-    assert reason == "split_counts_mismatch"
-
-    for recompute_flag, resume_flag, expected_reason in (
-        (True, True, "recompute_cpu_requested"),
-        (False, False, "resume_disabled"),
-    ):
-        allowed, reason = can_reuse_cpu_comparison_csv(
-            existing_csv=poisoned_csv,
-            labels_csv=LABELS_CSV_PATH,
-            embeddings_dir=EMBEDDINGS_DIR,
-            labels_df=df,
-            expected_splits=EXPECTED_SPLIT_COUNTS,
-            resume=resume_flag,
-            recompute_cpu=recompute_flag,
-        )
-        assert not allowed
-        assert reason == expected_reason
-
-    rejected = _load_reusable_cpu_rows(
-        poisoned_csv,
-        seed=DEFAULT_SEED,
-        expected_dummy_val_accuracy=0.9999,
-    )
-    assert rejected == {}
-
-
-def test_notebook_03_models_embedded_figures_and_clean_outputs() -> None:
-    import base64
-    import hashlib
-
-    from src.config import FIGURES_DIR, PROJECT_ROOT
-
-    nb_path = PROJECT_ROOT / "notebooks" / "03_models.ipynb"
-    bal_fig_path = FIGURES_DIR / "eda_vs_no_eda_comparison.png"
-    f1_fig_path = FIGURES_DIR / "eda_vs_no_eda_comparison_macro_f1.png"
-    assert nb_path.is_file()
-    assert bal_fig_path.is_file()
-    assert f1_fig_path.is_file()
-
-    nb = json.loads(nb_path.read_text(encoding="utf-8"))
-    code_cells = [cell for cell in nb["cells"] if cell.get("cell_type") == "code"]
-    exec_counts = [cell.get("execution_count") for cell in code_cells]
-    assert exec_counts == list(range(1, len(code_cells) + 1))
-
-    by_exec = {int(cell["execution_count"]): cell for cell in code_cells}
-    for exec_idx, cell in by_exec.items():
-        for output in cell.get("outputs", []):
-            out_type = output.get("output_type")
-            assert out_type != "error", f"Execution cell {exec_idx} contains an error output."
-            assert out_type != "stream", f"Execution cell {exec_idx} emitted unexpected stream output."
-            serialized = json.dumps(output, ensure_ascii=False)
-            assert "FigureCanvasAgg is non-interactive" not in serialized
-            assert "C:\\Users\\" not in serialized
-            assert "D:\\learnspace\\" not in serialized
-
-    for img_exec in (4, 5, 7, 9, 11):
-        png_outputs = [
-            output["data"]["image/png"]
-            for output in by_exec[img_exec].get("outputs", [])
-            if output.get("output_type") == "display_data" and "image/png" in output.get("data", {})
-        ]
-        assert len(png_outputs) == 1, (
-            f"Execution cell {img_exec} expected exactly 1 embedded PNG, got {len(png_outputs)}"
-        )
-
-    # Collect all embedded PNG SHA-256 digests from Section 7 (cells after exec 11) and verify both 300 DPI PNGs match.
-    sec7_shas: set[str] = set()
-    for exec_idx in sorted(by_exec):
-        if exec_idx <= 11:
-            continue
-        for output in by_exec[exec_idx].get("outputs", []):
-            if output.get("output_type") == "display_data" and "image/png" in output.get("data", {}):
-                raw_b64 = output["data"]["image/png"]
-                b64_str = "".join(raw_b64) if isinstance(raw_b64, list) else str(raw_b64)
-                sec7_shas.add(hashlib.sha256(base64.b64decode(b64_str)).hexdigest())
-
-    assert hashlib.sha256(bal_fig_path.read_bytes()).hexdigest() in sec7_shas
-    assert hashlib.sha256(f1_fig_path.read_bytes()).hexdigest() in sec7_shas
-
-    # Verify Section 7 markdown follows editorial and evidence guardrails for the new 2x2 section.
-    sec7_md = "\n".join(
-        "".join(cell.get("source", [])) for cell in nb["cells"][29:] if cell.get("cell_type") == "markdown"
-    )
-    assert "eda_vs_no_eda_comparison.png" in sec7_md
-    assert "eda_vs_no_eda_comparison_macro_f1.png" in sec7_md
-    assert "seed = 42" in sec7_md
-    for banned in ("—", "W2.1", "W2.2", "W3.1", "W3.2", "W3.3", "train_loss", "LayerNorm", "BatchNorm"):
-        assert banned not in sec7_md, f"Forbidden token {banned!r} found in Section 7 markdown."
-
-
-def _write_synthetic_h4_artifacts(tmp_path: Path, labels_df: pd.DataFrame) -> tuple[Path, Path, Path]:
-    from src.evaluation.calibration import apply_temperature_scaling
-
+def test_end_to_end_synthetic_13_row_comparison(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    labels_df, labels_csv, raw_dir = _make_synthetic_labels(tmp_path)
     val_df = labels_df.loc[labels_df["split"] == "val"].reset_index(drop=True)
-    y_val = np.array([CLASS_NAMES.index(lbl) for lbl in val_df["label"].tolist()], dtype=np.int64)
-    logits = np.full((len(val_df), len(CLASS_NAMES)), -1.0, dtype=np.float32)
-    logits[np.arange(len(val_df)), y_val] = 2.0
-    cal_probs = apply_temperature_scaling(logits, 1.0).astype(np.float32)
-
-    val_logits_path = tmp_path / "val_logits.npz"
-    np.savez_compressed(
-        val_logits_path,
-        logits=logits,
-        calibrated_probs=cal_probs,
-        image_ids=val_df["image"].to_numpy(dtype=str),
-        labels=y_val,
-        temperature=np.array([1.0], dtype=np.float64),
-    )
-    cal_path = tmp_path / "calibration_temp.json"
-    cal_path.write_text(
-        json.dumps({"temperature": 1.0, "model_id": "synthetic_ensemble", "tta_views": 4, "checkpoints": ["a.pt"]}),
-        encoding="utf-8",
-    )
-    ref_path = tmp_path / "referral_config.json"
-    ref_path.write_text(json.dumps({"tau_star": 0.35}), encoding="utf-8")
-    return val_logits_path, cal_path, ref_path
-
-
-def _install_fake_cnn_trainer(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    fail_on_run_ids: set[str] | None = None,
-    epoch_by_run_id: dict[str, int] | None = None,
-    weight_tag: str = "v1",
-) -> list[tuple[str, Path]]:
-    """Patch CNN training and checkpoint evaluation with fast CPU fakes writing real .pt and CSV logs."""
-    from dataclasses import asdict
-
-    import torch
-
-    from src.evaluation import eda_impact
-    from src.training.trainer import (
-        TrainConfig,
-        TrainSummary,
-        append_experiment_run_csv,
-        compute_val_metrics_from_logits,
-    )
-
-    trained_calls: list[tuple[str, Path]] = []
-    fail_ids = set(fail_on_run_ids or ())
-    epochs = dict(epoch_by_run_id or {})
-
-    def _fake_probs(run_id: str, y_val: np.ndarray, ckpt_salt: float = 0.0) -> np.ndarray:
-        n_val = len(y_val)
-        n_cls = len(CLASS_NAMES)
-        probs = np.full((n_val, n_cls), 0.05 / (n_cls - 1), dtype=np.float64)
-        base_hit = 0.85 if "eda" in run_id else 0.75
-        if "lr3e4" in run_id:
-            base_hit += 0.05
-        elif "lr5e5" in run_id:
-            base_hit -= 0.03
-        base_hit = float(np.clip(base_hit + ckpt_salt, 0.2, 0.98))
-        for idx, cls_idx in enumerate(y_val):
-            probs[idx, :] = (1.0 - base_hit) / (n_cls - 1)
-            probs[idx, int(cls_idx)] = base_hit
-        return probs
+    val_logits_path, cal_temp_path, ref_cfg_path = _write_synthetic_locked_ensemble_artifacts(tmp_path, val_df)
 
     def _fake_train(
         train_df: pd.DataFrame,
-        val_df: pd.DataFrame,
-        config: TrainConfig,
+        v_df: pd.DataFrame,
+        cfg: TrainConfig,
         *,
         raw_dir: Path,
         device: torch.device | None = None,
         log_to_csv: bool = True,
     ) -> TrainSummary:
-        assert config.checkpoint_path is not None
-        trained_calls.append((config.run_id, Path(config.checkpoint_path)))
-        y_val = np.array([CLASS_NAMES.index(lbl) for lbl in val_df["label"].tolist()], dtype=np.int64)
-        probs = _fake_probs(config.run_id, y_val)
-        logits = np.log(np.clip(probs, 1e-6, 1.0)).astype(np.float32)
-        metrics = compute_val_metrics_from_logits(y_val, logits)
-        cfg_dict = asdict(config)
-        cfg_dict["checkpoint_path"] = str(config.checkpoint_path)
-        cfg_dict["runs_csv_path"] = str(config.runs_csv_path)
-
-        config.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        if config.run_id in fail_ids:
-            # Simulate saving an epoch-1 checkpoint before crashing mid-run.
-            partial_payload = {
-                "run_id": config.run_id,
-                "backbone_name": config.backbone_name,
-                "class_names": list(CLASS_NAMES),
-                "is_multimodal": config.use_metadata,
-                "best_epoch": 1,
-                "best_val_bal_acc": metrics["val_bal_acc"],
-                "best_val_metrics": metrics,
-                "config": cfg_dict,
-                "model_state_dict": {"marker": torch.tensor([1.0], dtype=torch.float32)},
-                "weight_tag": f"{weight_tag}_partial",
-            }
-            torch.save(partial_payload, config.checkpoint_path)
-            raise RuntimeError(f"Simulated mid-run interruption for {config.run_id}")
-
-        best_epoch = int(epochs.get(config.run_id, 6))
-        payload = {
-            "run_id": config.run_id,
-            "backbone_name": config.backbone_name,
-            "class_names": list(CLASS_NAMES),
-            "is_multimodal": config.use_metadata,
-            "best_epoch": best_epoch,
-            "best_val_bal_acc": metrics["val_bal_acc"],
-            "best_val_metrics": metrics,
-            "config": cfg_dict,
-            "model_state_dict": {"marker": torch.tensor([float(best_epoch)], dtype=torch.float32)},
-            "weight_tag": weight_tag,
-        }
-        torch.save(payload, config.checkpoint_path)
-
-        if log_to_csv:
-            params_dict = {
-                "strategy": config.imbalance_strategy,
-                "beta": None,
-                "gamma": None,
-                "sampler_power": config.sampler_power if config.imbalance_strategy == "weighted_sampler" else None,
-                "label_smoothing": config.label_smoothing,
-                "drop_path_rate": config.drop_path_rate,
-                "aug": config.aug_level,
-                "s1_ep": config.stage1_epochs,
-                "s2_ep": config.stage2_epochs,
-                "eff_bs": config.batch_size * config.grad_accum_steps,
-                "lr_bb": config.lr_backbone,
-                "lr_head": config.lr_head,
-                "seed": config.seed,
-            }
-            append_experiment_run_csv(
-                {
-                    "run_id": config.run_id,
-                    "model": config.backbone_name,
-                    "params": json.dumps(params_dict, sort_keys=True),
-                    "train_time_min": 0.25,
-                    "best_epoch": best_epoch,
-                    "val_bal_acc": round(metrics["val_bal_acc"], 4),
-                    "val_macro_f1": round(metrics["val_macro_f1"], 4),
-                    "val_mel_recall": round(metrics["val_mel_recall"], 4),
-                    "val_df_recall": round(metrics["val_df_recall"], 4),
-                    "val_vasc_recall": round(metrics["val_vasc_recall"], 4),
-                    "val_malignant_auc": round(metrics["val_malignant_auc"], 4),
-                    "val_accuracy": round(metrics["val_accuracy"], 4),
-                    "notes": config.notes,
-                },
-                csv_path=config.runs_csv_path,
-            )
-
+        assert cfg.use_metadata is True
+        assert cfg.checkpoint_path is not None
+        prep = MetadataPreprocessor(
+            include_interactions=cfg.include_metadata_interactions,
+            include_age_missing=cfg.include_age_missing,
+        ).fit(train_df)
+        expected_dim = 29 if cfg.include_metadata_interactions else 13
+        assert prep.n_features_out_ == expected_dim
+        cfg.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"run_id": cfg.run_id, "metadata_dim": expected_dim, "is_multimodal": True}, cfg.checkpoint_path)
         return TrainSummary(
-            run_id=config.run_id,
-            backbone_name=config.backbone_name,
-            best_epoch=best_epoch,
-            best_val_bal_acc=metrics["val_bal_acc"],
-            best_val_macro_f1=metrics["val_macro_f1"],
-            best_val_mel_recall=metrics["val_mel_recall"],
-            best_val_malignant_auc=metrics["val_malignant_auc"],
-            best_val_accuracy=metrics["val_accuracy"],
-            train_time_min=0.25,
-            checkpoint_path=config.checkpoint_path,
+            run_id=cfg.run_id,
+            backbone_name=cfg.backbone_name,
+            best_epoch=4,
+            best_val_bal_acc=0.60,
+            best_val_macro_f1=0.58,
+            best_val_mel_recall=0.55,
+            best_val_malignant_auc=0.88,
+            best_val_accuracy=0.70,
+            train_time_min=0.1,
+            checkpoint_path=cfg.checkpoint_path,
             history=(),
         )
 
     def _fake_eval(
         cfg: TrainConfig,
-        val_df: pd.DataFrame,
-        y_val: np.ndarray,
+        train_df: pd.DataFrame,
+        v_df: pd.DataFrame,
+        y_v: np.ndarray,
         *,
         raw_dir: Path,
         device: torch.device,
         num_workers: int,
         use_amp: bool,
         seed: int,
-    ) -> np.ndarray:
-        assert cfg.checkpoint_path is not None and cfg.checkpoint_path.is_file()
-        return _fake_probs(cfg.run_id, y_val)
+    ) -> tuple[np.ndarray, int]:
+        acc_target = 0.72 if cfg.imbalance_strategy == "weighted_sampler" else 0.50
+        if np.isclose(cfg.lr_backbone, 5e-5):
+            acc_target += 0.12
+        meta_dim = 29 if cfg.include_metadata_interactions else 13
+        return _synthetic_probs(y_v, acc_target), meta_dim
 
     monkeypatch.setattr(eda_impact, "train_two_stage_visual_model", _fake_train)
     monkeypatch.setattr(eda_impact, "_evaluate_cnn_checkpoint_val", _fake_eval)
-    return trained_calls
 
-
-def _patch_canonical_synthetic_env(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    df: pd.DataFrame,
-    emb_dir: Path,
-) -> tuple[Path, dict[str, int], dict[str, int]]:
-    """Redirect canonical dataset constants in eda_impact and CLI to synthetic tmp_path fixtures."""
-    from scripts import run_eda_vs_no_eda_gpu as cli_mod
-    from src.evaluation import eda_impact
-
-    labels_csv = tmp_path / "canonical_labels.csv"
-    df.to_csv(labels_csv, index=False)
-    split_counts = {s: int((df["split"] == s).sum()) for s in ("train", "val", "test")}
-    class_counts = {c: int((df["label"] == c).sum()) for c in CLASS_NAMES}
-
-    monkeypatch.setattr(eda_impact, "LABELS_CSV_PATH", labels_csv)
-    monkeypatch.setattr(eda_impact, "EMBEDDINGS_DIR", emb_dir)
-    monkeypatch.setattr(eda_impact, "EXPECTED_SPLIT_COUNTS", split_counts)
-    monkeypatch.setattr(eda_impact, "EXPECTED_CLASS_COUNTS", class_counts)
-    monkeypatch.setattr(cli_mod, "EXPECTED_SPLIT_COUNTS", split_counts)
-    monkeypatch.setattr(
-        eda_impact,
-        "DEFAULT_LGBM_PARAM_GRID",
-        (
-            {"learning_rate": 0.05, "max_depth": 3, "num_leaves": 7, "min_child_samples": 5, "n_estimators": 15},
-            {"learning_rate": 0.10, "max_depth": 4, "num_leaves": 15, "min_child_samples": 5, "n_estimators": 15},
-        ),
-    )
-    monkeypatch.setattr(eda_impact, "DEFAULT_LR_C_GRID", (0.1, 1.0))
-    return labels_csv, split_counts, class_counts
-
-
-def test_custom_splits_blocks_resume_isolates_artifacts_and_binds_partition_fingerprint(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import torch
-
-    from scripts import run_eda_vs_no_eda_gpu as cli_mod
-    from src.evaluation.eda_impact import run_controlled_cnn_group
-
-    std_df, std_emb_dir = _make_synthetic_labels_and_embeddings(
-        tmp_path / "std",
-        n_train_per_class=10,
-        n_val_per_class=3,
-        n_test_per_class=2,
-    )
-    std_labels_csv, std_splits, _ = _patch_canonical_synthetic_env(monkeypatch, tmp_path / "std", std_df, std_emb_dir)
-
-    custom_df, _ = _make_synthetic_labels_and_embeddings(
-        tmp_path / "custom",
-        n_train_per_class=4,
-        n_val_per_class=2,
-        n_test_per_class=2,
-        seed=99,
-    )
-    custom_labels_csv = tmp_path / "custom" / "custom_labels.csv"
-    custom_df.to_csv(custom_labels_csv, index=False)
-
-    ckpt_dir = tmp_path / "shared_models"
-    runs_csv = tmp_path / "shared_tables" / "eda_ctrl_gpu_runs.csv"
-    trained_calls = _install_fake_cnn_trainer(monkeypatch)
-
-    # 1) Standard run trains fresh and records canonical artifacts (pretrained=True matches CLI default).
-    rows_std_1 = run_controlled_cnn_group(
-        std_df,
-        "resnet50",
-        raw_dir=tmp_path,
-        checkpoint_dir=ckpt_dir,
-        runs_csv_path=runs_csv,
-        device=torch.device("cpu"),
-        num_workers=0,
-        pretrained=True,
-        use_amp=False,
-        resume=True,
-        only_raw_tuning=True,
-        expected_splits=std_splits,
-    )
-    assert len(trained_calls) == 3
-    assert all(r["source_origin"] == "fresh_cpu_run" for r in rows_std_1)
-    std_ckpts_before = {p.name: p.read_bytes() for p in ckpt_dir.glob("*.pt")}
-    std_runs_csv_before = runs_csv.read_bytes()
-    assert len(std_ckpts_before) == 3
-
-    # 2) Valid resume on identical standard split reuses all checkpoints.
-    trained_calls.clear()
-    rows_std_resume = run_controlled_cnn_group(
-        std_df,
-        "resnet50",
-        raw_dir=tmp_path,
-        checkpoint_dir=ckpt_dir,
-        runs_csv_path=runs_csv,
-        device=torch.device("cpu"),
-        num_workers=0,
-        pretrained=True,
-        use_amp=False,
-        resume=True,
-        only_raw_tuning=True,
-        expected_splits=std_splits,
-    )
-    assert trained_calls == []
-    assert all(r["source_origin"] == "reused_checkpoint" for r in rows_std_resume)
-
-    # 3) Standard -> Custom via CLI --only-cnn-run --allow-custom-splits with identical paths:
-    #    must block resume AND isolate custom checkpoints/logs without modifying standard artifacts.
-    trained_calls.clear()
-    exit_code = cli_mod.main(
-        [
-            "--labels-csv",
-            str(custom_labels_csv),
-            "--raw-dir",
-            str(tmp_path),
-            "--checkpoint-dir",
-            str(ckpt_dir),
-            "--gpu-runs-csv",
-            str(runs_csv),
-            "--backbones",
-            "resnet50",
-            "--only-cnn-run",
-            "--only-raw-tuning",
-            "--allow-cpu",
-            "--allow-custom-splits",
-            "--num-workers",
-            "0",
-        ]
-    )
-    assert exit_code == 0
-    assert len(trained_calls) == 3
-    assert all(ckpt_path.parent != ckpt_dir for _, ckpt_path in trained_calls)
-    assert {p.name: p.read_bytes() for p in ckpt_dir.glob("*.pt")} == std_ckpts_before
-    assert runs_csv.read_bytes() == std_runs_csv_before
-
-    # 4) Custom -> Standard: canonical artifacts remain intact and resume validly.
-    trained_calls.clear()
-    rows_back_to_std = run_controlled_cnn_group(
-        std_df,
-        "resnet50",
-        raw_dir=tmp_path,
-        checkpoint_dir=ckpt_dir,
-        runs_csv_path=runs_csv,
-        device=torch.device("cpu"),
-        num_workers=0,
-        pretrained=True,
-        use_amp=False,
-        resume=True,
-        only_raw_tuning=True,
-        expected_splits=std_splits,
-    )
-    assert trained_calls == []
-    assert all(r["source_origin"] == "reused_checkpoint" for r in rows_back_to_std)
-
-    # 5) Same-size split with swapped train/val members (identical counts, different membership):
-    #    resume must be rejected because train/val partition fingerprint changed.
-    from src.evaluation.eda_impact import compute_train_val_fingerprint
-
-    # Row-order permutation must keep the fingerprint stable, while changing a lesion_id group must change it.
-    fp_std = compute_train_val_fingerprint(std_df)
-    assert compute_train_val_fingerprint(std_df.iloc[::-1].reset_index(drop=True)) == fp_std
-    lesion_changed_df = std_df.copy()
-    first_train_idx = lesion_changed_df.index[lesion_changed_df["split"] == "train"][0]
-    lesion_changed_df.loc[first_train_idx, "lesion_id"] = "LES_GROUP_MUTATED"
-    assert compute_train_val_fingerprint(lesion_changed_df) != fp_std
-
-    swapped_df = std_df.copy()
-    mel_train_idx = swapped_df.index[
-        (swapped_df["split"] == "train") & (swapped_df["label"] == "MEL") & (swapped_df["lesion_id"] == "")
-    ][0]
-    mel_val_idx = swapped_df.index[
-        (swapped_df["split"] == "val") & (swapped_df["label"] == "MEL") & (swapped_df["lesion_id"] == "")
-    ][0]
-    swapped_df.loc[mel_train_idx, "split"] = "val"
-    swapped_df.loc[mel_val_idx, "split"] = "train"
-    assert {s: int((swapped_df["split"] == s).sum()) for s in ("train", "val", "test")} == std_splits
-
-    trained_calls.clear()
-    rows_swapped = run_controlled_cnn_group(
-        swapped_df,
-        "resnet50",
-        raw_dir=tmp_path,
-        checkpoint_dir=ckpt_dir,
-        runs_csv_path=runs_csv,
-        device=torch.device("cpu"),
-        num_workers=0,
-        pretrained=True,
-        use_amp=False,
-        resume=True,
-        only_raw_tuning=True,
-        expected_splits=std_splits,
-    )
-    assert len(trained_calls) == 3
-    assert all(r["source_origin"] == "fresh_cpu_run" for r in rows_swapped)
-
-    # 6) Custom-split full run with canonical output paths must not overwrite canonical CSV/figures.
-    assert std_labels_csv.is_file()
-    out_csv = tmp_path / "shared_tables" / "eda_vs_no_eda_comparison.csv"
-    bal_fig = tmp_path / "shared_figures" / "eda_vs_no_eda_comparison.png"
-    f1_fig = tmp_path / "shared_figures" / "eda_vs_no_eda_comparison_macro_f1.png"
-    std_out_df = _build_synthetic_full_comparison_df()
-    save_comparison_csv_atomically(std_out_df, out_csv)
-    plot_eda_vs_no_eda_comparison(std_out_df, bal_fig, dpi=300)
-    plot_eda_vs_no_eda_macro_f1(std_out_df, f1_fig, dpi=300)
-    canon_csv_bytes = out_csv.read_bytes()
-    canon_bal_bytes = bal_fig.read_bytes()
-    canon_f1_bytes = f1_fig.read_bytes()
-
-    custom_full_df, custom_emb_dir = _make_synthetic_labels_and_embeddings(
-        tmp_path / "custom_full",
-        n_train_per_class=10,
-        n_val_per_class=2,
-        n_test_per_class=2,
-        seed=123,
-    )
-    custom_full_csv = tmp_path / "custom_full" / "labels.csv"
-    custom_full_df.to_csv(custom_full_csv, index=False)
-    val_logits_p, cal_p, ref_p = _write_synthetic_h4_artifacts(tmp_path / "custom_full", custom_full_df)
-
-    trained_calls.clear()
-    exit_full = cli_mod.main(
-        [
-            "--labels-csv",
-            str(custom_full_csv),
-            "--raw-dir",
-            str(tmp_path),
-            "--embeddings-dir",
-            str(custom_emb_dir),
-            "--checkpoint-dir",
-            str(ckpt_dir),
-            "--val-logits",
-            str(val_logits_p),
-            "--calibration-temp",
-            str(cal_p),
-            "--referral-config",
-            str(ref_p),
-            "--output-csv",
-            str(out_csv),
-            "--gpu-runs-csv",
-            str(runs_csv),
-            "--figure-path",
-            str(bal_fig),
-            "--macro-f1-figure-path",
-            str(f1_fig),
-            "--allow-cpu",
-            "--allow-custom-splits",
-            "--num-workers",
-            "0",
-        ]
-    )
-    assert exit_full == 0
-    assert len(trained_calls) == 19
-    assert out_csv.read_bytes() == canon_csv_bytes
-    assert bal_fig.read_bytes() == canon_bal_bytes
-    assert f1_fig.read_bytes() == canon_f1_bytes
-
-
-def test_checkpoint_reuse_invalidates_stale_log_and_verifies_epoch_and_digest(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import torch
-
-    from src.evaluation.eda_impact import run_controlled_cnn_group, run_controlled_dl_experiments
-
-    df, emb_dir = _make_synthetic_labels_and_embeddings(
-        tmp_path / "ckpt_guard",
-        n_train_per_class=10,
-        n_val_per_class=3,
-        n_test_per_class=2,
-    )
-    _, std_splits, _ = _patch_canonical_synthetic_env(monkeypatch, tmp_path / "ckpt_guard", df, emb_dir)
-
-    ckpt_dir = tmp_path / "models"
-    runs_csv = tmp_path / "tables" / "eda_ctrl_gpu_runs.csv"
-    trained_calls = _install_fake_cnn_trainer(
-        monkeypatch,
-        epoch_by_run_id={
-            "dl_raw_resnet50_no_eda": 7,
-            "dl_raw_resnet50_tune_lr5e5": 5,
-            "dl_raw_resnet50_tune_lr3e4": 6,
-        },
-    )
-
-    # Initial canonical training produces valid checkpoints + log + provenance.
-    run_controlled_cnn_group(
-        df,
-        "resnet50",
-        raw_dir=tmp_path,
-        checkpoint_dir=ckpt_dir,
-        runs_csv_path=runs_csv,
-        device=torch.device("cpu"),
-        num_workers=0,
-        pretrained=False,
-        use_amp=False,
-        resume=True,
-        only_raw_tuning=True,
-        expected_splits=std_splits,
-    )
-    assert len(trained_calls) == 3
-
-    # Valid match reuses all 3 checkpoints cleanly.
-    trained_calls.clear()
-    rows_valid = run_controlled_cnn_group(
-        df,
-        "resnet50",
-        raw_dir=tmp_path,
-        checkpoint_dir=ckpt_dir,
-        runs_csv_path=runs_csv,
-        device=torch.device("cpu"),
-        num_workers=0,
-        pretrained=False,
-        use_amp=False,
-        resume=True,
-        only_raw_tuning=True,
-        expected_splits=std_splits,
-    )
-    assert trained_calls == []
-    assert all(r["source_origin"] == "reused_checkpoint" for r in rows_valid)
-
-    # Case 1: Log says best_epoch=7, checkpoint file has best_epoch=1 -> must NOT reuse.
-    raw_ckpt = ckpt_dir / "eda_ctrl_resnet50_raw.pt"
-    orig_payload = torch.load(raw_ckpt, map_location="cpu", weights_only=True)
-    assert int(orig_payload["best_epoch"]) == 7
-    torch.save({**orig_payload, "best_epoch": 1}, raw_ckpt)
-
-    trained_calls.clear()
-    run_controlled_cnn_group(
-        df,
-        "resnet50",
-        raw_dir=tmp_path,
-        checkpoint_dir=ckpt_dir,
-        runs_csv_path=runs_csv,
-        device=torch.device("cpu"),
-        num_workers=0,
-        pretrained=False,
-        use_amp=False,
-        resume=True,
-        only_raw_tuning=True,
-        expected_splits=std_splits,
-    )
-    assert [run_id for run_id, _ in trained_calls] == ["dl_raw_resnet50_no_eda"]
-
-    # Case 2: Same epoch (5) and identical config/metrics, but different checkpoint weights -> must NOT reuse.
-    lr5_ckpt = ckpt_dir / "eda_ctrl_resnet50_raw_tune_lr5e5.pt"
-    lr5_payload = torch.load(lr5_ckpt, map_location="cpu", weights_only=True)
-    assert int(lr5_payload["best_epoch"]) == 5
-    torch.save(
-        {
-            **lr5_payload,
-            "model_state_dict": {"marker": torch.tensor([999.0], dtype=torch.float32)},
-        },
-        lr5_ckpt,
-    )
-
-    trained_calls.clear()
-    run_controlled_cnn_group(
-        df,
-        "resnet50",
-        raw_dir=tmp_path,
-        checkpoint_dir=ckpt_dir,
-        runs_csv_path=runs_csv,
-        device=torch.device("cpu"),
-        num_workers=0,
-        pretrained=False,
-        use_amp=False,
-        resume=True,
-        only_raw_tuning=True,
-        expected_splits=std_splits,
-    )
-    assert [run_id for run_id, _ in trained_calls] == ["dl_raw_resnet50_tune_lr5e5"]
-
-    # Case 3: Interrupted retrain with resume=False (no-resume) on one run_id must durably invalidate
-    #         its prior completed record BEFORE writing epoch-1 checkpoint, while preserving other runs.
-    _install_fake_cnn_trainer(
-        monkeypatch,
-        fail_on_run_ids={"dl_raw_resnet50_tune_lr5e5"},
-        epoch_by_run_id={"dl_raw_resnet50_no_eda": 7, "dl_raw_resnet50_tune_lr3e4": 6},
-    )
-    with pytest.raises(RuntimeError, match="Simulated mid-run interruption"):
-        run_controlled_cnn_group(
-            df,
-            "resnet50",
-            raw_dir=tmp_path,
-            checkpoint_dir=ckpt_dir,
-            runs_csv_path=runs_csv,
-            device=torch.device("cpu"),
-            num_workers=0,
-            pretrained=False,
-            use_amp=False,
-            resume=False,
-            only_raw_tuning=True,
-            expected_splits=std_splits,
-        )
-
-    # Prior completed row for interrupted run_id must be gone, while sibling runs stay preserved.
-    runs_after_crash = pd.read_csv(runs_csv)
-    assert "dl_raw_resnet50_tune_lr5e5" not in set(runs_after_crash["run_id"].astype(str))
-    assert {"dl_raw_resnet50_no_eda", "dl_raw_resnet50_tune_lr3e4"}.issubset(
-        set(runs_after_crash["run_id"].astype(str))
-    )
-
-    # Subsequent resume=True must retrain ONLY the interrupted run and still reuse the intact siblings.
-    trained_after = _install_fake_cnn_trainer(
-        monkeypatch,
-        epoch_by_run_id={
-            "dl_raw_resnet50_no_eda": 7,
-            "dl_raw_resnet50_tune_lr5e5": 5,
-            "dl_raw_resnet50_tune_lr3e4": 6,
-        },
-    )
-    run_controlled_cnn_group(
-        df,
-        "resnet50",
-        raw_dir=tmp_path,
-        checkpoint_dir=ckpt_dir,
-        runs_csv_path=runs_csv,
-        device=torch.device("cpu"),
-        num_workers=0,
-        pretrained=False,
-        use_amp=False,
-        resume=True,
-        only_raw_tuning=True,
-        expected_splits=std_splits,
-    )
-    assert [run_id for run_id, _ in trained_after] == ["dl_raw_resnet50_tune_lr5e5"]
-
-    # Case 4: Legacy 3-config trainer path (run_controlled_dl_experiments) also invalidates prior record on crash.
-    eff_ckpt_dir = tmp_path / "eff_models"
-    eff_runs_csv = tmp_path / "eff_tables" / "eda_ctrl_gpu_runs.csv"
-    _install_fake_cnn_trainer(monkeypatch)
-    run_controlled_dl_experiments(
-        df,
-        raw_dir=tmp_path,
-        checkpoint_dir=eff_ckpt_dir,
-        runs_csv_path=eff_runs_csv,
-        device=torch.device("cpu"),
-        num_workers=0,
-        pretrained=False,
-        use_amp=False,
-        expected_splits=std_splits,
-    )
-    _install_fake_cnn_trainer(monkeypatch, fail_on_run_ids={"dl_eda_effb0_aug_2stage_unweighted"})
-    with pytest.raises(RuntimeError, match="Simulated mid-run interruption"):
-        run_controlled_dl_experiments(
-            df,
-            raw_dir=tmp_path,
-            checkpoint_dir=eff_ckpt_dir,
-            runs_csv_path=eff_runs_csv,
-            device=torch.device("cpu"),
-            num_workers=0,
-            pretrained=False,
-            use_amp=False,
-            expected_splits=std_splits,
-        )
-    eff_runs_df = pd.read_csv(eff_runs_csv)
-    assert "dl_eda_effb0_aug_2stage_unweighted" not in set(eff_runs_df["run_id"].astype(str))
-    assert "dl_eda_effb0_aug_2stage_balanced" in set(eff_runs_df["run_id"].astype(str))
-
-
-def test_cpu_csv_reuse_binds_csv_to_labels_train_val_embeddings_and_canonical_files(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import shutil
-
-    import torch
-
-    from src.evaluation.eda_impact import can_reuse_cpu_comparison_csv, run_full_eda_vs_no_eda_comparison
-
-    df, emb_dir = _make_synthetic_labels_and_embeddings(
-        tmp_path / "canon",
-        n_train_per_class=10,
-        n_val_per_class=3,
-        n_test_per_class=2,
-    )
-    labels_csv, std_splits, _ = _patch_canonical_synthetic_env(monkeypatch, tmp_path / "canon", df, emb_dir)
-    val_logits_p, cal_p, ref_p = _write_synthetic_h4_artifacts(tmp_path / "canon", df)
-    _install_fake_cnn_trainer(monkeypatch)
-
-    out_csv = tmp_path / "out" / "eda_vs_no_eda_comparison.csv"
-    runs_csv = tmp_path / "out" / "eda_ctrl_gpu_runs.csv"
-    bal_fig = tmp_path / "out" / "bal.png"
-    f1_fig = tmp_path / "out" / "f1.png"
-
-    def _check_reuse(
-        *,
-        labels_path: Path = labels_csv,
-        embeddings_path: Path = emb_dir,
-        current_df: pd.DataFrame = df,
-    ) -> tuple[bool, str]:
-        return can_reuse_cpu_comparison_csv(
-            existing_csv=out_csv,
-            labels_csv=labels_path,
-            embeddings_dir=embeddings_path,
-            labels_df=current_df,
-            expected_splits=std_splits,
-            resume=True,
-            recompute_cpu=False,
-        )
-
-    # Legacy/unverified CSV with poisoned CPU row and NO provenance must not be reused or stamped.
-    poisoned_df = _build_synthetic_full_comparison_df()
-    poisoned_df.loc[poisoned_df["experiment_id"] == "tabular_raw_default", "val_balanced_accuracy"] = 0.9999
-    save_comparison_csv_atomically(poisoned_df, out_csv)
-    assert not _check_reuse()[0]
-
-    # Full run must recompute CPU rows instead of reusing poisoned legacy values, then persist valid provenance.
-    fresh_df = run_full_eda_vs_no_eda_comparison(
+    result_df = run_full_eda_vs_no_eda_comparison(
         labels_csv=labels_csv,
-        raw_dir=tmp_path,
-        embeddings_dir=emb_dir,
+        raw_dir=raw_dir,
         checkpoint_dir=tmp_path / "models",
-        val_logits_path=val_logits_p,
-        calibration_temp_path=cal_p,
-        referral_config_path=ref_p,
-        output_csv=out_csv,
-        gpu_runs_csv=runs_csv,
-        figure_path=bal_fig,
-        macro_f1_figure_path=f1_fig,
-        device=torch.device("cpu"),
-        num_workers=0,
-        pretrained=False,
-        use_amp=False,
-        resume=True,
-        expected_splits=std_splits,
-    )
-    recomputed_tab = float(
-        fresh_df.loc[fresh_df["experiment_id"] == "tabular_raw_default", "val_balanced_accuracy"].iloc[0]
-    )
-    assert not np.isclose(recomputed_tab, 0.9999)
-
-    # Valid cases: canonical directory and identical copied directory both match.
-    assert _check_reuse() == (True, "compatible")
-    alt_clean_labels = tmp_path / "alt_clean_labels.csv"
-    alt_clean_labels.write_bytes(labels_csv.read_bytes())
-    alt_clean_emb = tmp_path / "alt_clean_emb"
-    shutil.copytree(emb_dir, alt_clean_emb)
-    assert _check_reuse(labels_path=alt_clean_labels, embeddings_path=alt_clean_emb) == (True, "compatible")
-
-    def _mutate_npz_shift(npz_path: Path) -> None:
-        with np.load(npz_path, allow_pickle=False) as loaded:
-            embs = loaded["embeddings"].copy()
-            embs[0, 0] += 5.0
-            image_ids = loaded["image_ids"].copy()
-            labels_arr = loaded["labels"].copy()
-        np.savez_compressed(npz_path, embeddings=embs, image_ids=image_ids, labels=labels_arr)
-
-    def _mutate_npz_2x4(npz_path: Path) -> None:
-        np.savez(npz_path, embeddings=np.zeros((2, 4), dtype=np.float32))
-
-    # Alternate-directory mutations: train.npz (2x4), val.npz, and labels.csv each invalidate reuse.
-    alt_train_dir = tmp_path / "alt_train_mut"
-    shutil.copytree(emb_dir, alt_train_dir)
-    _mutate_npz_2x4(alt_train_dir / "mobilenetv3_large_100_train.npz")
-    assert not _check_reuse(embeddings_path=alt_train_dir)[0]
-
-    alt_val_dir = tmp_path / "alt_val_mut"
-    shutil.copytree(emb_dir, alt_val_dir)
-    _mutate_npz_shift(alt_val_dir / "mobilenetv3_large_100_val.npz")
-    assert not _check_reuse(embeddings_path=alt_val_dir)[0]
-
-    mut_df = df.copy()
-    mut_df.loc[0, "age_approx"] = 99.0
-    alt_mut_labels = tmp_path / "alt_mut_labels.csv"
-    mut_df.to_csv(alt_mut_labels, index=False)
-    assert not _check_reuse(labels_path=alt_mut_labels, current_df=mut_df)[0]
-
-    # In-place mutations (same canonical paths): train.npz (2x4), val.npz, and labels.csv each invalidate reuse.
-    train_npz = emb_dir / "mobilenetv3_large_100_train.npz"
-    val_npz = emb_dir / "mobilenetv3_large_100_val.npz"
-    for target_file, mutate_fn, check_df in (
-        (train_npz, _mutate_npz_2x4, df),
-        (val_npz, _mutate_npz_shift, df),
-        (labels_csv, lambda p: mut_df.to_csv(p, index=False), mut_df),
-    ):
-        backup = target_file.read_bytes()
-        try:
-            mutate_fn(target_file)
-            assert not _check_reuse(current_df=check_df)[0]
-        finally:
-            target_file.write_bytes(backup)
-
-    # Missing each canonical reference file while passing identical alternate copies -> fail closed.
-    for canon_file, expected_reason in (
-        (labels_csv, "canonical_labels_csv_missing"),
-        (train_npz, "canonical_train_embeddings_missing"),
-        (val_npz, "canonical_val_embeddings_missing"),
-    ):
-        backup = canon_file.read_bytes()
-        try:
-            canon_file.unlink()
-            allowed, reason = _check_reuse(labels_path=alt_clean_labels, embeddings_path=alt_clean_emb)
-            assert not allowed and reason == expected_reason
-        finally:
-            canon_file.write_bytes(backup)
-
-    # Tampered CSV bytes -> rejected via csv_sha256 mismatch.
-    orig_csv_bytes = out_csv.read_bytes()
-    tampered_df = pd.read_csv(out_csv)
-    tampered_df.loc[tampered_df["experiment_id"] == "tabular_raw_default", "val_balanced_accuracy"] = 0.8888
-    tampered_df.to_csv(out_csv, index=False)
-    assert _check_reuse() == (False, "cpu_csv_digest_mismatch")
-    out_csv.write_bytes(orig_csv_bytes)
-
-    # Missing provenance metadata sidecar -> rejected.
-    meta_files = list(out_csv.parent.glob(f"{out_csv.stem}*.json"))
-    assert meta_files, "Expected provenance metadata file to be persisted alongside verified comparison CSV."
-    for meta_path in meta_files:
-        meta_path.unlink()
-    assert _check_reuse() == (False, "cpu_csv_provenance_missing")
-
-
-def test_full_cli_and_api_reject_cnn_subsets_and_duplicates_early_and_normalize_order(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import torch
-
-    from scripts import run_eda_vs_no_eda_gpu as cli_mod
-    from src.evaluation.eda_impact import run_full_eda_vs_no_eda_comparison
-
-    # Pre-populate a stale valid 26-row CSV + two 300 DPI PNGs to verify subset runs NEVER report success from old CSV.
-    stale_csv = tmp_path / "stale" / "eda_vs_no_eda_comparison.csv"
-    stale_bal_fig = tmp_path / "stale" / "eda_vs_no_eda_comparison.png"
-    stale_f1_fig = tmp_path / "stale" / "eda_vs_no_eda_comparison_macro_f1.png"
-    stale_df = _build_synthetic_full_comparison_df()
-    save_comparison_csv_atomically(stale_df, stale_csv)
-    plot_eda_vs_no_eda_comparison(stale_df, stale_bal_fig, dpi=300)
-    plot_eda_vs_no_eda_macro_f1(stale_df, stale_f1_fig, dpi=300)
-
-    # Guard against GPU checks or file I/O occurring before subset rejection.
-    def _forbid_cuda_check() -> bool:
-        raise AssertionError("CUDA check must not run before rejecting an invalid full-mode CNN subset.")
-
-    def _forbid_full_call(*args: object, **kwargs: object) -> pd.DataFrame:
-        raise AssertionError("run_full_eda_vs_no_eda_comparison must not execute for an invalid subset.")
-
-    monkeypatch.setattr(torch.cuda, "is_available", _forbid_cuda_check)
-    monkeypatch.setattr(cli_mod, "run_full_eda_vs_no_eda_comparison", _forbid_full_call)
-
-    # 1) Full CLI must reject single-backbone subsets (efficientnet_b0 and resnet50) early, mentioning --only-cnn-run.
-    for subset in (["efficientnet_b0"], ["resnet50"], ["efficientnet_b0", "resnet50"]):
-        with pytest.raises(ValueError, match="--only-cnn-run"):
-            cli_mod.main(
-                [
-                    "--labels-csv",
-                    str(tmp_path / "missing_labels.csv"),
-                    "--output-csv",
-                    str(stale_csv),
-                    "--figure-path",
-                    str(stale_bal_fig),
-                    "--macro-f1-figure-path",
-                    str(stale_f1_fig),
-                    "--backbones",
-                    *subset,
-                ]
-            )
-
-    # 2) Full CLI and --only-cnn-run must reject duplicate backbones early.
-    for dup_args in (
-        ["--backbones", "efficientnet_b0", "efficientnet_b0", "resnet50"],
-        ["--backbones", "efficientnet_b0", "resnet50", "convnext_tiny", "resnet50"],
-        ["--only-cnn-run", "--backbones", "resnet50", "resnet50"],
-    ):
-        with pytest.raises(ValueError, match="[Dd]uplicate"):
-            cli_mod.main(["--labels-csv", str(tmp_path / "missing_labels.csv"), *dup_args])
-
-    # 3) Full API must reject subsets and duplicates before reading labels_csv or touching GPU.
-    for bad_subset in (("efficientnet_b0",), ("resnet50",)):
-        with pytest.raises(ValueError, match="--only-cnn-run"):
-            run_full_eda_vs_no_eda_comparison(
-                labels_csv=tmp_path / "nonexistent_labels.csv",
-                cnn_backbones=bad_subset,
-            )
-    with pytest.raises(ValueError, match="[Dd]uplicate"):
-        run_full_eda_vs_no_eda_comparison(
-            labels_csv=tmp_path / "nonexistent_labels.csv",
-            cnn_backbones=("efficientnet_b0", "resnet50", "resnet50"),
-        )
-
-    # Restore real CLI -> full pipeline wiring and test valid --only-cnn-run + reordered full 3-CNN run.
-    monkeypatch.undo()
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-
-    df, emb_dir = _make_synthetic_labels_and_embeddings(
-        tmp_path / "e2e",
-        n_train_per_class=10,
-        n_val_per_class=3,
-        n_test_per_class=2,
-    )
-    labels_csv, _, _ = _patch_canonical_synthetic_env(monkeypatch, tmp_path / "e2e", df, emb_dir)
-    val_logits_p, cal_p, ref_p = _write_synthetic_h4_artifacts(tmp_path / "e2e", df)
-    trained_calls = _install_fake_cnn_trainer(monkeypatch)
-
-    # 4) --only-cnn-run with a single backbone remains supported.
-    only_ckpt_dir = tmp_path / "only_models"
-    only_runs_csv = tmp_path / "only_tables" / "eda_ctrl_gpu_runs.csv"
-    rc_only = cli_mod.main(
-        [
-            "--labels-csv",
-            str(labels_csv),
-            "--raw-dir",
-            str(tmp_path),
-            "--checkpoint-dir",
-            str(only_ckpt_dir),
-            "--gpu-runs-csv",
-            str(only_runs_csv),
-            "--backbones",
-            "resnet50",
-            "--only-cnn-run",
-            "--allow-cpu",
-            "--num-workers",
-            "0",
-        ]
-    )
-    assert rc_only == 0
-    assert len(trained_calls) == 6
-    assert all("resnet50" in run_id for run_id, _ in trained_calls)
-
-    # 5) Reordered full 3 backbones normalizes to CONTROLLED_CNN_ORDER and writes fresh 26-row CSV + 2 PNGs.
-    trained_calls.clear()
-    out_csv = tmp_path / "full_out" / "eda_vs_no_eda_comparison.csv"
-    out_runs_csv = tmp_path / "full_out" / "eda_ctrl_gpu_runs.csv"
-    out_bal_fig = tmp_path / "full_out" / "eda_vs_no_eda_comparison.png"
-    out_f1_fig = tmp_path / "full_out" / "eda_vs_no_eda_comparison_macro_f1.png"
-
-    rc_full = cli_mod.main(
-        [
-            "--labels-csv",
-            str(labels_csv),
-            "--raw-dir",
-            str(tmp_path),
-            "--embeddings-dir",
-            str(emb_dir),
-            "--checkpoint-dir",
-            str(tmp_path / "full_models"),
-            "--val-logits",
-            str(val_logits_p),
-            "--calibration-temp",
-            str(cal_p),
-            "--referral-config",
-            str(ref_p),
-            "--output-csv",
-            str(out_csv),
-            "--gpu-runs-csv",
-            str(out_runs_csv),
-            "--figure-path",
-            str(out_bal_fig),
-            "--macro-f1-figure-path",
-            str(out_f1_fig),
-            "--backbones",
-            "convnext_tiny",
-            "resnet50",
-            "efficientnet_b0",
-            "--allow-cpu",
-            "--num-workers",
-            "0",
-        ]
-    )
-    assert rc_full == 0
-    assert out_csv.is_file()
-    assert out_bal_fig.is_file()
-    assert out_f1_fig.is_file()
-
-    # Execution order must be normalized to CONTROLLED_CNN_ORDER (effb0 -> resnet50 -> convnext).
-    first_seen_order: list[str] = []
-    for run_id, _ in trained_calls:
-        tag = "efficientnet_b0" if "effb0" in run_id else ("resnet50" if "resnet50" in run_id else "convnext_tiny")
-        if tag not in first_seen_order:
-            first_seen_order.append(tag)
-    assert tuple(first_seen_order) == CONTROLLED_CNN_ORDER
-
-    written_df = pd.read_csv(out_csv)
-    assert len(written_df) == 26
-    assert tuple(written_df["experiment_id"].astype(str).tolist()) == EXPECTED_EDA_COMPARISON_IDS
-    validate_eda_comparison_table(written_df)
-
-
-def test_full_run_rejects_mid_run_input_mutation_or_deletion_before_publishing(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import torch
-
-    from src.evaluation import eda_impact
-    from src.evaluation.eda_impact import can_reuse_cpu_comparison_csv, run_full_eda_vs_no_eda_comparison
-
-    df, emb_dir = _make_synthetic_labels_and_embeddings(
-        tmp_path / "toctou",
-        n_train_per_class=10,
-        n_val_per_class=3,
-        n_test_per_class=2,
-    )
-    labels_csv, std_splits, _ = _patch_canonical_synthetic_env(monkeypatch, tmp_path / "toctou", df, emb_dir)
-    val_logits_p, cal_p, ref_p = _write_synthetic_h4_artifacts(tmp_path / "toctou", df)
-    _install_fake_cnn_trainer(monkeypatch)
-
-    # Reuse synthetic tabular/frozen rows so the regression test exercises the full pipeline without slow CV fits.
-    synth_df = _build_synthetic_full_comparison_df()
-    tab_rows = [
-        dict(row)
-        for _, row in synth_df.loc[
-            synth_df["experiment_id"].isin(
-                ("tabular_raw_default", "tabular_raw_tuned", "tabular_eda_default", "tabular_eda_tuned")
-            )
-        ].iterrows()
-    ]
-    frozen_rows = [
-        dict(row)
-        for _, row in synth_df.loc[
-            synth_df["experiment_id"].isin(
-                (
-                    "frozen_raw_default",
-                    "frozen_raw_tuned",
-                    "frozen_eda_default",
-                    "frozen_eda_tuned",
-                    "frozen_raw_multimodal_default",
-                    "frozen_eda_multimodal_default",
-                    "frozen_eda_multimodal_tuned",
-                )
-            )
-        ].iterrows()
-    ]
-    monkeypatch.setattr(eda_impact, "run_tabular_2x2_experiments", lambda *a, **kw: [dict(r) for r in tab_rows])
-    monkeypatch.setattr(eda_impact, "run_frozen_2x2_experiments", lambda *a, **kw: [dict(r) for r in frozen_rows])
-
-    out_csv = tmp_path / "out" / "eda_vs_no_eda_comparison.csv"
-    runs_csv = tmp_path / "out" / "eda_ctrl_gpu_runs.csv"
-    bal_fig = tmp_path / "out" / "bal.png"
-    f1_fig = tmp_path / "out" / "f1.png"
-
-    # Produce an initial clean baseline output + provenance + figures to verify they are not overwritten on abort.
-    run_full_eda_vs_no_eda_comparison(
-        labels_csv=labels_csv,
-        raw_dir=tmp_path,
-        embeddings_dir=emb_dir,
-        checkpoint_dir=tmp_path / "models",
-        val_logits_path=val_logits_p,
-        calibration_temp_path=cal_p,
-        referral_config_path=ref_p,
-        output_csv=out_csv,
-        gpu_runs_csv=runs_csv,
-        figure_path=bal_fig,
-        macro_f1_figure_path=f1_fig,
+        val_logits_path=val_logits_path,
+        calibration_temp_path=cal_temp_path,
+        referral_config_path=ref_cfg_path,
+        output_csv=tmp_path / "tables" / "eda_vs_no_eda_comparison.csv",
+        gpu_runs_csv=tmp_path / "tables" / "eda_ctrl_gpu_runs.csv",
+        figure_path=tmp_path / "figures" / "ba.png",
+        macro_f1_figure_path=tmp_path / "figures" / "f1.png",
         device=torch.device("cpu"),
         num_workers=0,
         pretrained=False,
         use_amp=False,
         resume=False,
-        expected_splits=std_splits,
+        expected_splits=None,
     )
-    prov_path = out_csv.with_name(f"{out_csv.stem}.provenance.json")
-    assert prov_path.is_file()
-    orig_csv_bytes = out_csv.read_bytes()
-    orig_prov_bytes = prov_path.read_bytes()
-    orig_bal_bytes = bal_fig.read_bytes()
-    orig_f1_bytes = f1_fig.read_bytes()
+    assert len(result_df) == 13
+    assert tuple(result_df["experiment_id"].tolist()) == EXPECTED_EDA_COMPARISON_IDS
+    validate_eda_comparison_table(result_df)
+    assert Path(result_df.attrs["output_csv"]).is_file()
+    assert Path(result_df.attrs["figure_path"]).is_file()
+    assert Path(result_df.attrs["macro_f1_figure_path"]).is_file()
+    # Custom splits must isolate artifacts under custom_splits/split_<fp>.
+    fp = compute_train_val_fingerprint(labels_df)
+    assert f"split_{fp[:12]}" in result_df.attrs["output_csv"]
 
-    train_npz = emb_dir / "mobilenetv3_large_100_train.npz"
-    orig_train_bytes = train_npz.read_bytes()
-    real_run_cnn_group = eda_impact.run_controlled_cnn_group
 
-    # Case 1: Mutate train.npz to zeros((2, 4)) during the first CNN call right after CPU stage finishes.
-    mutated_once = {"done": False}
+def test_cli_rejects_backbone_subsets_and_duplicates_early(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _forbid_cuda() -> bool:
+        raise AssertionError("CUDA check should not run on invalid --backbones.")
 
-    def _mutate_train_on_first_cnn(*args: object, **kwargs: object) -> list[dict[str, object]]:
-        if not mutated_once["done"]:
-            mutated_once["done"] = True
-            np.savez(train_npz, embeddings=np.zeros((2, 4), dtype=np.float32))
-        return real_run_cnn_group(*args, **kwargs)  # type: ignore[arg-type]
+    monkeypatch.setattr(run_eda_vs_no_eda_gpu.torch.cuda, "is_available", _forbid_cuda)
+    with pytest.raises(ValueError, match="requires all 3 controlled CNN backbones"):
+        run_eda_vs_no_eda_gpu.main(["--backbones", "efficientnet_b0"])
+    with pytest.raises(ValueError, match="Duplicate CNN backbones"):
+        normalize_controlled_cnn_backbones(["efficientnet_b0", "efficientnet_b0"], require_full_set=False)
 
-    monkeypatch.setattr(eda_impact, "run_controlled_cnn_group", _mutate_train_on_first_cnn)
-    with pytest.raises(RuntimeError, match="changed|modified"):
-        run_full_eda_vs_no_eda_comparison(
-            labels_csv=labels_csv,
-            raw_dir=tmp_path,
-            embeddings_dir=emb_dir,
-            checkpoint_dir=tmp_path / "models",
-            val_logits_path=val_logits_p,
-            calibration_temp_path=cal_p,
-            referral_config_path=ref_p,
-            output_csv=out_csv,
-            gpu_runs_csv=runs_csv,
-            figure_path=bal_fig,
-            macro_f1_figure_path=f1_fig,
-            device=torch.device("cpu"),
-            num_workers=0,
-            pretrained=False,
+
+def test_real_pytorch_multimodal_concat_13dim_and_gated_29dim_smoke(tmp_path: Path) -> None:
+    """Run real PyTorch forward/backward, checkpoint save/load, and predict_checkpoint_logits for 13-dim and 29-dim."""
+    labels_df, _, raw_dir = _make_synthetic_labels(tmp_path, n_train=16, n_val=8, n_test=8, create_images=True)
+    train_df = labels_df.loc[labels_df["split"] == "train"].reset_index(drop=True)
+    val_df = labels_df.loc[labels_df["split"] == "val"].reset_index(drop=True)
+
+    modes = (
+        ("concat", False, False, 0.0, 13, 0, 1, "unweighted_ce"),
+        ("gated", True, True, 0.3, 29, 1, 1, "weighted_sampler"),
+    )
+    for fusion_mode, inc_inter, inc_age_miss, mod_drop, expected_dim, s1_ep, s2_ep, strategy in modes:
+        ckpt_path = tmp_path / f"smoke_{fusion_mode}.pt"
+        runs_csv = tmp_path / "smoke_runs.csv"
+        cfg = TrainConfig(
+            run_id=f"smoke_{fusion_mode}",
+            backbone_name="efficientnet_b0",
+            imbalance_strategy=strategy,  # type: ignore[arg-type]
+            aug_level="none",
+            stage1_epochs=s1_ep,
+            stage2_epochs=s2_ep,
+            patience=2,
+            batch_size=8,
+            grad_accum_steps=1,
+            use_metadata=True,
+            fusion_mode=fusion_mode,  # type: ignore[arg-type]
+            modality_dropout_p=mod_drop,
+            include_metadata_interactions=inc_inter,
+            include_age_missing=inc_age_miss,
             use_amp=False,
-            resume=True,
-            recompute_cpu=True,
-            expected_splits=std_splits,
-        )
-
-    assert out_csv.read_bytes() == orig_csv_bytes
-    assert prov_path.read_bytes() == orig_prov_bytes
-    assert bal_fig.read_bytes() == orig_bal_bytes
-    assert f1_fig.read_bytes() == orig_f1_bytes
-    allowed_after_mut, _ = can_reuse_cpu_comparison_csv(
-        existing_csv=out_csv,
-        labels_csv=labels_csv,
-        embeddings_dir=emb_dir,
-        labels_df=df,
-        expected_splits=std_splits,
-        resume=True,
-        recompute_cpu=False,
-    )
-    assert not allowed_after_mut
-
-    # Restore train.npz and test Case 2: val.npz deleted mid-run before publishing.
-    train_npz.write_bytes(orig_train_bytes)
-    val_npz = emb_dir / "mobilenetv3_large_100_val.npz"
-    orig_val_bytes = val_npz.read_bytes()
-    deleted_once = {"done": False}
-
-    def _delete_val_on_first_cnn(*args: object, **kwargs: object) -> list[dict[str, object]]:
-        if not deleted_once["done"]:
-            deleted_once["done"] = True
-            val_npz.unlink()
-        return real_run_cnn_group(*args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(eda_impact, "run_controlled_cnn_group", _delete_val_on_first_cnn)
-    with pytest.raises(RuntimeError, match="missing|changed|disappeared"):
-        run_full_eda_vs_no_eda_comparison(
-            labels_csv=labels_csv,
-            raw_dir=tmp_path,
-            embeddings_dir=emb_dir,
-            checkpoint_dir=tmp_path / "models",
-            val_logits_path=val_logits_p,
-            calibration_temp_path=cal_p,
-            referral_config_path=ref_p,
-            output_csv=out_csv,
-            gpu_runs_csv=runs_csv,
-            figure_path=bal_fig,
-            macro_f1_figure_path=f1_fig,
-            device=torch.device("cpu"),
-            num_workers=0,
             pretrained=False,
-            use_amp=False,
-            resume=True,
-            expected_splits=std_splits,
+            num_workers=0,
+            seed=42,
+            checkpoint_path=ckpt_path,
+            runs_csv_path=runs_csv,
         )
+        summary = train_two_stage_visual_model(
+            train_df,
+            val_df,
+            cfg,
+            raw_dir=raw_dir,
+            device=torch.device("cpu"),
+            log_to_csv=True,
+        )
+        assert summary.checkpoint_path == ckpt_path and ckpt_path.is_file()
 
-    assert out_csv.read_bytes() == orig_csv_bytes
-    assert prov_path.read_bytes() == orig_prov_bytes
-    assert bal_fig.read_bytes() == orig_bal_bytes
-    assert f1_fig.read_bytes() == orig_f1_bytes
-    val_npz.write_bytes(orig_val_bytes)
+        model, payload = load_model_from_checkpoint(ckpt_path, device="cpu")
+        assert payload["is_multimodal"] is True
+        assert payload["fusion_mode"] == fusion_mode
+        assert payload["metadata_dim"] == expected_dim
+        assert _expected_checkpoint_protocol_config(cfg)["include_age_missing"] is inc_age_miss
+        assert len(_file_sha256(ckpt_path)) == 64
 
-    # Case 3: Clean reuse run avoids redundant hashing of active inputs inside can_reuse/write_provenance.
-    monkeypatch.setattr(eda_impact, "run_controlled_cnn_group", real_run_cnn_group)
-    hash_counts: dict[Path, int] = {}
-    real_sha256 = eda_impact._file_sha256
-
-    def _counting_sha256(path: Path) -> str:
-        resolved = Path(path).resolve()
-        hash_counts[resolved] = hash_counts.get(resolved, 0) + 1
-        return real_sha256(path)
-
-    monkeypatch.setattr(eda_impact, "_file_sha256", _counting_sha256)
-    run_full_eda_vs_no_eda_comparison(
-        labels_csv=labels_csv,
-        raw_dir=tmp_path,
-        embeddings_dir=emb_dir,
-        checkpoint_dir=tmp_path / "models",
-        val_logits_path=val_logits_p,
-        calibration_temp_path=cal_p,
-        referral_config_path=ref_p,
-        output_csv=out_csv,
-        gpu_runs_csv=runs_csv,
-        figure_path=bal_fig,
-        macro_f1_figure_path=f1_fig,
-        device=torch.device("cpu"),
-        num_workers=0,
-        pretrained=False,
-        use_amp=False,
-        resume=True,
-        expected_splits=std_splits,
-    )
-    # Each active input file should be hashed exactly twice: pre-load snapshot + pre-publish recheck.
-    for input_path in (labels_csv, train_npz, val_npz):
-        assert hash_counts.get(input_path.resolve(), 0) == 2
+        meta_prep = MetadataPreprocessor(
+            include_interactions=inc_inter,
+            include_age_missing=inc_age_miss,
+        ).fit(train_df)
+        assert meta_prep.n_features_out_ == expected_dim
+        x_val_meta = meta_prep.transform(val_df)
+        logits, img_ids, y_eval, _ = predict_checkpoint_logits(
+            ckpt_path,
+            val_df,
+            split="val",
+            raw_dir=raw_dir,
+            metadata_features=x_val_meta,
+            batch_size=8,
+            num_workers=0,
+            use_tta=False,
+            use_amp=False,
+            device=torch.device("cpu"),
+            allow_test_split=False,
+            seed=42,
+        )
+        assert logits.shape == (len(val_df), NUM_CLASSES)
+        assert np.isfinite(logits).all()
+        assert len(img_ids) == len(val_df)
+        assert len(y_eval) == len(val_df)
+        assert model is not None

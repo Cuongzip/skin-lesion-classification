@@ -497,6 +497,8 @@ def build_dataloader(
     num_workers: int = 0,
     pin_memory: bool | None = None,
     drop_last: bool = False,
+    persistent_workers: bool = False,
+    prefetch_factor: int | None = None,
     seed: int = DEFAULT_SEED,
 ) -> DataLoader[dict[str, Any]]:
     """Build a reproducible DataLoader while blocking shuffle, resampling, or drop_last on val/test."""
@@ -504,6 +506,8 @@ def build_dataloader(
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
     if num_workers < 0:
         raise ValueError(f"num_workers must be >= 0, got {num_workers}")
+    if prefetch_factor is not None and prefetch_factor < 1:
+        raise ValueError(f"prefetch_factor must be >= 1 when provided, got {prefetch_factor}")
 
     if dataset.split in EVAL_SPLITS:
         if shuffle:
@@ -522,6 +526,8 @@ def build_dataloader(
     generator.manual_seed(seed)
 
     use_pin_memory = torch.cuda.is_available() if pin_memory is None else pin_memory
+    use_persistent_workers = bool(persistent_workers) and num_workers > 0
+    effective_prefetch = prefetch_factor if num_workers > 0 else None
     return DataLoader(
         dataset,
         batch_size=batch_size,
@@ -530,6 +536,8 @@ def build_dataloader(
         num_workers=num_workers,
         pin_memory=use_pin_memory,
         drop_last=drop_last,
+        persistent_workers=use_persistent_workers,
+        prefetch_factor=effective_prefetch,
         worker_init_fn=seed_dataloader_worker,
         generator=generator,
     )

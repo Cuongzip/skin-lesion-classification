@@ -142,7 +142,7 @@ python -m src.features.extract_embeddings --backbones mobilenetv3_large_100 effi
 Hai lưu ý trước khi chạy:
 
 - `scripts/run_sp9_leaky_efficientnet_gpu.py` kiểm định sẵn 2 hàng cơ sở đặc trưng đóng băng (`MobileNetV3-Large + LR` và `EfficientNet-B0 + LR`) ngay trên tệp `--output-csv` trước khi huấn luyện, rồi chỉ cập nhật lại hàng `EfficientNet-B0` tinh chỉnh trên bản sao tạm mà không đụng tệp gốc trong `reports/tables/`.
-- `scripts/run_eda_vs_no_eda_gpu.py` chỉ xuất đủ bảng 26 dòng khi có đầy đủ đầu vào gồm `data/raw/`, `data/embeddings/` cùng các tệp khóa của tổ hợp (`models/val_logits.npz`, `models/calibration_temp.json`, `models/referral_config.json`). Khi truyền `--allow-custom-splits` hoặc bộ dữ liệu khác phân hoạch chuẩn `20.308 / 2.448 / 2.575`, script tự tắt tái dùng CSV cũ; để buộc chạy lại hoàn toàn từ đầu trên bộ chuẩn, truyền `--recompute-cpu` và `--no-resume`. Cả hai script mặc định lưu checkpoint vào `models/`, nên cần truyền `--checkpoint-dir tmp_gpu/checkpoints` cùng các đường dẫn tạm riêng để không ghi đè trọng số và artifact đã khóa.
+- `scripts/run_eda_vs_no_eda_gpu.py` xuất đủ bảng 13 dòng (12 cấu hình đối chứng 2x2 đa phương thức cho 3 kiến trúc `EfficientNet-B0 + Meta`, `ResNet-50 + Meta`, `ConvNeXt-Tiny + Meta` cùng 1 dòng tham chiếu tổ hợp đã khóa) và 2 biểu đồ 300 dpi khi có đủ `data/raw/` cùng các tệp khóa của tổ hợp (`models/val_logits.npz`, `models/calibration_temp.json`, `models/referral_config.json`). Khi truyền `--allow-custom-splits` hoặc bộ dữ liệu khác phân hoạch chuẩn `20.308 / 2.448 / 2.575`, script tự tắt tái dùng checkpoint cũ; để buộc huấn luyện lại toàn bộ 18 lượt đa phương thức từ đầu trên bộ chuẩn, truyền `--no-resume`. Cả hai script mặc định lưu checkpoint vào `models/`, nên cần truyền `--checkpoint-dir tmp_gpu/checkpoints` cùng các đường dẫn tạm riêng để không ghi đè trọng số và artifact đã khóa.
 
 ```powershell
 # Tạo thư mục tạm cho checkpoint và chỉ sao chép bảng nền 2 hàng cơ sở khi tệp tạm chưa tồn tại
@@ -154,14 +154,14 @@ if (-not (Test-Path -LiteralPath tmp_gpu/leakage_comparison.csv)) {
 # 1. Đối chứng rò rỉ chia ngẫu nhiên theo ảnh trên GPU (chỉ thay hàng EfficientNet-B0 tinh chỉnh ở bản sao; thêm --allow-cpu nếu chỉ kiểm thử)
 python scripts/run_sp9_leaky_efficientnet_gpu.py --checkpoint-dir tmp_gpu/checkpoints --output-csv tmp_gpu/leakage_comparison.csv --num-workers 2 --seed 42
 
-# 2. Chạy hoặc nối tiếp đối chứng 2x2 trên val, xuất đủ bảng 26 dòng và 2 biểu đồ 300 dpi (cần đủ data/raw, data/embeddings và val_logits/config của tổ hợp)
-python scripts/run_eda_vs_no_eda_gpu.py --checkpoint-dir tmp_gpu/checkpoints --output-csv tmp_gpu/eda_vs_no_eda_comparison.csv --gpu-runs-csv tmp_gpu/eda_ctrl_gpu_runs.csv --figure-path tmp_gpu/eda_ba.png --macro-f1-figure-path tmp_gpu/eda_f1.png --num-workers 2 --seed 42
+# 2. Chạy hoặc nối tiếp đối chứng 2x2 đa phương thức trên val, xuất đủ bảng 13 dòng và 2 biểu đồ 300 dpi (cần đủ data/raw và val_logits/config của tổ hợp)
+python scripts/run_eda_vs_no_eda_gpu.py --checkpoint-dir tmp_gpu/checkpoints --output-csv tmp_gpu/eda_vs_no_eda_comparison.csv --gpu-runs-csv tmp_gpu/eda_ctrl_gpu_runs.csv --figure-path tmp_gpu/eda_ba.png --macro-f1-figure-path tmp_gpu/eda_f1.png --num-workers 4 --seed 42
 
-# 3. Tái lập hoàn toàn từ đầu cả nhánh CPU lẫn toàn bộ 19 lượt CNN (không tái dùng CSV hoặc checkpoint cũ)
-python scripts/run_eda_vs_no_eda_gpu.py --recompute-cpu --no-resume --checkpoint-dir tmp_gpu/checkpoints --output-csv tmp_gpu/eda_vs_no_eda_comparison.csv --gpu-runs-csv tmp_gpu/eda_ctrl_gpu_runs.csv --figure-path tmp_gpu/eda_ba.png --macro-f1-figure-path tmp_gpu/eda_f1.png --num-workers 2 --seed 42
+# 3. Tái lập hoàn toàn từ đầu toàn bộ 18 lượt đa phương thức (không tái dùng checkpoint cũ)
+python scripts/run_eda_vs_no_eda_gpu.py --no-resume --checkpoint-dir tmp_gpu/checkpoints --output-csv tmp_gpu/eda_vs_no_eda_comparison.csv --gpu-runs-csv tmp_gpu/eda_ctrl_gpu_runs.csv --figure-path tmp_gpu/eda_ba.png --macro-f1-figure-path tmp_gpu/eda_f1.png --num-workers 4 --seed 42
 
-# 4. Chạy riêng một kiến trúc CNN (thêm --only-raw-tuning cho riêng nhánh Không EDA + Tinh chỉnh)
-python scripts/run_eda_vs_no_eda_gpu.py --only-cnn-run --only-raw-tuning --backbones efficientnet_b0 --checkpoint-dir tmp_gpu/checkpoints --gpu-runs-csv tmp_gpu/eda_ctrl_gpu_runs.csv --num-workers 2 --seed 42
+# 4. Chạy riêng một kiến trúc đa phương thức (thêm --only-raw-tuning cho riêng nhánh Không EDA + Tinh chỉnh)
+python scripts/run_eda_vs_no_eda_gpu.py --only-cnn-run --only-raw-tuning --backbones efficientnet_b0 --checkpoint-dir tmp_gpu/checkpoints --gpu-runs-csv tmp_gpu/eda_ctrl_gpu_runs.csv --num-workers 4 --seed 42
 ```
 
 </details>
