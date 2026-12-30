@@ -19,7 +19,7 @@ import streamlit as st
 from PIL import Image
 from streamlit.testing.v1 import AppTest
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 APP_PATH = PROJECT_ROOT / "app" / "streamlit_app.py"
 
 EXPECTED_DISCLAIMER_VI = (
@@ -1407,6 +1407,8 @@ def test_ui_viewer_strip_and_theme_static_contracts() -> None:
     lib_css = (PROJECT_ROOT / "app" / "components" / "case_library" / "library.css").read_text(encoding="utf-8")
     lib_js = (PROJECT_ROOT / "app" / "components" / "case_library" / "library.js").read_text(encoding="utf-8")
     app_py = APP_PATH.read_text(encoding="utf-8")
+    styles_py = (PROJECT_ROOT / "app" / "ui" / "styles.py").read_text(encoding="utf-8")
+    app_sources = "\n".join(p.read_text(encoding="utf-8") for p in sorted((PROJECT_ROOT / "app").rglob("*.py")))
     theme_toml = (PROJECT_ROOT / ".streamlit" / "config.toml").read_text(encoding="utf-8")
 
     # Single keyboard-accessible drag divider without redundant second visible range slider.
@@ -1415,13 +1417,13 @@ def test_ui_viewer_strip_and_theme_static_contracts() -> None:
     assert 'class="dv-media-frame"' in viewer_html
     # Layer labels stay outside the lesion viewport.
     assert viewer_html.index("dv-layer-bar") < viewer_html.index("dv-viewport")
-    # Obsolete OOD banner and jargon removed from viewer component.
+    # Obsolete OOD banner and jargon removed from viewer component and all app modules.
     assert "dv-ood-banner" not in viewer_html
     assert "dv-ood-banner" not in viewer_css
     assert "oodBannerText" not in viewer_js
     assert "tạm giữ OOD" not in viewer_js
-    assert "oodBannerText" not in app_py
-    assert "tạm giữ OOD" not in app_py
+    assert "oodBannerText" not in app_sources
+    assert "tạm giữ OOD" not in app_sources
 
     # Thumbnail strip preserves native button semantics inside a labeled group without duplicate library button.
     assert 'role="group"' in strip_html
@@ -1443,10 +1445,10 @@ def test_ui_viewer_strip_and_theme_static_contracts() -> None:
     assert "event_id" in lib_js
 
     # Centered workstation shell and single replaceable st.empty() slot (no full-width st.skeleton jump).
-    assert ".st-key-workstation_shell" in app_py
-    assert "max-width: 1200px" in app_py
+    assert ".st-key-workstation_shell" in styles_py
+    assert "max-width: 1200px" in styles_py
     assert "workspace_slot = st.empty()" in app_py
-    assert "_open_loading_slot" not in app_py
+    assert "_open_loading_slot" not in app_sources
 
     # Motion and focus hygiene across custom component stylesheets.
     for css_text in (viewer_css, strip_css, lib_css):
