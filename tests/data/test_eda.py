@@ -23,18 +23,23 @@ from src.data.eda import (
     compute_age_kruskal_wallis,
     compute_cramers_v,
     compute_mask_area_ratios,
+    compute_train_image_and_mask_audit,
     describe_data_location,
     discover_train_embedding_cache,
+    discover_verified_320_train_embedding_cache,
+    extract_mask_boundary,
     fit_train_dual_umap,
     infer_hospital_source,
     load_train_h2_embeddings,
     resolve_eda_paths,
+    resolve_isic320_embeddings_dir,
     sample_class_grid_rows,
     sample_confusable_pairs,
     sample_multi_image_lesions,
     stratified_train_sample_indices,
     summarize_age_group_rates,
     summarize_age_quality,
+    summarize_image_quality_proxies,
     summarize_lesion_multiplicity,
     summarize_mask_audit,
     summarize_referral_balance,
@@ -100,6 +105,52 @@ def test_resolve_eda_paths_and_redacted_location_description(
     display = describe_data_location(ext_raw, ENV_RAW_DIR)
     assert display == f"<{ENV_RAW_DIR}>/external_raw"
     assert str(tmp_path) not in display
+
+
+def test_resolve_eda_paths_and_describe_location_worktree_link_guards(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import os
+    import subprocess
+
+    from src.data import eda as eda_module
+
+    monkeypatch.delenv(ENV_RAW_DIR, raising=False)
+    monkeypatch.delenv(ENV_EMBEDDINGS_DIR, raising=False)
+
+    # Resolved real main-repo target still redacts to logical data/raw on a verified worktree.
+    assert describe_data_location(config.RAW_DATA_DIR.resolve(), ENV_RAW_DIR) == "data/raw"
+    assert describe_data_location(config.LABELS_CSV_PATH, ENV_RAW_DIR) == "data/raw/labels.csv"
+
+    # Untrusted data/raw junction in a synthetic worktree must be rejected by resolve_eda_paths.
+    fake_wt = tmp_path / "fake_wt"
+    outside = tmp_path / "outside_raw"
+    outside.mkdir(parents=True)
+    wt_raw = fake_wt / "data" / "raw"
+    wt_raw.parent.mkdir(parents=True)
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(wt_raw), str(outside)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    else:
+        wt_raw.symlink_to(outside, target_is_directory=True)
+    try:
+        monkeypatch.setattr(eda_module, "PROJECT_ROOT", fake_wt)
+        monkeypatch.setattr(eda_module, "RAW_DATA_DIR", wt_raw)
+        with pytest.raises(ValueError, match="untrusted data/raw link"):
+            resolve_eda_paths()
+        redacted = describe_data_location(wt_raw, ENV_RAW_DIR, root=fake_wt)
+        assert redacted == f"<{ENV_RAW_DIR}>/raw"
+        assert str(tmp_path) not in redacted
+    finally:
+        if os.name == "nt":
+            os.rmdir(wt_raw)
+        else:
+            wt_raw.unlink()
 
 
 def test_analysis1_missingness_age_multiplicity_and_class_balance() -> None:
@@ -498,3 +549,205 @@ def test_stratified_train_sample_indices_converges_under_extreme_imbalance() -> 
     for cls in config.CLASS_NAMES:
         if cls not in {"NV", "MEL"}:
             assert counts_dual[cls] == 1
+
+
+def test_train_image_and_mask_audit_blocks_non_train_and_measures_proxies(tmp_path: Path) -> None:
+    import json
+
+    raw_dir = tmp_path / "raw320"
+    rows = []
+    # Case 1: bright skin with dark corner vignette and thin dark line.
+    rgb_a = np.full((64, 64, 3), (200, 160, 140), dtype=np.uint8)
+    rgb_a[:14, :14] = (10, 10, 10)
+    rgb_a[30, 10:55] = (20, 15, 15)
+    mask_a = np.zeros((64, 64), dtype=np.uint8)
+    mask_a[20:44, 20:44] = 255
+    # Case 2: empty mask and uniform mid-gray image.
+    rgb_b = np.full((64, 64, 3), (120, 110, 100), dtype=np.uint8)
+    mask_b = np.zeros((64, 64), dtype=np.uint8)
+    # Case 3: val row must be rejected.
+    for image_id, label, split, rgb, mask in (
+        ("ISIC_T1", "MEL", "train", rgb_a, mask_a),
+        ("ISIC_T2", "NV", "train", rgb_b, mask_b),
+    ):
+        img_rel = f"images/{split}/{label}/{image_id}.png"
+        mask_rel = f"masks/{split}/{label}/{image_id}.png"
+        (raw_dir / img_rel).parent.mkdir(parents=True, exist_ok=True)
+        (raw_dir / mask_rel).parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(rgb, mode="RGB").save(raw_dir / img_rel)
+        Image.fromarray(mask, mode="L").save(raw_dir / mask_rel)
+        rows.append(
+            {
+                "image": image_id,
+                "label": label,
+                "split": split,
+                "image_path": img_rel,
+                "mask_path": mask_rel,
+                "lesion_id": f"BCN_{image_id}",
+                "age_approx": 55.0,
+                "sex": "male",
+                "anatom_site_general": "anterior torso",
+            }
+        )
+    train_df = pd.DataFrame(rows, columns=list(config.LABELS_COLUMNS))
+    audit_df = compute_train_image_and_mask_audit(train_df, raw_dir, max_workers=2, expected_size=(64, 64))
+    assert len(audit_df) == 2
+    assert bool(audit_df["shape_ok"].all())
+    assert bool(audit_df["is_rgb_3ch"].all())
+    assert bool(audit_df["is_uint8"].all())
+    assert bool(audit_df["is_mask_binary"].all())
+    assert float(audit_df.loc[0, "dark_border_proxy_pct"]) > 0.0
+    assert float(audit_df.loc[0, "thin_dark_line_proxy_pct"]) > 0.0
+    assert bool(audit_df.loc[1, "is_mask_empty"]) is True
+    assert bool(audit_df.loc[1, "triggers_roi_fallback"]) is True
+
+    edge = extract_mask_boundary(mask_a, thickness=2)
+    assert edge.shape == mask_a.shape
+    assert edge.dtype == bool
+    assert edge.any()
+    assert not extract_mask_boundary(mask_b, thickness=2).any()
+
+    overall_proxy, source_proxy = summarize_image_quality_proxies(audit_df)
+    assert not overall_proxy.empty
+    assert list(source_proxy["source"]) == ["BCN"]
+
+    mixed_df = pd.concat(
+        [
+            train_df,
+            pd.DataFrame(
+                [
+                    {
+                        **rows[0],
+                        "image": "ISIC_V1",
+                        "split": "val",
+                        "image_path": "images/val/MEL/ISIC_V1.png",
+                        "mask_path": "masks/val/MEL/ISIC_V1.png",
+                    }
+                ]
+            ),
+        ],
+        ignore_index=True,
+    )
+    with pytest.raises(ValueError, match="restricted to split == 'train'"):
+        compute_train_image_and_mask_audit(mixed_df, raw_dir, max_workers=1)
+
+    # Keep json import check lightweight for manifest-dependent test below.
+    assert json.loads("{}") == {}
+
+
+def test_verified_320_train_embedding_cache_and_umap_provenance(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from src.features.extract_embeddings import (
+        build_cache_provenance,
+        compute_sha256_file,
+        write_cache_provenance,
+    )
+
+    monkeypatch.delenv(ENV_EMBEDDINGS_DIR, raising=False)
+    assert resolve_isic320_embeddings_dir() == config.ISIC320_EMBEDDINGS_DIR
+
+    raw_dir = tmp_path / "raw_320"
+    raw_dir.mkdir(parents=True)
+    emb_dir = tmp_path / "emb_320"
+    emb_dir.mkdir(parents=True)
+
+    rng = np.random.default_rng(42)
+    records = []
+    for idx in range(32):
+        cls = config.CLASS_NAMES[idx % len(config.CLASS_NAMES)]
+        src_prefix = "HAM" if idx % 2 == 0 else "BCN"
+        records.append(
+            {
+                "image": f"ISIC_T{idx:04d}",
+                "label": cls,
+                "split": "train",
+                "image_path": f"images/train/{cls}/ISIC_T{idx:04d}.png",
+                "mask_path": f"masks/train/{cls}/ISIC_T{idx:04d}.png",
+                "lesion_id": f"{src_prefix}_{idx:04d}",
+                "age_approx": 50.0,
+                "sex": "male",
+                "anatom_site_general": "anterior torso",
+            }
+        )
+    df = pd.DataFrame(records, columns=list(config.LABELS_COLUMNS))
+    labels_path = raw_dir / "labels.csv"
+    df.to_csv(labels_path, index=False)
+    manifest = {
+        "dataset_format": config.RAW_DATASET_FORMAT_ISIC_320,
+        "image_ext": ".png",
+        "image_size": [320, 320],
+        "resize_algorithm": "pil_exif_transpose_rgb_cv2_inter_area_full_frame_no_pad_no_crop",
+        "partition_fingerprint_sha256": "abc123",
+    }
+    (raw_dir / config.RAW_BUILD_MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    labels_sha = compute_sha256_file(labels_path)
+
+    # Empty 320 cache directory returns None cleanly.
+    assert discover_verified_320_train_embedding_cache(emb_dir, df, raw_dir=raw_dir, sample_size=16, seed=42) is None
+
+    # Save a stratified 16-row subset cache with valid 320 provenance.
+    sample_idx = stratified_train_sample_indices(df, sample_size=16, seed=42)
+    sample_df = df.iloc[sample_idx].reset_index(drop=True)
+    emb = rng.normal(0.0, 0.25, size=(16, 12)).astype(np.float32)
+    for row_idx, cls in enumerate(sample_df["label"].tolist()):
+        emb[row_idx, config.CLASS_TO_IDX[cls]] += 2.0
+    sample_npz = emb_dir / "efficientnet_b0_train_sample16.npz"
+    np.savez_compressed(
+        sample_npz,
+        embeddings=emb,
+        image_ids=sample_df["image"].to_numpy(dtype=str),
+        labels=sample_df["label"].map(config.CLASS_TO_IDX).to_numpy(dtype=np.int64),
+    )
+    meta = build_cache_provenance(
+        cache_filename=sample_npz.name,
+        backbone_name="efficientnet_b0",
+        split="train",
+        image_size=config.RAW_IMAGE_SIZE,
+        pretrained=True,
+        labels_csv_sha256=labels_sha,
+        image_ids=sample_df["image"].to_numpy(dtype=str),
+        num_samples=16,
+        embedding_dim=12,
+        seed=42,
+        raw_manifest=manifest,
+        sample_size=16,
+    )
+    write_cache_provenance(sample_npz, meta)
+
+    bundle = fit_train_dual_umap(
+        df,
+        embeddings_dir=emb_dir,
+        sample_size=16,
+        n_neighbors=5,
+        seed=42,
+        require_isic320_provenance=True,
+        raw_dir=raw_dir,
+    )
+    assert bundle is not None
+    assert bundle.dataset_format == config.RAW_DATASET_FORMAT_ISIC_320
+    assert bundle.image_size == config.RAW_IMAGE_SIZE
+    assert bundle.source_sample_mode == "stratified_train_sample_16"
+    assert bundle.coords.shape == (16, 2)
+
+    # Corrupt provenance image_size to 224 and confirm strict rejection.
+    bad_meta = dict(meta)
+    bad_meta["image_size"] = [224, 224]
+    write_cache_provenance(sample_npz, bad_meta)
+    with pytest.raises(ValueError, match="image_size"):
+        discover_verified_320_train_embedding_cache(emb_dir, df, raw_dir=raw_dir, sample_size=16, seed=42)
+
+    # Restore valid size but flip pretrained=False to reject uninitialized weights.
+    bad_meta2 = dict(meta)
+    bad_meta2["pretrained"] = False
+    write_cache_provenance(sample_npz, bad_meta2)
+    with pytest.raises(ValueError, match="pretrained"):
+        discover_verified_320_train_embedding_cache(emb_dir, df, raw_dir=raw_dir, sample_size=16, seed=42)
+
+    # Missing sidecar on a legacy .npz placed in 320 dir must fail loudly.
+    sample_npz.with_suffix(".meta.json").unlink()
+    with pytest.raises(FileNotFoundError, match="provenance"):
+        discover_verified_320_train_embedding_cache(emb_dir, df, raw_dir=raw_dir, sample_size=16, seed=42)

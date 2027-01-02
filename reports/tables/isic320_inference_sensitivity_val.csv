@@ -1,0 +1,8 @@
+variant_id,variant,val_ba_pct,delta_ba_pp,ci_low_pp,ci_high_pp,p_ba,val_macro_f1_pct,val_mel_recall_pct,val_mal_auc,changed_count,changed_pct,mel_c2w,mel_w2c
+rgb_320,RGB 320 gốc (mốc),69.37,0.00,0.00,0.00,,68.77,71.50,0.9435,0,0.00,0,0
+rgb_down224_up320,Thu nhỏ 320->224->320,67.32,-2.05,-4.76,0.13,0.073,67.13,63.47,0.9419,201,8.21,38,7
+hair_removal,Xóa lông (blackhat + Telea),66.12,-3.25,-5.86,-0.48,0.020,64.23,57.77,0.9232,249,10.17,56,3
+roi_crop_320,Cắt ROI pseudo-mask (+15% biên),65.16,-4.21,-6.59,-2.00,0.000,65.44,66.84,0.9300,260,10.62,26,8
+clahe_l,CLAHE kênh sáng L (LAB),64.15,-5.22,-9.41,-1.28,0.006,62.32,69.69,0.9044,440,17.97,27,20
+denoise_light,Khử nhiễu nhẹ (bilateral),63.72,-5.65,-9.21,-2.46,0.000,61.58,50.52,0.9224,401,16.38,93,12
+kaggle_224_up_320,Bản Kaggle tiền xử lý 224->320,37.94,-31.43,-36.66,-25.97,0.000,25.75,9.07,0.7178,1629,66.54,243,2

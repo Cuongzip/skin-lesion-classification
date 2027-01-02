@@ -1,0 +1,10 @@
+stratum_kind,stratum_kind_vi,stratum,is_overlapping_subslice,n_images,n_lesions,changed_pct,delta_changed_vs_lt1_pp,p_changed_vs_lt1,delta_accuracy_pp,delta_mel_recall_pp,mean_abs_logit_diff
+hair,Đường mảnh tối (blackhat),<1%,False,1375,817,5.82,0.0,,-1.02,-3.27,0.1962
+hair,Đường mảnh tối (blackhat),1-<5%,False,786,519,15.78,9.96,0.0,-8.52,-22.86,0.4378
+hair,Đường mảnh tối (blackhat),>=5%,False,287,204,15.68,9.86,0.0,-5.92,-13.79,0.5536
+hair,Đường mảnh tối (blackhat),>=10%,True,85,61,20.0,14.18,0.002,-4.71,-18.75,0.6198
+border,Viền đen ống soi,<1%,False,1846,1266,8.23,0.0,,-2.49,-13.51,0.2759
+border,Viền đen ống soi,1-<5%,False,158,124,12.66,4.42,0.108,-7.59,-11.54,0.345
+border,Viền đen ống soi,>=5%,False,444,244,17.34,9.11,0.0,-9.01,-14.85,0.4706
+border,Viền đen ống soi,>=10%,True,365,204,17.53,9.3,0.0,-9.86,-16.09,0.4922
+border,Viền đen ống soi,>=20%,True,249,145,19.68,11.44,0.0,-10.44,-23.91,0.532

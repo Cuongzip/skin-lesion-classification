@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, cast
 
+import cv2
 import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
@@ -23,14 +24,23 @@ from src.config import (
     CLASS_TO_IDX,
     DEFAULT_SEED,
     EMBEDDINGS_DIR,
+    ISIC320_EMBEDDINGS_DIR,
     LABELS_COLUMNS,
     PROJECT_ROOT,
     RAW_DATA_DIR,
+    RAW_DATASET_FORMAT_ISIC_320,
+    RAW_IMAGE_SIZE,
     REFERRAL_CLASSES,
     SPLIT_NAMES,
 )
 from src.data.leakage_check import assign_cluster_ids, normalize_optional_lesion_ids
-from src.utils import resolve_relative_path
+from src.data.sampling import stratified_train_sample_indices as stratified_train_sample_indices
+from src.utils import (
+    format_logical_relative_path,
+    is_link_or_junction,
+    is_trusted_worktree_raw_link,
+    resolve_relative_path,
+)
 
 ENV_RAW_DIR: Final[str] = "SKIN_LESION_RAW_DIR"
 ENV_EMBEDDINGS_DIR: Final[str] = "SKIN_LESION_EMBEDDINGS_DIR"
@@ -48,6 +58,33 @@ MASK_EXTREME_LOW: Final[float] = 0.02
 MASK_FALLBACK_LOW: Final[float] = 0.03
 MASK_EXTREME_HIGH: Final[float] = 0.90
 MASK_FALLBACK_HIGH: Final[float] = 0.92
+
+# Transparent pixel proxy thresholds (never treated as clinical hair or quality ground truth).
+DARK_BORDER_GRAY_THRESHOLD: Final[int] = 35
+DARK_BORDER_MAX_RGB_MARGIN: Final[int] = 10
+FRAME_BORDER_WIDTH_PX: Final[int] = 8
+BLACKHAT_KERNEL_SIZE: Final[int] = 17
+BLACKHAT_RESPONSE_THRESHOLD: Final[int] = 10
+DARK_PIXEL_THRESHOLD: Final[int] = 30
+BRIGHT_CLIP_THRESHOLD: Final[int] = 245
+
+IMAGE_PROXY_COLUMNS: Final[tuple[str, ...]] = (
+    "dark_border_proxy_pct",
+    "frame_border_dark_pct",
+    "thin_dark_line_proxy_pct",
+    "blackhat_mean",
+    "brightness_mean",
+    "dark_pixel_pct",
+    "bright_clip_pct",
+    "contrast_rms",
+    "dynamic_range_p95_p05",
+    "sharpness_laplacian_var",
+    "r_mean",
+    "g_mean",
+    "b_mean",
+    "rg_diff",
+    "sat_mean",
+)
 
 
 @dataclass(frozen=True)
@@ -68,6 +105,14 @@ class UmapEmbeddingBundle:
     chance_purity_source: float
     class_knn_pct: pd.DataFrame
     source_knn_pct: pd.DataFrame
+    dataset_format: str = "unverified"
+    image_size: tuple[int, int] | None = None
+    source_sample_mode: str = "full_train_cache"
+
+
+def resolve_isic320_embeddings_dir(embeddings_dir: Path | None = None) -> Path:
+    """Resolve the dedicated ISIC 320 frozen embedding directory without touching legacy 224 caches."""
+    return _resolve_optional_dir(embeddings_dir, ENV_EMBEDDINGS_DIR, ISIC320_EMBEDDINGS_DIR)
 
 
 def resolve_eda_paths(
@@ -76,6 +121,14 @@ def resolve_eda_paths(
 ) -> tuple[Path, Path]:
     """Resolve raw data and frozen embedding directories with optional environment overrides."""
     resolved_raw = _resolve_optional_dir(raw_dir, ENV_RAW_DIR, RAW_DATA_DIR)
+    # Fail closed if default worktree data/raw is a link pointing outside its paired main repo data/raw.
+    if (
+        raw_dir is None
+        and not os.environ.get(ENV_RAW_DIR, "").strip()
+        and is_link_or_junction(resolved_raw)
+        and not is_trusted_worktree_raw_link(resolved_raw, root=PROJECT_ROOT)
+    ):
+        raise ValueError("Refusing untrusted data/raw link outside the paired main repository.")
     resolved_emb = _resolve_optional_dir(embeddings_dir, ENV_EMBEDDINGS_DIR, EMBEDDINGS_DIR)
     return resolved_raw, resolved_emb
 
@@ -91,10 +144,10 @@ def _resolve_optional_dir(explicit: Path | None, env_var: str, default: Path) ->
 
 def describe_data_location(path: Path, env_var: str, root: Path = PROJECT_ROOT) -> str:
     """Return a repo-relative label or non-sensitive env alias without exposing host paths."""
-    try:
-        return path.resolve().relative_to(root.resolve()).as_posix()
-    except ValueError:
-        return f"<{env_var}>/{path.name}"
+    rel = format_logical_relative_path(path, root=root)
+    if rel is not None:
+        return rel
+    return f"<{env_var}>/{path.name}"
 
 
 def _require_columns(df: pd.DataFrame, columns: Sequence[str], context: str) -> None:
@@ -751,6 +804,232 @@ def sample_confusable_pairs(
     return output
 
 
+def _compute_dark_border_mask(gray_blur: NDArray[np.uint8], rgb: NDArray[np.uint8]) -> NDArray[np.bool_]:
+    """Identify border-connected dark pixels as a reproducible optical-vignette proxy."""
+    dark = (
+        (gray_blur <= DARK_BORDER_GRAY_THRESHOLD)
+        & (rgb.max(axis=2) <= DARK_BORDER_GRAY_THRESHOLD + DARK_BORDER_MAX_RGB_MARGIN)
+    ).astype(np.uint8)
+    num_labels, labels, _stats, _centroids = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    if num_labels <= 1:
+        return np.zeros(gray_blur.shape, dtype=bool)
+    edge_labels = set(np.unique(labels[0, :]).tolist())
+    edge_labels.update(np.unique(labels[-1, :]).tolist())
+    edge_labels.update(np.unique(labels[:, 0]).tolist())
+    edge_labels.update(np.unique(labels[:, -1]).tolist())
+    edge_labels.discard(0)
+    if not edge_labels:
+        return np.zeros(gray_blur.shape, dtype=bool)
+    return np.asarray(np.isin(labels, list(edge_labels)), dtype=bool)
+
+
+def extract_mask_boundary(binary_mask: NDArray[np.uint8], *, thickness: int = 2) -> NDArray[np.bool_]:
+    """Extract a crisp morphological boundary ring from a binary lesion mask for overlays."""
+    if thickness < 1:
+        raise ValueError(f"thickness must be >= 1, got {thickness}.")
+    mask_u8 = (np.asarray(binary_mask) > 0).astype(np.uint8)
+    if mask_u8.ndim != 2 or mask_u8.size == 0 or not mask_u8.any():
+        return np.zeros(mask_u8.shape, dtype=bool)
+    erode_kernel = np.ones((3, 3), dtype=np.uint8)
+    eroded = cv2.erode(mask_u8, erode_kernel, iterations=1)
+    edge = np.bitwise_xor(mask_u8, eroded)
+    if thickness > 1:
+        dilate_size = 2 * thickness - 1
+        dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_size, dilate_size))
+        edge = cv2.dilate(edge, dilate_kernel, iterations=1)
+    return np.asarray(edge > 0, dtype=bool)
+
+
+def _audit_single_train_pair(
+    img_path: Path,
+    mask_path: Path,
+    expected_size: tuple[int, int] | None,
+) -> dict[str, Any]:
+    with Image.open(img_path) as im:
+        is_rgb_3ch = im.mode == "RGB"
+        rgb = np.asarray(im.convert("RGB"))
+    with Image.open(mask_path) as mk:
+        is_mask_gray = mk.mode == "L"
+        mask_arr = np.asarray(mk.convert("L"))
+
+    if rgb.size == 0 or mask_arr.size == 0:
+        raise ValueError(f"Empty image or mask encountered: {img_path.name}")
+
+    height, width = int(rgb.shape[0]), int(rgb.shape[1])
+    is_uint8 = rgb.dtype == np.uint8 and mask_arr.dtype == np.uint8
+    same_spatial = mask_arr.shape == (height, width)
+    shape_ok = same_spatial and rgb.ndim == 3 and rgb.shape[2] == 3
+    if expected_size is not None:
+        shape_ok = shape_ok and (height, width) == (int(expected_size[0]), int(expected_size[1]))
+
+    is_mask_binary = is_mask_gray and bool(np.all((mask_arr == 0) | (mask_arr == 255)))
+    mask_ratio = float((mask_arr > 0).mean())
+
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    gray_blur = np.asarray(cv2.GaussianBlur(gray, (5, 5), 0), dtype=np.uint8)
+    border_mask = _compute_dark_border_mask(gray_blur, rgb)
+    dark_border_proxy_pct = float(border_mask.mean() * 100.0)
+
+    border_px = min(FRAME_BORDER_WIDTH_PX, height // 2, width // 2)
+    if border_px > 0:
+        frame_zone = np.zeros((height, width), dtype=bool)
+        frame_zone[:border_px, :] = True
+        frame_zone[-border_px:, :] = True
+        frame_zone[:, :border_px] = True
+        frame_zone[:, -border_px:] = True
+        frame_border_dark_pct = float((gray[frame_zone] <= DARK_BORDER_GRAY_THRESHOLD).mean() * 100.0)
+    else:
+        frame_border_dark_pct = 0.0
+
+    valid_mask = ~border_mask
+    bh_kernel = cv2.getStructuringElement(cv2.MORPH_CROSS, (BLACKHAT_KERNEL_SIZE, BLACKHAT_KERNEL_SIZE))
+    blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, bh_kernel)
+    if valid_mask.any():
+        valid_bh = blackhat[valid_mask]
+        thin_dark_line_proxy_pct = float((valid_bh > BLACKHAT_RESPONSE_THRESHOLD).mean() * 100.0)
+        blackhat_mean = float(valid_bh.mean())
+    else:
+        thin_dark_line_proxy_pct = 0.0
+        blackhat_mean = 0.0
+
+    gray_f = gray.astype(np.float32)
+    p05, p95 = np.percentile(gray_f, [5.0, 95.0])
+    laplacian_var = float(cv2.Laplacian(gray, cv2.CV_32F).var())
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    r_mean = float(rgb[:, :, 0].mean())
+    g_mean = float(rgb[:, :, 1].mean())
+    b_mean = float(rgb[:, :, 2].mean())
+
+    return {
+        "shape_ok": bool(shape_ok),
+        "is_rgb_3ch": bool(is_rgb_3ch),
+        "is_uint8": bool(is_uint8),
+        "is_mask_binary": bool(is_mask_binary),
+        "mask_area_ratio": mask_ratio,
+        "mask_area_pct": mask_ratio * 100.0,
+        "is_mask_empty": mask_ratio == 0.0,
+        "is_lt_2pct": mask_ratio < MASK_EXTREME_LOW,
+        "is_lt_3pct": mask_ratio < MASK_FALLBACK_LOW,
+        "is_gt_90pct": mask_ratio > MASK_EXTREME_HIGH,
+        "is_gt_92pct": mask_ratio > MASK_FALLBACK_HIGH,
+        "triggers_roi_fallback": (mask_ratio < MASK_FALLBACK_LOW) or (mask_ratio > MASK_FALLBACK_HIGH),
+        "dark_border_proxy_pct": dark_border_proxy_pct,
+        "frame_border_dark_pct": frame_border_dark_pct,
+        "thin_dark_line_proxy_pct": thin_dark_line_proxy_pct,
+        "blackhat_mean": blackhat_mean,
+        "brightness_mean": float(gray_f.mean()),
+        "dark_pixel_pct": float((gray <= DARK_PIXEL_THRESHOLD).mean() * 100.0),
+        "bright_clip_pct": float((gray >= BRIGHT_CLIP_THRESHOLD).mean() * 100.0),
+        "contrast_rms": float(gray_f.std()),
+        "dynamic_range_p95_p05": float(p95 - p05),
+        "sharpness_laplacian_var": laplacian_var,
+        "r_mean": r_mean,
+        "g_mean": g_mean,
+        "b_mean": b_mean,
+        "rg_diff": r_mean - g_mean,
+        "sat_mean": float(hsv[:, :, 1].mean()),
+    }
+
+
+def compute_train_image_and_mask_audit(
+    train_df: pd.DataFrame,
+    raw_dir: Path,
+    *,
+    max_workers: int = 4,
+    expected_size: tuple[int, int] | None = None,
+) -> pd.DataFrame:
+    """Audit train-only RGB image properties, mask coverage, and reproducible artifact proxies."""
+    _require_columns(
+        train_df,
+        ("image", "label", "split", "image_path", "mask_path"),
+        "compute_train_image_and_mask_audit",
+    )
+    # Never read validation or test image/mask files during EDA.
+    non_train = sorted(set(train_df["split"].astype(str).unique()) - {"train"})
+    if non_train:
+        raise ValueError(f"compute_train_image_and_mask_audit is restricted to split == 'train'; found {non_train}")
+    if max_workers < 1:
+        raise ValueError(f"max_workers must be >= 1, got {max_workers}")
+
+    pairs: list[tuple[Path, Path]] = []
+    for raw_img_rel, raw_mask_rel in zip(
+        train_df["image_path"].tolist(),
+        train_df["mask_path"].tolist(),
+        strict=True,
+    ):
+        if pd.isna(raw_img_rel) or pd.isna(raw_mask_rel):
+            raise ValueError("compute_train_image_and_mask_audit: missing image_path or mask_path entry.")
+        img_resolved = resolve_relative_path(str(raw_img_rel).strip(), root=raw_dir)
+        mask_resolved = resolve_relative_path(str(raw_mask_rel).strip(), root=raw_dir)
+        if not img_resolved.is_file():
+            raise FileNotFoundError(f"Missing image file: {img_resolved.name}")
+        if not mask_resolved.is_file():
+            raise FileNotFoundError(f"Missing mask file: {mask_resolved.name}")
+        pairs.append((img_resolved, mask_resolved))
+
+    def _run_item(pair: tuple[Path, Path]) -> dict[str, Any]:
+        return _audit_single_train_pair(pair[0], pair[1], expected_size)
+
+    if max_workers == 1 or len(pairs) <= 16:
+        metrics = [_run_item(pair) for pair in pairs]
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            metrics = list(executor.map(_run_item, pairs))
+
+    out = pd.DataFrame(metrics)
+    sources = train_df["source"] if "source" in train_df.columns else infer_hospital_source(train_df)
+    out.insert(0, "source", sources.astype(str).to_numpy())
+    out.insert(0, "split", train_df["split"].astype(str).to_numpy())
+    out.insert(0, "label", train_df["label"].astype(str).to_numpy())
+    out.insert(0, "image", train_df["image"].astype(str).to_numpy())
+    return out
+
+
+def summarize_image_quality_proxies(audit_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Summarize train-only pixel proxy distributions overall and grouped by hospital source."""
+    required = ("source", *IMAGE_PROXY_COLUMNS)
+    _require_columns(audit_df, required, "summarize_image_quality_proxies")
+
+    overall_rows: list[dict[str, Any]] = []
+    for col in IMAGE_PROXY_COLUMNS:
+        vals = audit_df[col].to_numpy(dtype=np.float64)
+        p05, q25, med, q75, p95 = np.percentile(vals, [5.0, 25.0, 50.0, 75.0, 95.0])
+        overall_rows.append(
+            {
+                "metric": col,
+                "mean": round(float(vals.mean()), 2),
+                "std": round(float(vals.std(ddof=1)), 2) if len(vals) > 1 else 0.0,
+                "p05": round(float(p05), 2),
+                "q25": round(float(q25), 2),
+                "median": round(float(med), 2),
+                "q75": round(float(q75), 2),
+                "p95": round(float(p95), 2),
+            }
+        )
+
+    source_rows: list[dict[str, Any]] = []
+    for src in SOURCE_ORDER:
+        sub = audit_df.loc[audit_df["source"] == src]
+        if sub.empty:
+            continue
+        source_rows.append(
+            {
+                "source": src,
+                "n_images": int(len(sub)),
+                "dark_border_median_pct": round(float(sub["dark_border_proxy_pct"].median()), 2),
+                "dark_border_p90_pct": round(float(sub["dark_border_proxy_pct"].quantile(0.90)), 2),
+                "thin_line_median_pct": round(float(sub["thin_dark_line_proxy_pct"].median()), 2),
+                "thin_line_p90_pct": round(float(sub["thin_dark_line_proxy_pct"].quantile(0.90)), 2),
+                "brightness_median": round(float(sub["brightness_mean"].median()), 2),
+                "contrast_rms_median": round(float(sub["contrast_rms"].median()), 2),
+                "sat_median": round(float(sub["sat_mean"].median()), 2),
+                "rg_diff_median": round(float(sub["rg_diff"].median()), 2),
+                "sharpness_median": round(float(sub["sharpness_laplacian_var"].median()), 1),
+            }
+        )
+    return pd.DataFrame(overall_rows), pd.DataFrame(source_rows)
+
+
 def discover_train_embedding_cache(
     embeddings_dir: Path,
     *,
@@ -823,62 +1102,6 @@ def load_train_h2_embeddings(
     return np.ascontiguousarray(embeddings, dtype=np.float32)
 
 
-def stratified_train_sample_indices(
-    train_df: pd.DataFrame,
-    *,
-    sample_size: int = 5000,
-    seed: int = DEFAULT_SEED,
-) -> NDArray[np.int64]:
-    """Select deterministic stratified row positions strictly inside split == 'train'."""
-    _require_columns(train_df, ("label", "split"), "stratified_train_sample_indices")
-    non_train = sorted(set(train_df["split"].astype(str).unique()) - {"train"})
-    if non_train:
-        raise ValueError(f"stratified_train_sample_indices requires split == 'train'; found {non_train}")
-    if sample_size < 2:
-        raise ValueError(f"sample_size must be >= 2, got {sample_size}")
-
-    n_total = len(train_df)
-    if n_total <= sample_size:
-        return np.arange(n_total, dtype=np.int64)
-
-    rng = np.random.default_rng(seed)
-    labels = train_df["label"].astype(str).to_numpy()
-    unique_classes, class_counts = np.unique(labels, return_counts=True)
-    if len(unique_classes) > sample_size:
-        raise ValueError(f"sample_size ({sample_size}) is smaller than class count ({len(unique_classes)}).")
-
-    exact_quotas = (class_counts / float(n_total)) * float(sample_size)
-    quotas = np.maximum(1, np.floor(exact_quotas).astype(np.int64))
-    quotas = np.minimum(quotas, class_counts)
-
-    # Adjust rounding residual iteratively while keeping each class within [1, class_count].
-    residual = sample_size - int(quotas.sum())
-    while residual > 0:
-        candidates = np.flatnonzero(quotas < class_counts)
-        if candidates.size == 0:
-            raise RuntimeError("Failed to allocate positive stratified sampling residual.")
-        remainders = exact_quotas[candidates] - quotas[candidates]
-        best_idx = int(candidates[int(np.argmax(remainders))])
-        quotas[best_idx] += 1
-        residual -= 1
-    while residual < 0:
-        candidates = np.flatnonzero(quotas > 1)
-        if candidates.size == 0:
-            raise RuntimeError("Failed to reduce negative stratified sampling residual.")
-        overshoot = quotas[candidates] - exact_quotas[candidates]
-        best_idx = int(candidates[int(np.argmax(overshoot))])
-        quotas[best_idx] -= 1
-        residual += 1
-
-    picked: list[NDArray[np.int64]] = []
-    for cls, quota in zip(unique_classes, quotas, strict=True):
-        cls_positions = np.flatnonzero(labels == cls).astype(np.int64)
-        chosen = np.sort(rng.choice(cls_positions, size=int(quota), replace=False)).astype(np.int64)
-        picked.append(chosen)
-
-    return np.sort(np.concatenate(picked)).astype(np.int64)
-
-
 def _summarize_neighbor_matrix(
     neighbor_indices: NDArray[np.int64],
     values: NDArray[Any],
@@ -927,6 +1150,87 @@ def _compute_cosine_knn_diagnostics(
     return knn_label, knn_source, chance_label, chance_source, class_knn_pct, source_knn_pct
 
 
+def discover_verified_320_train_embedding_cache(
+    embeddings_dir: Path,
+    train_df: pd.DataFrame,
+    *,
+    raw_dir: Path,
+    backbone_priority: Sequence[str] = DEFAULT_UMAP_BACKBONE_PRIORITY,
+    sample_size: int = 5000,
+    seed: int = DEFAULT_SEED,
+) -> tuple[str, Path, dict[str, Any], bool] | None:
+    """Locate and strictly verify a frozen ISIC 320 train embedding cache (full or stratified subset)."""
+    from src.features.extract_embeddings import (
+        compute_image_ids_sha256,
+        compute_sha256_file,
+        read_raw_build_manifest,
+        verify_cache_provenance,
+    )
+
+    _require_columns(train_df, ("image", "label", "split"), "discover_verified_320_train_embedding_cache")
+    non_train = sorted(set(train_df["split"].astype(str).unique()) - {"train"})
+    if non_train:
+        raise ValueError(f"discover_verified_320_train_embedding_cache requires split == 'train'; found {non_train}")
+
+    directory = Path(embeddings_dir)
+    if not directory.is_dir():
+        return None
+
+    manifest = read_raw_build_manifest(raw_dir)
+    if manifest is None or manifest.get("dataset_format") != RAW_DATASET_FORMAT_ISIC_320:
+        raise ValueError(f"raw_dir does not contain a valid {RAW_DATASET_FORMAT_ISIC_320} build manifest.")
+    labels_path = Path(raw_dir) / "labels.csv"
+    if not labels_path.is_file():
+        raise FileNotFoundError(f"Missing labels.csv inside {raw_dir.name}.")
+    labels_sha256 = compute_sha256_file(labels_path)
+    partition_fp = str(manifest.get("partition_fingerprint_sha256", ""))
+
+    full_ids_sha = compute_image_ids_sha256(train_df["image"].astype(str).str.strip().to_numpy(dtype=str))
+    sample_idx = stratified_train_sample_indices(train_df, sample_size=sample_size, seed=seed)
+    sample_df = train_df.iloc[sample_idx].reset_index(drop=True)
+    sample_tag = f"sample{len(sample_df)}"
+    sample_ids_sha = compute_image_ids_sha256(sample_df["image"].astype(str).str.strip().to_numpy(dtype=str))
+
+    for backbone in backbone_priority:
+        full_candidate = directory / f"{backbone}_train.npz"
+        if full_candidate.is_file():
+            # Fail loudly if an unverified or wrong-source cache exists inside the 320 cache directory.
+            meta = verify_cache_provenance(
+                full_candidate,
+                expected_backbone=backbone,
+                expected_split="train",
+                expected_image_size=RAW_IMAGE_SIZE,
+                expected_dataset_format=RAW_DATASET_FORMAT_ISIC_320,
+                expected_pretrained=True,
+                expected_aug_level="none",
+                expected_labels_csv_sha256=labels_sha256,
+                expected_partition_fingerprint=partition_fp,
+                expected_image_ids_sha256=full_ids_sha,
+                require_full_split=True,
+            )
+            return backbone, full_candidate, meta, True
+
+        sample_candidate = directory / f"{backbone}_train_{sample_tag}.npz"
+        if sample_candidate.is_file():
+            meta = verify_cache_provenance(
+                sample_candidate,
+                expected_backbone=backbone,
+                expected_split="train",
+                expected_image_size=RAW_IMAGE_SIZE,
+                expected_dataset_format=RAW_DATASET_FORMAT_ISIC_320,
+                expected_pretrained=True,
+                expected_aug_level="none",
+                expected_labels_csv_sha256=labels_sha256,
+                expected_partition_fingerprint=partition_fp,
+                expected_image_ids_sha256=sample_ids_sha,
+                expected_sample_size=len(sample_df),
+                require_full_split=False,
+            )
+            return backbone, sample_candidate, meta, False
+
+    return None
+
+
 def fit_train_dual_umap(
     df: pd.DataFrame,
     *,
@@ -937,26 +1241,63 @@ def fit_train_dual_umap(
     min_dist: float = 0.1,
     metric: str = "cosine",
     seed: int = DEFAULT_SEED,
+    require_isic320_provenance: bool = False,
+    raw_dir: Path | None = None,
 ) -> UmapEmbeddingBundle | None:
     """Fit unsupervised 2D UMAP strictly on a stratified train sample from an existing embedding cache."""
     # Never trigger CPU embedding extraction when caches are absent; return None to skip cleanly.
-    discovered = discover_train_embedding_cache(embeddings_dir, backbone_priority=backbone_priority)
-    if discovered is None:
-        return None
-
-    backbone, npz_path = discovered
     _require_columns(df, ("image", "label", "split", "lesion_id"), "fit_train_dual_umap")
     train_df = df.loc[df["split"] == "train"].reset_index(drop=True)
     if train_df.empty:
         raise ValueError("fit_train_dual_umap: no rows found with split == 'train'.")
 
-    embeddings = load_train_h2_embeddings(train_df, npz_path)
-    sample_idx = stratified_train_sample_indices(train_df, sample_size=sample_size, seed=seed)
-    sample_df = train_df.iloc[sample_idx].reset_index(drop=True)
+    dataset_format = "unverified"
+    image_size_tuple: tuple[int, int] | None = None
+    source_sample_mode = "full_train_cache"
+
+    if require_isic320_provenance:
+        if raw_dir is None:
+            raise ValueError("raw_dir is required when require_isic320_provenance=True.")
+        verified = discover_verified_320_train_embedding_cache(
+            embeddings_dir,
+            train_df,
+            raw_dir=raw_dir,
+            backbone_priority=backbone_priority,
+            sample_size=sample_size,
+            seed=seed,
+        )
+        if verified is None:
+            return None
+        backbone, npz_path, meta, is_full_train = verified
+        dataset_format = str(meta.get("dataset_format", RAW_DATASET_FORMAT_ISIC_320))
+        size_raw = meta.get("image_size")
+        if isinstance(size_raw, list) and len(size_raw) == 2:
+            image_size_tuple = (int(size_raw[0]), int(size_raw[1]))
+        if is_full_train:
+            embeddings = load_train_h2_embeddings(train_df, npz_path)
+            sample_idx = stratified_train_sample_indices(train_df, sample_size=sample_size, seed=seed)
+            sample_df = train_df.iloc[sample_idx].reset_index(drop=True)
+            sub_emb = embeddings[sample_idx]
+            source_sample_mode = "full_train_cache"
+        else:
+            sample_idx = stratified_train_sample_indices(train_df, sample_size=sample_size, seed=seed)
+            sample_df = train_df.iloc[sample_idx].reset_index(drop=True)
+            sub_emb = load_train_h2_embeddings(sample_df, npz_path)
+            embeddings = sub_emb
+            source_sample_mode = f"stratified_train_sample_{len(sample_df)}"
+    else:
+        discovered = discover_train_embedding_cache(embeddings_dir, backbone_priority=backbone_priority)
+        if discovered is None:
+            return None
+        backbone, npz_path = discovered
+        embeddings = load_train_h2_embeddings(train_df, npz_path)
+        sample_idx = stratified_train_sample_indices(train_df, sample_size=sample_size, seed=seed)
+        sample_df = train_df.iloc[sample_idx].reset_index(drop=True)
+        sub_emb = embeddings[sample_idx]
+
     if "source" not in sample_df.columns:
         sample_df["source"] = infer_hospital_source(sample_df)
 
-    sub_emb = embeddings[sample_idx]
     norms = np.linalg.norm(sub_emb, axis=1, keepdims=True)
     sub_emb_unit = np.ascontiguousarray(sub_emb / np.maximum(norms, 1e-12), dtype=np.float32)
 
@@ -1007,4 +1348,7 @@ def fit_train_dual_umap(
         chance_purity_source=chance_source,
         class_knn_pct=class_knn_pct,
         source_knn_pct=source_knn_pct,
+        dataset_format=dataset_format,
+        image_size=image_size_tuple,
+        source_sample_mode=source_sample_mode,
     )

@@ -491,15 +491,173 @@ def test_verify_raw_dataset_rejects_traversal_in_image_path_and_image_id(
         )
 
 
+def _make_dir_link(link_path: Path, target_path: Path) -> None:
+    """Create a Windows NTFS directory junction or POSIX symlink for link regression tests."""
+    import subprocess
+
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    else:
+        link_path.symlink_to(target_path, target_is_directory=True)
+
+
+def _remove_dir_link(link_path: Path) -> None:
+    if not link_path.exists() and not link_path.is_symlink():
+        return
+    if os.name == "nt":
+        os.rmdir(link_path)
+    else:
+        link_path.unlink()
+
+
+def _create_linked_worktree_fixture(
+    tmp_path: Path,
+    *,
+    create_backlink: bool = True,
+) -> tuple[Path, Path, Path]:
+    main_repo = tmp_path / "main_repo"
+    wt_repo = tmp_path / "wt_repo"
+    main_raw = main_repo / "data" / "raw"
+    main_raw.mkdir(parents=True)
+    (main_raw / "labels.csv").write_text("image\n", encoding="utf-8")
+    (main_repo / "data" / "embeddings").mkdir(parents=True)
+
+    wt_gitdir = main_repo / ".git" / "worktrees" / "wt_repo"
+    wt_gitdir.mkdir(parents=True)
+    (wt_gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+    wt_repo.mkdir(parents=True)
+    (wt_repo / ".git").write_text(f"gitdir: {wt_gitdir.as_posix()}\n", encoding="utf-8")
+    if create_backlink:
+        (wt_gitdir / "gitdir").write_text(f"{(wt_repo / '.git').as_posix()}\n", encoding="utf-8")
+    return main_repo, wt_repo, main_raw
+
+
+def test_worktree_raw_link_allows_verified_raw_and_blocks_escapes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src import utils
+
+    main_repo, wt_repo, main_raw = _create_linked_worktree_fixture(tmp_path)
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret", encoding="utf-8")
+    wt_raw = wt_repo / "data" / "raw"
+    wt_emb = wt_repo / "data" / "embeddings"
+    nested_escape = main_raw / "evil_nested"
+    _make_dir_link(wt_raw, main_raw)
+    _make_dir_link(wt_emb, main_repo / "data" / "embeddings")
+    _make_dir_link(nested_escape, outside)
+    try:
+        monkeypatch.setattr(utils, "PROJECT_ROOT", wt_repo)
+
+        # Positive cases: logical data/raw path preserved and display hides host path.
+        assert resolve_project_path("data/raw") == wt_raw
+        resolved_labels = resolve_project_path("data/raw/labels.csv")
+        assert resolved_labels == wt_raw / "labels.csv"
+        assert format_display_path(wt_raw / "labels.csv", root=wt_repo) == "data/raw/labels.csv"
+        assert format_display_path(main_raw / "labels.csv", root=wt_repo) == "data/raw/labels.csv"
+        assert format_display_path(wt_raw, root=wt_repo) == "data/raw"
+        assert format_display_path(main_raw, root=wt_repo) == "data/raw"
+
+        # Negative cases: general resolve_relative_path stays strict even for data/raw.
+        with pytest.raises(ValueError, match="escapes"):
+            resolve_relative_path("data/raw/labels.csv", root=wt_repo)
+
+        # Other junctions, nested escapes, .. traversal, and absolute paths are blocked.
+        with pytest.raises(ValueError, match="escapes"):
+            resolve_project_path("data/embeddings/cache.npz")
+        with pytest.raises(ValueError, match="escapes"):
+            resolve_project_path("data/raw/evil_nested/secret.txt")
+        with pytest.raises(ValueError, match="escapes"):
+            resolve_project_path("data/raw/../README.md")
+        with pytest.raises(ValueError, match="escapes"):
+            resolve_project_path("data/raw/images/../../../outside_dir/secret.txt")
+        with pytest.raises(ValueError, match="relative"):
+            resolve_project_path(main_raw / "labels.csv")
+
+        # Display must never pretend a nested escape or outside file lives in data/raw.
+        assert format_display_path(wt_raw / "evil_nested" / "secret.txt", root=wt_repo) == "secret.txt"
+        assert format_display_path(outside / "secret.txt", root=wt_repo) == "secret.txt"
+        assert format_display_path(wt_emb / "cache.npz", root=wt_repo) == "cache.npz"
+    finally:
+        _remove_dir_link(nested_escape)
+        _remove_dir_link(wt_emb)
+        _remove_dir_link(wt_raw)
+
+
+def test_worktree_raw_link_rejects_unidirectional_git_and_wrong_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src import utils
+
+    # Missing bidirectional backlink inside .git/worktrees/<name>/gitdir must fail closed.
+    _main_repo, wt_no_backlink, main_raw = _create_linked_worktree_fixture(tmp_path / "noback", create_backlink=False)
+    wt_raw_a = wt_no_backlink / "data" / "raw"
+    _make_dir_link(wt_raw_a, main_raw)
+    try:
+        monkeypatch.setattr(utils, "PROJECT_ROOT", wt_no_backlink)
+        with pytest.raises(ValueError, match="escapes"):
+            resolve_project_path("data/raw/labels.csv")
+        assert format_display_path(wt_raw_a / "labels.csv", root=wt_no_backlink) == "labels.csv"
+    finally:
+        _remove_dir_link(wt_raw_a)
+
+    # Valid worktree whose data/raw points to a backup/other directory must fail closed.
+    _main_repo2, wt_wrong, _main_raw2 = _create_linked_worktree_fixture(tmp_path / "wrong")
+    other_dir = tmp_path / "wrong" / "other_raw"
+    other_dir.mkdir()
+    (other_dir / "labels.csv").write_text("other\n", encoding="utf-8")
+    wt_raw_b = wt_wrong / "data" / "raw"
+    _make_dir_link(wt_raw_b, other_dir)
+    try:
+        monkeypatch.setattr(utils, "PROJECT_ROOT", wt_wrong)
+        with pytest.raises(ValueError, match="escapes"):
+            resolve_project_path("data/raw/labels.csv")
+        assert format_display_path(wt_raw_b / "labels.csv", root=wt_wrong) == "labels.csv"
+    finally:
+        _remove_dir_link(wt_raw_b)
+
+
+def test_download_dataset_refuses_to_overwrite_isic_320_even_with_force(tmp_path: Path) -> None:
+    raw_320 = tmp_path / "raw_320"
+    (raw_320 / "images" / "train" / "MEL").mkdir(parents=True)
+    (raw_320 / "masks" / "train" / "MEL").mkdir(parents=True)
+    (raw_320 / config.RAW_BUILD_MANIFEST_NAME).write_text(
+        json.dumps({"dataset_format": config.RAW_DATASET_FORMAT_ISIC_320}),
+        encoding="utf-8",
+    )
+    (raw_320 / "labels.csv").write_text(
+        "image,label,split,image_path,mask_path,lesion_id,age_approx,sex,anatom_site_general\n"
+        "ISIC_0001,MEL,train,images/train/MEL/ISIC_0001.png,masks/train/MEL/ISIC_0001.png,HAM_1,50,male,torso\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="Refusing to overwrite ISIC 320"):
+        download_dataset(raw_dir=raw_320, force=True)
+
+    with pytest.raises(RuntimeError, match="disabled by default"):
+        download_data.main(["--raw-dir", str(raw_320)])
+
+
 @pytest.mark.slow
 def test_verify_raw_dataset_passes_on_project_raw_data() -> None:
     if not config.LABELS_CSV_PATH.is_file():
         pytest.skip("Raw dataset is not staged locally.")
 
+    expected_size = (
+        config.RAW_IMAGE_SIZE if download_data.is_isic_320_raw_dir(config.RAW_DATA_DIR) else config.IMAGE_SIZE
+    )
     report = verify_raw_dataset(raw_dir=config.RAW_DATA_DIR, check_dimensions=True)
     assert report.total_rows == config.EXPECTED_TOTAL_IMAGES
     assert report.split_counts == config.EXPECTED_SPLIT_COUNTS
     assert report.class_counts == config.EXPECTED_CLASS_COUNTS
-    assert report.image_size == config.IMAGE_SIZE
+    assert report.image_size == expected_size
     assert report.mask_modes == ("L",)
     assert report.missing_counts["lesion_id"] == 2_084

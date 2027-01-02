@@ -1,0 +1,4 @@
+tier,backbone,image_size,best_C,cv_bal_acc,val_bal_acc,val_macro_f1,val_mel_recall,val_malignant_auc,delta_vs_meta_fe1
+FE-2,mobilenetv3_large_100,320x320,1.0,0.5208,0.5281,0.42,0.4689,0.864,0.2305
+FE-2,efficientnet_b0,320x320,1.0,0.5227,0.5089,0.4106,0.4456,0.8611,0.2112
+FE-2,convnext_tiny,320x320,1.0,0.5399,0.583,0.4557,0.5026,0.8723,0.2854

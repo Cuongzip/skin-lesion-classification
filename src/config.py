@@ -14,6 +14,7 @@ LABELS_CSV_PATH: Final[Path] = RAW_DATA_DIR / "labels.csv"
 
 PROCESSED_DATA_DIR: Final[Path] = DATA_DIR / "processed"
 EMBEDDINGS_DIR: Final[Path] = DATA_DIR / "embeddings"
+ISIC320_EMBEDDINGS_DIR: Final[Path] = EMBEDDINGS_DIR / "isic320"
 MODELS_DIR: Final[Path] = PROJECT_ROOT / "models"
 APP_DIR: Final[Path] = PROJECT_ROOT / "app"
 
@@ -68,6 +69,11 @@ EXPECTED_CLASS_COUNTS: Final[dict[str, int]] = {
 }
 
 IMAGE_SIZE: Final[tuple[int, int]] = (224, 224)
+RAW_IMAGE_SIZE: Final[tuple[int, int]] = (320, 320)
+RAW_IMAGE_EXT: Final[str] = ".png"
+RAW_BUILD_MANIFEST_NAME: Final[str] = "build_manifest.json"
+RAW_DATASET_FORMAT_ISIC_320: Final[str] = "isic_official_320"
+ISIC_2019_TRAINING_ZIP_EXPECTED_BYTES: Final[int] = 9_771_618_190
 IMAGE_CHANNELS: Final[int] = 3
 
 # Only clinical attributes known at examination time may enter feature matrix X.

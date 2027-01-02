@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import json
 import shutil
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from PIL import Image, UnidentifiedImageError
 
@@ -26,7 +28,11 @@ from src.config import (
     IMAGE_SIZE,
     KAGGLE_DATASET_SLUG,
     LABELS_COLUMNS,
+    RAW_BUILD_MANIFEST_NAME,
     RAW_DATA_DIR,
+    RAW_DATASET_FORMAT_ISIC_320,
+    RAW_IMAGE_EXT,
+    RAW_IMAGE_SIZE,
     SPLIT_NAMES,
 )
 from src.utils import (
@@ -65,6 +71,32 @@ class DatasetVerificationReport:
 
 def _has_dataset_markers(directory: Path) -> bool:
     return (directory / "labels.csv").is_file() and (directory / "images").is_dir() and (directory / "masks").is_dir()
+
+
+def is_isic_320_raw_dir(directory: Path) -> bool:
+    """Return True when directory holds an ISIC 320 lossless PNG dataset rather than legacy Kaggle 224."""
+    manifest_path = directory / RAW_BUILD_MANIFEST_NAME
+    if manifest_path.is_file():
+        try:
+            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return True
+        if isinstance(payload, dict) and payload.get("dataset_format") == RAW_DATASET_FORMAT_ISIC_320:
+            return True
+
+    labels_path = directory / "labels.csv"
+    if labels_path.is_file():
+        try:
+            sample = pd.read_csv(labels_path, dtype=str, keep_default_na=False, nrows=5)
+        except (OSError, ValueError):
+            return False
+        if (
+            "image_path" in sample.columns
+            and not sample.empty
+            and sample["image_path"].str.strip().str.lower().str.endswith(RAW_IMAGE_EXT).any()
+        ):
+            return True
+    return False
 
 
 def _locate_extracted_root(search_root: Path) -> Path:
@@ -146,9 +178,15 @@ def download_dataset(
     method: str = "auto",
     force: bool = False,
 ) -> Path:
-    """Fetch the dataset via kagglehub or Kaggle CLI and stage it into raw_dir."""
+    """Fetch the legacy Kaggle 224 dataset while refusing to overwrite an ISIC 320 raw directory."""
     if method not in {"auto", "kagglehub", "cli"}:
         raise ValueError(f"Unsupported download method: {method}")
+
+    if is_isic_320_raw_dir(raw_dir):
+        raise RuntimeError(
+            f"Refusing to overwrite ISIC 320 raw dataset at {raw_dir} with legacy Kaggle 224 archive. "
+            "Use 'python -m scripts.build_isic320_raw' to rebuild or verify the 320x320 dataset."
+        )
 
     if _has_dataset_markers(raw_dir) and not force:
         logger.info("Dataset markers already present at %s; skipping download.", raw_dir)
@@ -233,8 +271,12 @@ def _validate_labels_schema_and_counts(
     return split_counts, class_counts
 
 
-def _validate_canonical_paths(df: pd.DataFrame, raw_dir: Path) -> list[tuple[Path, Path]]:
-    expected_img_paths = "images/" + df["split"] + "/" + df["label"] + "/" + df["image"] + ".jpg"
+def _validate_canonical_paths(
+    df: pd.DataFrame,
+    raw_dir: Path,
+    image_ext: str = ".jpg",
+) -> list[tuple[Path, Path]]:
+    expected_img_paths = "images/" + df["split"] + "/" + df["label"] + "/" + df["image"] + image_ext
     expected_mask_paths = "masks/" + df["split"] + "/" + df["label"] + "/" + df["image"] + ".png"
 
     if not (df["image_path"] == expected_img_paths).all():
@@ -282,6 +324,7 @@ def _verify_disjoint_lesion_ids(df: pd.DataFrame) -> int:
 def _inspect_pair_headers(
     pair: tuple[Path, Path],
     expected_size: tuple[int, int],
+    check_binary_mask: bool = False,
 ) -> str:
     img_path, mask_path = pair
     if not img_path.is_file():
@@ -304,6 +347,10 @@ def _inspect_pair_headers(
                 raise DatasetVerificationError(
                     f"Invalid mask {mask_path.name}: expected {expected_size} L, got {mask.size} {mask.mode}"
                 )
+            if check_binary_mask:
+                vals = set(np.unique(np.asarray(mask, dtype=np.uint8)).tolist())
+                if not vals.issubset({0, 255}):
+                    raise DatasetVerificationError(f"Non-binary mask values in {mask_path.name}: {sorted(vals)[:5]}")
             return str(mask.mode)
     except (OSError, UnidentifiedImageError) as exc:
         raise DatasetVerificationError(f"Corrupted mask {mask_path.name}: {exc}") from exc
@@ -316,12 +363,14 @@ def _verify_image_mask_pairs(
     expected_total: int,
     check_dimensions: bool,
     max_workers: int,
+    expected_size: tuple[int, int] = IMAGE_SIZE,
+    check_binary_mask: bool = False,
 ) -> tuple[str, ...]:
     mask_modes_seen: set[str] = set()
     if check_dimensions:
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
         try:
-            futures = [pool.submit(_inspect_pair_headers, pair, IMAGE_SIZE) for pair in pairs]
+            futures = [pool.submit(_inspect_pair_headers, pair, expected_size, check_binary_mask) for pair in pairs]
             for future in concurrent.futures.as_completed(futures):
                 mask_modes_seen.add(future.result())
         except Exception:
@@ -355,6 +404,9 @@ def verify_raw_dataset(
     expected_classes: Mapping[str, int] | None = None,
     check_dimensions: bool = True,
     max_workers: int = 8,
+    expected_size: tuple[int, int] | None = None,
+    expected_image_ext: str | None = None,
+    check_binary_mask: bool | None = None,
 ) -> DatasetVerificationReport:
     """Validate schema, split/class counts, zero lesion_id overlap, and 1-to-1 image/mask pairs."""
     if max_workers < 1:
@@ -363,6 +415,10 @@ def verify_raw_dataset(
     start_time = time.perf_counter()
     target_splits = EXPECTED_SPLIT_COUNTS if expected_splits is None else expected_splits
     target_classes = EXPECTED_CLASS_COUNTS if expected_classes is None else expected_classes
+    is_320 = is_isic_320_raw_dir(raw_dir)
+    target_size = (RAW_IMAGE_SIZE if is_320 else IMAGE_SIZE) if expected_size is None else expected_size
+    target_ext = (RAW_IMAGE_EXT if is_320 else ".jpg") if expected_image_ext is None else expected_image_ext
+    enforce_binary = is_320 if check_binary_mask is None else check_binary_mask
 
     labels_path = raw_dir / "labels.csv"
     images_root = raw_dir / "images"
@@ -383,7 +439,7 @@ def verify_raw_dataset(
         target_splits=target_splits,
         target_classes=target_classes,
     )
-    pairs = _validate_canonical_paths(df, raw_dir)
+    pairs = _validate_canonical_paths(df, raw_dir, image_ext=target_ext)
     unique_lesions = _verify_disjoint_lesion_ids(df)
     mask_modes = _verify_image_mask_pairs(
         pairs=pairs,
@@ -392,6 +448,8 @@ def verify_raw_dataset(
         expected_total=expected_total,
         check_dimensions=check_dimensions,
         max_workers=max_workers,
+        expected_size=target_size,
+        check_binary_mask=enforce_binary,
     )
 
     missing_counts = {col: int(df[col].isna().sum()) for col in LABELS_COLUMNS}
@@ -405,7 +463,7 @@ def verify_raw_dataset(
         missing_counts=missing_counts,
         unique_non_null_lesions=unique_lesions,
         checked_dimensions=check_dimensions,
-        image_size=IMAGE_SIZE,
+        image_size=target_size,
         mask_modes=mask_modes,
         elapsed_seconds=elapsed,
     )
@@ -447,6 +505,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=8,
         help="Thread pool size for concurrent image and mask header verification.",
     )
+    parser.add_argument(
+        "--allow-legacy-kaggle",
+        action="store_true",
+        help="Explicitly allow downloading legacy Kaggle 224 data into a non-ISIC-320 directory.",
+    )
     args = parser.parse_args(argv)
     if args.workers < 1:
         parser.error("--workers must be >= 1")
@@ -454,11 +517,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run optional dataset download followed by full raw dataset verification."""
+    """Run optional legacy Kaggle download (explicit opt-in) followed by raw dataset verification."""
     seed_everything(DEFAULT_SEED)
     args = parse_args(argv)
 
     if not args.verify_only:
+        if not args.allow_legacy_kaggle:
+            raise RuntimeError(
+                "Legacy Kaggle 224 download is disabled by default to protect data/raw (ISIC 320). "
+                "Use 'python -m scripts.build_isic320_raw' for ISIC 320, pass --verify-only to verify, "
+                "or pass --allow-legacy-kaggle for a separate legacy directory."
+            )
         download_dataset(
             raw_dir=args.raw_dir,
             dataset_slug=KAGGLE_DATASET_SLUG,

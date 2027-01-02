@@ -271,6 +271,73 @@ def test_dataset_h1_label_mapping_and_eval_determinism(tmp_path: Path) -> None:
     assert torch.equal(first_val, second_val)
 
 
+def test_dataset_explicit_320_preserves_pixels_without_double_resize(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw320"
+    img_rel = "images/train/MEL/ISIC_320_01.png"
+    mask_rel = "masks/train/MEL/ISIC_320_01.png"
+    (raw_dir / img_rel).parent.mkdir(parents=True, exist_ok=True)
+    (raw_dir / mask_rel).parent.mkdir(parents=True, exist_ok=True)
+
+    rng = np.random.default_rng(7)
+    rgb = rng.integers(0, 256, size=(320, 320, 3), dtype=np.uint8)
+    mask = np.zeros((320, 320), dtype=np.uint8)
+    mask[80:220, 90:240] = 255
+    Image.fromarray(rgb, mode="RGB").save(raw_dir / img_rel, format="PNG")
+    Image.fromarray(mask, mode="L").save(raw_dir / mask_rel, format="PNG")
+
+    df = pd.DataFrame(
+        [
+            {
+                "image": "ISIC_320_01",
+                "label": "MEL",
+                "split": "train",
+                "image_path": img_rel,
+                "mask_path": mask_rel,
+                "lesion_id": "HAM_320_01",
+                "age_approx": 60.0,
+                "sex": "male",
+                "anatom_site_general": "posterior torso",
+            }
+        ],
+        columns=list(config.LABELS_COLUMNS),
+    )
+
+    cfg = resolve_backbone_norm_config("efficientnet_b0")
+    ds_eval = ISICDataset(
+        df,
+        split="train",
+        raw_dir=raw_dir,
+        backbone_name="efficientnet_b0",
+        aug_level="none",
+        image_size=config.RAW_IMAGE_SIZE,
+        return_mask=True,
+    )
+    sample_a = ds_eval[0]
+    sample_b = ds_eval[0]
+    expected = ((rgb.astype(np.float32) / 255.0) - np.asarray(cfg.mean, dtype=np.float32)) / np.asarray(
+        cfg.std, dtype=np.float32
+    )
+    expected = np.transpose(expected, (2, 0, 1))
+
+    assert tuple(sample_a["image"].shape) == (3, 320, 320)
+    assert sample_a["image"].dtype == torch.float32
+    assert tuple(sample_a["mask"].shape) == (1, 320, 320)
+    assert set(torch.unique(sample_a["mask"]).tolist()) == {0.0, 1.0}
+    assert torch.equal(sample_a["image"], sample_b["image"])
+    assert float(np.max(np.abs(sample_a["image"].numpy() - expected))) < 1e-6
+
+    ds_light = ISICDataset(
+        df,
+        split="train",
+        raw_dir=raw_dir,
+        backbone_name="efficientnet_b0",
+        aug_level="light",
+        image_size=config.RAW_IMAGE_SIZE,
+        seed=42,
+    )
+    assert tuple(ds_light[0]["image"].shape) == (3, 320, 320)
+
+
 def test_dataset_train_augmentation_preserves_mask_alignment(tmp_path: Path) -> None:
     raw_dir, df = _create_synthetic_dataset(tmp_path / "raw")
     train_df = df.loc[df["split"] == "train"].reset_index(drop=True)

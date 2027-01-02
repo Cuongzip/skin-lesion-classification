@@ -1,0 +1,7 @@
+region_id,region,n_images,energy_mean_pct,area_mean_pct,energy_over_area,density_median
+lesion,Trong tổn thương (pseudo-mask),2448,52.5,21.57,2.434,2.762
+outside_lesion,Ngoài tổn thương,2448,47.5,78.43,0.606,0.536
+border,Viền đen ống soi,2448,0.11,5.76,0.019,0.0
+hair_outside_lesion,Lông ngoài tổn thương,2448,1.01,1.03,0.979,0.605
+hair_inside_lesion,Sắc tố/lông trong tổn thương,2448,2.64,1.06,2.483,3.064
+hair_all,Toàn bộ vùng blackhat,2448,3.64,2.09,1.742,2.105

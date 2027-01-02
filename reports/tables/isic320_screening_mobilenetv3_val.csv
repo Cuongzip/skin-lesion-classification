@@ -1,0 +1,6 @@
+variant_id,variant,model_name,infer_mode,val_ba_pct,delta_ba_pp,ci_low_pp,ci_high_pp,p_ba,val_macro_f1_pct,val_mel_recall_pct,val_mal_auc,delta_mal_auc_pp,p_mal_auc,decision
+rgb_320,RGB 320 gốc (mốc),MobileNetV3-Large đóng băng + LR chỉ ảnh,single,45.18,0.00,,,,43.54,48.96,0.8419,0.00,,Mốc đối chứng
+hair_removal,Xóa lông (blackhat 11x11 > 20 + Telea r=3),MobileNetV3-Large đóng băng + LR chỉ ảnh,single,46.11,0.93,-2.99,4.83,0.657,44.33,47.93,0.8368,-0.51,0.508,Chưa rõ cải thiện (chuyển sang xác nhận tinh chỉnh lại)
+denoise_light,Khử nhiễu nhẹ (bilateral d=5 sigma=25),MobileNetV3-Large đóng băng + LR chỉ ảnh,single,44.99,-0.19,-3.86,3.67,0.943,42.76,50.52,0.8428,0.10,0.894,Không chọn (chưa thấy lợi ích)
+clahe_l,CLAHE kênh sáng L (clip=2.0 lưới 8x8),MobileNetV3-Large đóng băng + LR chỉ ảnh,single,43.16,-2.02,-5.44,1.40,0.252,41.53,51.04,0.8404,-0.15,0.885,Không chọn (thấp hơn mốc RGB)
+roi_crop_320,Cắt ROI pseudo-mask (+15% biên fallback 3%-92%),MobileNetV3-Large đóng băng + LR chỉ ảnh,single,44.90,-0.28,-4.18,3.80,0.868,43.14,45.85,0.8293,-1.26,0.180,Không chọn (fallback và nhạy mặt nạ tự động)
